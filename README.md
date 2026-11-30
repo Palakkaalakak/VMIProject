@@ -30,6 +30,32 @@ server rather than a Workers app. Without IB the app still works, falling back t
 Settings come from environment variables or `.env` with the `VMI_` prefix (see `vmi/config.py`): `VMI_IB_HOST`,
 `VMI_IB_PORT`, `VMI_IB_CLIENT_ID`, `VMI_IB_PORTAL_WORKERS`, `VMI_SEC_USER_AGENT`, `VMI_PORT`, …
 
+## Accounts and shared data
+
+Create an account or sign in when VMI starts. Only the last username is remembered by the browser; the server session
+expires after 12 hours or at server restart. Each account owns its portfolios, watchlists, overrides, alerts, and saved
+scans. The **Portfolio history** metric buttons can be combined (for example, Equity + Free cash); percentage and dollar
+series use separate axes when mixed.
+
+To enable the administrator, set two **new, distinct** secrets in the git-ignored `.env`. Sign in as `admin`, enter
+`VMI_ADMIN_PASSWORD`, then press Enter twice to reveal the field for `VMI_ADMIN_SECOND_PASSWORD`. The Admin tab can
+open another workspace, reset a password, or disable an account. Set `VMI_SIGNUP_ENABLED=false` after members register
+if you don't want additional signups. If you want the old local SQLite portfolios and watchlists copied to the admin
+workspace, set `VMI_IMPORT_LEGACY_TO_ADMIN=true` **before the first admin sign-in**; the original database is not changed.
+
+GitHub backup is optional. Configure the following on the VMI **server**, not in a browser or in the repo:
+
+- `VMI_GITHUB_BACKUP_REPO`: `owner/repo` of a **private** repo with a `main` branch. VMI refuses to sync with public repos.
+- `VMI_GITHUB_TOKEN`: a fine-grained token limited to that repo with **Contents: Read and write**.
+- `VMI_BACKUP_KEY`: generate once using `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+  Keep the key separately from GitHub; it is needed to restore accounts on another machine.
+
+The app periodically saves encrypted account snapshots and merges a shared fundamentals cache using the newest timestamp
+for each provider/ticker record. Only share data that your market-data agreement permits. GitHub is a backup and cache
+exchange, not a multi-writer database: use one VMI server for shared users and restore workspaces on a fresh server when
+moving machines. A conflicting account backup is reported in **Admin** without overwriting either copy. Admin can also
+run **Sync now**. Use VMI on localhost or a trusted HTTPS connection; do not expose the local workstation to the public internet.
+
 ## Features (status)
 
 | Area | Status | Where |

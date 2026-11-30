@@ -1077,3 +1077,18 @@ so nothing here has seen a real IB response yet.
 
 ### Before 2026-11-05
 See `git log`, `docs/CALIBRATION.md` (valuation calibration history) and `docs/GROUND_RULES.md`.
+
+
+## 2026-11-30 — Heatmap, portfolio overlays and accounts
+
+- Fixed the heatmap renderer’s undefined tile-label flag. A single background refresh publishes a fast price/cap
+  snapshot and progressively fills daily history; transient provider failures keep the available data. Workspace
+  intrinsic values are not included in the shared market snapshot. Stock Analysis source markup was checked for
+  `marketCap`, `price` and `change` at `https://stockanalysis.com/list/sp-500-stocks/`.
+- Portfolio history now overlays selected metrics, with separate percent and dollar scales as needed, preserving
+  peer comparisons, daily readouts, and range controls.
+- Added scoped SQLite workspaces, local sign-in and an admin challenge. Added optional GitHub Contents API backup
+  and timestamp-merged provider fundamentals. GitHub reported `Palakkaalakak/VMIProject` as public; runtime backup
+  refuses public targets. No live account data was uploaded. API reference: https://docs.github.com/en/rest/repos/contents.
+- Offline regression coverage includes access isolation, challenge replay, session revocation, encrypted backup/restore,
+  and heatmap behavior during refresh and provider failure. GitHub backup integration is exercised with mocked HTTP.
