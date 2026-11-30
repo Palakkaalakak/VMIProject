@@ -4,7 +4,7 @@
 import { api } from "./api.js";
 import { $, $$, esc, toast } from "./ui.js";
 import { refreshPortfolios } from "./state.js";
-import { loginForm } from "./login.js";
+import { loginForm, setupForm } from "./login.js";
 
 const ROUTES = {
   analysis: { load: () => import("./views/analysis.js"), param: "symbol" },
@@ -101,13 +101,25 @@ $("#quick-search").addEventListener("submit", (e) => {
   if (s) { location.hash = `#/analysis/${s}`; $("#quick-symbol").value = ""; }
 });
 window.addEventListener("hashchange", navigate);
-function showLogin(message) {
+async function showLogin(message) {
   account = null;
   navigation++;
   current?.destroy?.();
   current = null;
   $("#app-header").hidden = true;
-  loginForm($("#view"), enter, message);
+  const root = $("#view"), id = navigation;
+  try {
+    const settings = await api.setupStatus();
+    if (id !== navigation) return;
+    const signIn = () => loginForm(root, enter, message, { ...settings, onSetup: connect });
+    const connect = () => setupForm(root, settings, { onLogin: enter, onConnected: () => showLogin("Connected. Sign in or create an account."),
+      onCancel: settings.connected ? signIn : null });
+    if (settings.connected) signIn(); else connect();
+  } catch (e) {
+    if (id !== navigation) return;
+    root.innerHTML = `<section class="card login-card"><h2>Cannot reach VMI</h2><p>${esc(e.message)}</p><button class="secondary">Try again</button></section>`;
+    $("button", root).onclick = () => showLogin(message);
+  }
 }
 
 async function enter(user) {
@@ -129,5 +141,15 @@ $("#logout-btn").onclick = async () => {
 window.addEventListener("vmi:session-expired", () => { if (account) showLogin("Your session ended. Sign in again."); });
 setInterval(() => { if (account) pollHealth(); }, 15000);
 setInterval(() => { if (account) pollAlerts(); }, 30000);
-try { await enter(await api.session()); }
-catch (e) { showLogin(e.status === 401 ? "" : e.message); }
+const launchUrl = new URL(location.href);
+const freshLaunch = launchUrl.searchParams.has("sign-in") || performance.getEntriesByType("navigation")[0]?.type === "navigate";
+try {
+  if (freshLaunch) {
+    launchUrl.searchParams.delete("sign-in");
+    history.replaceState(null, "", launchUrl);
+    await api.logout();
+    await showLogin();
+  } else {
+    await enter(await api.session());
+  }
+} catch (e) { await showLogin(e.status === 401 ? "" : e.message); }

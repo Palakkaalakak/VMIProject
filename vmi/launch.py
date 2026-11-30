@@ -120,7 +120,7 @@ def serve(port: int, open_browser: bool = True, root: Path = ROOT) -> int:
         if theirs == ours:
             say(f"The app is already running (version {ours[:40]}): opening http://localhost:{port}")
             if open_browser:
-                webbrowser.open(f"http://localhost:{port}")
+                webbrowser.open(f"http://localhost:{port}/?sign-in=1")
             return 0
         say(f"An OLD copy of the app is still running on port {port} (version: {theirs or 'older than version tracking'}; "
             f"this folder is at: {ours}). Stopping it and starting the new one...")
@@ -159,7 +159,7 @@ def serve(port: int, open_browser: bool = True, root: Path = ROOT) -> int:
             return 1
         say(f"Ready: http://localhost:{port}   (close this window or press Ctrl+C to stop the app)")
         if open_browser:
-            webbrowser.open(f"http://localhost:{port}")
+            webbrowser.open(f"http://localhost:{port}/?sign-in=1")
         return proc.wait()
     except KeyboardInterrupt:
         say("Stopping...")

@@ -17,36 +17,54 @@ def pack(value) -> bytes:
     return gzip.compress(json.dumps(value, sort_keys=True, separators=(",", ":")).encode(), mtime=0)
 
 
+class WriteConflict(RuntimeError):
+    pass
+
+
 class GitHub:
     def __init__(self, token: str, repo: str):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
-            raise ValueError("Set VMI_GITHUB_BACKUP_REPO to the owner/name of a private repository")
+            raise ValueError("A private GitHub repository in owner/name form is required")
         self.client = httpx.Client(base_url=f"https://api.github.com/repos/{repo}", timeout=12,
                                    headers={"Authorization": f"Bearer {token}",
                                             "X-GitHub-Api-Version": "2022-11-28"})
         self._verified = 0.0
 
     def _request(self, method, path, **kwargs):
-        if time.monotonic() >= self._verified:
-            info = self.client.get(self.client.base_url)
-            if not info.is_success or info.json().get("visibility") != "private":
-                raise RuntimeError("GitHub sync requires access to the configured private repository")
-            self._verified = time.monotonic() + 60
         try:
+            if time.monotonic() >= self._verified:
+                info = self.client.get(str(self.client.base_url).rstrip("/"))
+                if not info.is_success or info.json().get("visibility") != "private":
+                    raise RuntimeError("Enter a GitHub token with access to the private VMIProject repository.")
+                self._verified = time.monotonic() + 60
             response = self.client.request(method, f"contents/{PREFIX}/{path}", **kwargs)
         except httpx.RequestError as exc:
-            raise RuntimeError("Could not reach GitHub") from exc
-        if not response.is_success and response.status_code != 404:
+            raise RuntimeError("Could not reach GitHub. Try again when connected.") from exc
+        if not response.is_success and response.status_code not in (404, 409, 422):
             raise RuntimeError(f"GitHub {method} failed ({response.status_code}); local data was retained")
         return response
 
+    def entry(self, path: str) -> tuple[bytes, str] | None:
+        """Read a small identity record and its exact revision together, for compare-and-swap."""
+        response = self._request("GET", path, params={"ref": "main"}, headers={"Accept": "application/vnd.github+json"})
+        if response.status_code == 404:
+            return None
+        if not response.is_success:
+            raise RuntimeError(f"GitHub lookup failed ({response.status_code})")
+        obj = response.json()
+        return base64.b64decode(obj["content"]), obj["sha"]
+
     def files(self, folder: str) -> dict[str, str]:
         response = self._request("GET", folder, params={"ref": "main"})
-        return {} if response.status_code == 404 else {f["name"]: f["sha"] for f in response.json() if f["type"] == "file"}
+        if response.status_code == 404:
+            return {}
+        if not response.is_success:
+            raise RuntimeError(f"GitHub listing failed ({response.status_code})")
+        return {f["name"]: f["sha"] for f in response.json() if f["type"] == "file"}
 
     def read(self, path: str) -> bytes:
         response = self._request("GET", path, params={"ref": "main"}, headers={"Accept": "application/vnd.github.raw+json"})
-        if response.status_code == 404:
+        if not response.is_success:
             raise RuntimeError("GitHub backup changed during sync; try again")
         return response.content
 
@@ -57,6 +75,8 @@ class GitHub:
         if sha:
             body["sha"] = sha
         response = self._request("PUT", path, json=body)
+        if response.status_code in (409, 422):
+            raise WriteConflict("GitHub record changed. Refresh and try again.")
         if not response.is_success:
             raise RuntimeError("GitHub backup path is unavailable")
         return response.json()["content"]["sha"]

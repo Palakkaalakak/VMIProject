@@ -22,6 +22,10 @@ const qs = (params = {}) => {
 };
 
 export const api = {
+  setupStatus: () => request("GET", "/api/auth/setup"),
+  checkSetup: (token) => request("POST", "/api/auth/setup/check", { token }),
+  joinSetup: (body) => request("POST", "/api/auth/setup/join", body),
+  enrollAdmin: (body) => request("POST", "/api/auth/setup/admin", body),
   session: () => request("GET", "/api/auth/me"),
   login: (username, password) => request("POST", "/api/auth/login", { username, password }),
   register: (username, password) => request("POST", "/api/auth/register", { username, password }),

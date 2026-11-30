@@ -11,7 +11,9 @@ from vmi.workspaces import workspace
 
 router = APIRouter(prefix="/api/auth")
 COOKIE = "vmi_session"
-PUBLIC = {("POST", "/api/auth/login"), ("POST", "/api/auth/register"), ("POST", "/api/auth/admin-challenge"), ("POST", "/api/auth/admin-login")}
+PUBLIC = {("GET", "/api/auth/setup")} | {("POST", f"/api/auth/{action}") for action in (
+    "login", "register", "logout", "admin-challenge", "admin-login", "setup/check", "setup/join", "setup/admin",
+)}
 GLOBAL_WRITES = {"/api/settings", "/api/mode", "/api/ai/settings", "/api/ai/download", "/api/ai/model"}
 
 
@@ -58,6 +60,20 @@ async def admit(request: Request, call_next):
         workspace.reset(scope)
 
 
+class TokenInput(BaseModel):
+    token: str = Field(min_length=1, max_length=512, pattern=r"^[A-Za-z0-9_]+$")
+
+
+class JoinInput(TokenInput):
+    recovery_key: str = Field(min_length=40, max_length=48)
+
+
+class AdminSetup(JoinInput):
+    password: str = Field(min_length=8, max_length=128)
+    second_password: str = Field(min_length=8, max_length=128)
+    import_legacy: bool = False
+
+
 class Credentials(BaseModel):
     username: str = Field(min_length=3, max_length=32)
     password: str = Field(min_length=1, max_length=128)
@@ -100,6 +116,40 @@ def _prepare_workspace(service, name):
             workspace.reset(token)
 
 
+def _local_setup(request: Request):
+    loopback = {"localhost", "127.0.0.1", "::1"}
+    if not request.client or request.client.host not in loopback or request.url.hostname not in loopback:
+        raise HTTPException(403, "Open VMI on localhost on the installation you want to connect.")
+    _throttle(request)
+
+
+@router.get("/setup")
+def setup(request: Request):
+    service = accounts(request)
+    return {"connected": service.connection is not None, "signup_enabled": service.config.signup_enabled,
+            "has_legacy_workspace": not service.config.db_url and (service.config.data_dir / "vmi.db").is_file()}
+
+
+@router.post("/setup/check")
+def check_setup(body: TokenInput, request: Request):
+    _local_setup(request)
+    return accounts(request).check_setup(body.token)
+
+
+@router.post("/setup/join")
+def join(body: JoinInput, request: Request):
+    _local_setup(request)
+    accounts(request).join(body.token, body.recovery_key)
+    return {"connected": True}
+
+
+@router.post("/setup/admin", status_code=201)
+def admin_setup(body: AdminSetup, request: Request, response: Response):
+    _local_setup(request)
+    accounts(request).enroll_admin(body.token, body.recovery_key, body.password, body.second_password, body.import_legacy)
+    return _session(request, response, ADMIN)
+
+
 @router.post("/login")
 def login(body: Credentials, request: Request, response: Response):
     _throttle(request)
@@ -133,8 +183,10 @@ def register(body: Credentials, request: Request, response: Response):
     if not accounts(request).config.signup_enabled:
         raise HTTPException(403, "New account registration is closed.")
     name = username(body.username)
-    accounts(request).register(name, body.password)
-    return _session(request, response, name)
+    service = accounts(request)
+    with service.lock:
+        service.register(name, body.password)
+        return _session(request, response, name)
 
 
 @router.get("/me")
@@ -169,7 +221,9 @@ def update_member(name: str, body: MemberUpdate, request: Request):
 def select_workspace(name: str, request: Request):
     require_admin(request)
     target = username(name)
-    accounts(request).select(request.cookies.get(COOKIE, ""), target)
+    service = accounts(request)
+    service.select(request.cookies.get(COOKIE, ""), target)
+    _prepare_workspace(service, target)
     return {"ok": True, "workspace": target}
 
 

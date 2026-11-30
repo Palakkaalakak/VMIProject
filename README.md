@@ -32,29 +32,27 @@ Settings come from environment variables or `.env` with the `VMI_` prefix (see `
 
 ## Accounts and shared data
 
-Create an account or sign in when VMI starts. Only the last username is remembered by the browser; the server session
-expires after 12 hours or at server restart. Each account owns its portfolios, watchlists, overrides, alerts, and saved
-scans. The **Portfolio history** metric buttons can be combined (for example, Equity + Free cash); percentage and dollar
-series use separate axes when mixed.
+VMI asks you to sign in or create an account every time you open it. The browser remembers only the last username;
+refreshing the same session does not require another sign-in. Accounts own their portfolios, watchlists, overrides,
+alerts and saved scans. In **Portfolio history**, select **Equity** and **Free cash** together (or other metrics).
 
-To enable the administrator, set two **new, distinct** secrets in the git-ignored `.env`. Sign in as `admin`, enter
-`VMI_ADMIN_PASSWORD`, then press Enter twice to reveal the field for `VMI_ADMIN_SECOND_PASSWORD`. The Admin tab can
-open another workspace, reset a password, or disable an account. Set `VMI_SIGNUP_ENABLED=false` after members register
-if you don't want additional signups. If you want the old local SQLite portfolios and watchlists copied to the admin
-workspace, set `VMI_IMPORT_LEGACY_TO_ADMIN=true` **before the first admin sign-in**; the original database is not changed.
+**First installation:** open VMI on localhost. The setup screen links to GitHub, where you can create a fine-grained
+access token for the private `Palakkaalakak/VMIProject` repository with **Contents: Read and write**. Paste it into VMI
+and click **Check repository**. The first completed setup sets the two passwords for the shared `admin` user, signs it
+in, and offers to copy any legacy local database. Save the generated team recovery key privately; it stays off GitHub.
+The app does not require `.env` changes, commands or hardcoded login passwords.
 
-GitHub backup is optional. Configure the following on the VMI **server**, not in a browser or in the repo:
+**Other installations:** in the same setup screen, enter a GitHub token scoped to the same repository and the team
+recovery key from the original setup. These give the installation write access and the ability to decrypt workspace
+backups, so set up only trusted computers. You can also connect ordinary members to an already configured VMI server
+over a trusted HTTPS connection, where they need only their VMI login. Do not expose the app to the public internet.
+After setup, use **Reconnect GitHub** on the sign-in screen to replace an expired token. New sign-ins and signups need
+GitHub access; established sessions can continue locally during a temporary outage.
 
-- `VMI_GITHUB_BACKUP_REPO`: `owner/repo` of a **private** repo with a `main` branch. VMI refuses to sync with public repos.
-- `VMI_GITHUB_TOKEN`: a fine-grained token limited to that repo with **Contents: Read and write**.
-- `VMI_BACKUP_KEY`: generate once using `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
-  Keep the key separately from GitHub; it is needed to restore accounts on another machine.
-
-The app periodically saves encrypted account snapshots and merges a shared fundamentals cache using the newest timestamp
-for each provider/ticker record. Only share data that your market-data agreement permits. GitHub is a backup and cache
-exchange, not a multi-writer database: use one VMI server for shared users and restore workspaces on a fresh server when
-moving machines. A conflicting account backup is reported in **Admin** without overwriting either copy. Admin can also
-run **Sync now**. Use VMI on localhost or a trusted HTTPS connection; do not expose the local workstation to the public internet.
+To sign in as `admin` again, type the first password, press Enter twice, and enter the second. The Admin tab can open member
+workspaces, reset passwords or disable accounts. Encrypted backups and the shared fundamentals cache sync periodically
+and can be triggered from **Admin → Sync now**. Keep one writer per workspace; conflicting backup updates are reported
+rather than overwritten. Only share market data your provider agreement permits.
 
 ## Features (status)
 

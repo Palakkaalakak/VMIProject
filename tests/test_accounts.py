@@ -14,10 +14,69 @@ from vmi.data.cache import TTLCache
 pytestmark = pytest.mark.with_login
 
 
-def test_signup_isolation_admin_challenge_and_session_revocation(tmp_path, monkeypatch):
-    manager = Accounts(Settings(data_dir=tmp_path, admin_password="test-first-pass", admin_second_password="test-second-pass"))
+@pytest.fixture
+def remote_repo(monkeypatch):
+    import json
+    from threading import Lock
+    from vmi.github_sync import GitHub
+
+    files, visibility, lock = {}, ["private"], Lock()
+
+    def remote(req):
+        parts = req.url.path.split("/contents/backups/vmi/v1/", 1)
+        if len(parts) == 1:
+            assert req.url.path == "/repos/Palakkaalakak/VMIProject"
+            return httpx.Response(200, json={"visibility": visibility[0]})
+        path = parts[1]
+        with lock:
+            if "/" not in path:
+                rows = [{"type": "file", "name": name.split("/")[1], "sha": sha}
+                        for name, (sha, _body) in files.items() if name.startswith(path + "/")]
+                return httpx.Response(200, json=rows) if rows else httpx.Response(404)
+            if req.method == "PUT":
+                data = json.loads(req.content)
+                assert data["branch"] == "main"
+                if data.get("sha") != files.get(path, (None,))[0]:
+                    return httpx.Response(422)
+                body = base64.b64decode(data["content"])
+                sha = hashlib.sha1(f"blob {len(body)}\0".encode() + body).hexdigest()
+                files[path] = sha, body
+                return httpx.Response(200, json={"content": {"sha": sha}})
+            if path not in files:
+                return httpx.Response(404)
+            sha, body = files[path]
+            if req.headers["accept"] == "application/vnd.github.raw+json":
+                return httpx.Response(200, content=body)
+            return httpx.Response(200, json={"sha": sha, "content": base64.b64encode(body).decode()})
+
+    real_init = GitHub.__init__
+
+    def init(github, *args):
+        real_init(github, *args)
+        base_url, headers = github.client.base_url, github.client.headers
+        github.client.close()
+        github.client = httpx.Client(base_url=base_url, headers=headers, transport=httpx.MockTransport(remote))
+
+    monkeypatch.setattr(GitHub, "__init__", init)
+    return files, visibility
+
+
+def setup_body():
+    return {"token": "test_token", "recovery_key": Fernet.generate_key().decode(),
+            "password": "test-first-pass", "second_password": "test-second-pass"}
+
+
+def local_client(manager, monkeypatch):
     monkeypatch.setitem(app.state._state, "accounts", manager)
-    alice, bob, admin = [TestClient(app) for _ in range(3)]
+    return TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50001))
+
+
+def test_signup_isolation_admin_challenge_and_session_revocation(tmp_path, monkeypatch, remote_repo):
+    manager = Accounts(Settings(data_dir=tmp_path))
+    alice, bob, admin = [local_client(manager, monkeypatch) for _ in range(3)]
+    setup = setup_body()
+    assert admin.post("/api/auth/setup/admin", json=setup).status_code == 201
+    assert admin.post("/api/auth/logout").status_code == 200
     credentials = {"username": "Alice", "password": "random-member-pass"}
     assert alice.get("/api/portfolios").status_code == 401
     assert alice.get("/api/ready").json()["ok"]
@@ -45,42 +104,15 @@ def test_signup_isolation_admin_challenge_and_session_revocation(tmp_path, monke
     assert bob.get("/api/portfolios").status_code == 401
 
 
-def test_private_backup_and_shared_cache_round_trip(tmp_path, monkeypatch):
+def test_private_backup_and_shared_cache_round_trip(tmp_path, monkeypatch, remote_repo):
     from vmi.data import cache
     from vmi.api import accounts as auth
 
-    files = {}
-    visibility = ["private"]
-
-    def remote(req):
-        parts = req.url.path.split("/contents/backups/vmi/v1/", 1)
-        if len(parts) == 1:
-            return httpx.Response(200, json={"visibility": visibility[0]})
-        path = parts[1]
-        if "/" not in path:
-            rows = [{"type": "file", "name": name.split("/")[1], "sha": sha} for name, (sha, _body) in files.items() if name.startswith(path + "/")]
-            return httpx.Response(200, json=rows) if rows else httpx.Response(404)
-        if req.method == "PUT":
-            import json
-            data = json.loads(req.content)
-            assert data["branch"] == "main"
-            assert data.get("sha") == files.get(path, (None,))[0]
-            body = base64.b64decode(data["content"])
-            sha = hashlib.sha1(f"blob {len(body)}\0".encode() + body).hexdigest()
-            files[path] = sha, body
-            return httpx.Response(200, json={"content": {"sha": sha}})
-        assert req.headers["accept"] == "application/vnd.github.raw+json"
-        return httpx.Response(200, content=files[path][1])
-
-    def server(root):
-        accounts = Accounts(Settings(data_dir=root, github_token="test-token", backup_key=key, github_backup_repo="test/private"))
-        accounts.github.client = httpx.Client(base_url=accounts.github.client.base_url, transport=httpx.MockTransport(remote))
-        return accounts
-
-    key = Fernet.generate_key().decode()
-    a = server(tmp_path / "a")
-    monkeypatch.setitem(app.state._state, "accounts", a)
-    client = TestClient(app)
+    files, visibility = remote_repo
+    setup = setup_body()
+    a = Accounts(Settings(data_dir=tmp_path / "a"))
+    client = local_client(a, monkeypatch)
+    assert client.post("/api/auth/setup/admin", json=setup).status_code == 201
     credentials = {"username": "alice", "password": "member-secret"}
     assert client.post("/api/auth/register", json=credentials).status_code == 201
     assert client.post("/api/portfolios", json={"name": "My backed-up portfolio"}).status_code == 200
@@ -94,10 +126,10 @@ def test_private_backup_and_shared_cache_round_trip(tmp_path, monkeypatch):
     a.sync()
     assert files == initial
 
-    b = server(tmp_path / "b")
-    monkeypatch.setitem(app.state._state, "accounts", b)
+    b = Accounts(Settings(data_dir=tmp_path / "b"))
     monkeypatch.setattr(cache, "_cache", TTLCache(tmp_path / "second-cache.sqlite"))
-    other = TestClient(app)
+    other = local_client(b, monkeypatch)
+    assert other.post("/api/auth/setup/join", json={"token": setup["token"], "recovery_key": setup["recovery_key"]}).status_code == 200
     assert other.post("/api/auth/login", json=credentials).status_code == 200
     assert any(p["name"] == "My backed-up portfolio" for p in other.get("/api/portfolios").json())
     b.sync()
@@ -105,7 +137,58 @@ def test_private_backup_and_shared_cache_round_trip(tmp_path, monkeypatch):
     assert cache.get_cache().get("wlcompact:alice:ABC") is None
     assert auth.COOKIE in other.cookies
 
+    a.manage("alice", enabled=False)
+    b.sync()
+    assert other.get("/api/portfolios").status_code == 401
+    assert other.post("/api/auth/login", json=credentials).status_code == 401
+
     visibility[0] = "public"
     b.github._verified = 0
     with pytest.raises(RuntimeError, match="private"):
         b.github.files("accounts")
+
+
+def test_first_setup_is_global_and_race_safe(tmp_path, monkeypatch, remote_repo):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from vmi.account_setup import ADMIN_ENTRY
+    from vmi.github_sync import GitHub
+
+    files, _ = remote_repo
+    first, second = [Accounts(Settings(data_dir=tmp_path / name)) for name in ("first", "second")]
+    setups = [setup_body(), setup_body()]
+    original = GitHub.entry
+    barrier = Barrier(2)
+
+    def entry(github, path):
+        result = original(github, path)
+        if path == ADMIN_ENTRY and result is None:
+            barrier.wait(timeout=5)
+        return result
+
+    def enroll(args):
+        service, data = args
+        try:
+            service.enroll_admin(data["token"], data["recovery_key"], data["password"], data["second_password"])
+            return True
+        except RuntimeError as exc:
+            assert "another installation" in str(exc)
+            return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GitHub, "entry", entry)
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(enroll, zip((first, second), setups)))
+    assert results.count(True) == 1
+    assert set(files) == {ADMIN_ENTRY}
+    winner = setups[results.index(True)]
+    other = second if results[0] else first
+    assert not other.connection_file.exists()
+    assert other.check_setup(winner["token"]) == {"admin_exists": True}
+    with pytest.raises(ValueError, match="recovery key"):
+        other.join(winner["token"], Fernet.generate_key().decode())
+    other.join(winner["token"], winner["recovery_key"])
+    restarted = Accounts(other.config)
+    assert restarted.admin_login(restarted.challenge(winner["password"]), winner["second_password"])
+    assert winner["password"].encode() not in files[ADMIN_ENTRY][1]
+    assert winner["recovery_key"].encode() not in files[ADMIN_ENTRY][1]

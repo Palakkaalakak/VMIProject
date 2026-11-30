@@ -1092,3 +1092,13 @@ See `git log`, `docs/CALIBRATION.md` (valuation calibration history) and `docs/G
   refuses public targets. No live account data was uploaded. API reference: https://docs.github.com/en/rest/repos/contents.
 - Offline regression coverage includes access isolation, challenge replay, session revocation, encrypted backup/restore,
   and heatmap behavior during refresh and provider failure. GitHub backup integration is exercised with mocked HTTP.
+
+
+## 2026-11-30 — GUI-only shared account setup
+
+- Verified the code repository now reports private. Localhost setup connects to it and uses a create-only GitHub Contents
+  write to choose one administrator across installations; no built-in or environment-based admin password.
+- The initial UI generates the recovery key, and later installations join rather than choosing their own passwords.
+  Member sign-ins read the same encrypted identity records; workspace and fundamentals backups retain their existing sync.
+- The launcher always opens the sign-in UI, even if it reuses the server. Tests simulate simultaneous enrollment, joining
+  and backup/restore without writing to the live GitHub repository.

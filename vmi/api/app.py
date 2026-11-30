@@ -18,6 +18,8 @@ from io import StringIO
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -74,7 +76,7 @@ async def _watch_loop(accounts: Accounts):
 async def _sync_loop(accounts: Accounts):
     while True:
         await asyncio.to_thread(accounts.sync)
-        await asyncio.sleep(120)
+        await asyncio.sleep(120 if accounts.last_sync else 15)
 
 
 @asynccontextmanager
@@ -83,9 +85,7 @@ async def lifespan(app: FastAPI):
     gateway().start()
     from vmi.data.ibportal import job
     job.autosync()
-    tasks = [asyncio.create_task(_watch_loop(accounts))]
-    if accounts.github:
-        tasks.append(asyncio.create_task(_sync_loop(accounts)))
+    tasks = [asyncio.create_task(_watch_loop(accounts)), asyncio.create_task(_sync_loop(accounts))]
     try:
         yield
     finally:
@@ -97,6 +97,13 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="VMI Toolkit", version="0.2.0", lifespan=lifespan, default_response_class=SafeJSONResponse)
 app.middleware("http")(auth.admit)
 app.include_router(auth.router)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, exc):
+    if request.url.path.startswith("/api/auth/"):
+        return JSONResponse(status_code=422, content={"detail": "Check the fields and try again."})
+    return await request_validation_exception_handler(request, exc)
 
 
 @app.exception_handler(ValueError)

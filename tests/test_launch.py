@@ -43,7 +43,7 @@ def test_already_running_app_is_detected_and_not_started_twice(monkeypatch):
     monkeypatch.setattr(launch.webbrowser, "open", lambda url: opened.append(url))
     monkeypatch.setattr(launch.subprocess, "Popen", lambda *a, **k: (_ for _ in ()).throw(AssertionError("started a second server")))
     assert launch.is_up(port)
-    assert launch.serve(port) == 0 and opened == [f"http://localhost:{port}"]
+    assert launch.serve(port) == 0 and opened == [f"http://localhost:{port}/?sign-in=1"]
     srv.shutdown()
 
 
