@@ -3,6 +3,11 @@ per-ticker valuation overrides and scan results. One module = one schema; busine
 """
 from __future__ import annotations
 
+from functools import lru_cache
+from threading import RLock
+
+from vmi.workspaces import workspace
+
 import json
 from pathlib import Path
 from datetime import datetime, timezone
@@ -250,8 +255,29 @@ _engine = None
 _Session: sessionmaker | None = None
 
 
+_workspace_lock = RLock()
+
+
+@lru_cache(maxsize=None)
+def _workspace_db(path):
+    from sqlalchemy.engine import URL
+
+    eng = create_engine(URL.create("sqlite", database=str(path)), future=True,
+                        connect_args={"check_same_thread": False, "timeout": 30})
+    Base.metadata.create_all(eng)
+    _add_missing_columns(eng)
+    return eng, sessionmaker(eng, expire_on_commit=False)
+
+
+def _scoped_db(path):
+    with _workspace_lock:
+        return _workspace_db(path)
+
+
 def engine():
     global _engine, _Session
+    if (path := workspace.get()) is not None:
+        return _scoped_db(path)[0]
     if _engine is None:
         _engine = create_engine(get_settings().database_url, future=True,
                                 connect_args={"check_same_thread": False, "timeout": 30})
@@ -288,6 +314,8 @@ def _add_missing_columns(eng) -> None:
 
 
 def session() -> Session:
+    if (path := workspace.get()) is not None:
+        return _scoped_db(path)[1]()
     engine()
     assert _Session is not None
     return _Session()

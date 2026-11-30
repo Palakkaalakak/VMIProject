@@ -7,9 +7,9 @@ import { sectorLayout, heatColor, HEAT_LIMITS } from "../treemap.js";
 const METRICS = [["change_1d", "1 day"], ["change_1m", "1 month"], ["ytd", "Year to date"], ["price_vs_iv", "Price vs intrinsic value (−20% = undervalued)"]];
 const W = 1200, H = 700;
 const pct = (v, d = 2) => (v == null ? "—" : `${v > 0 ? "+" : ""}${(v * 100).toFixed(d)}%`);
-let metric = "change_1d", request = 0, timer;
+let metric = "change_1d", generation = 0, timer, data;
 const pending = "Loading the first market snapshot…";
-export function destroy() { ++request; clearTimeout(timer); }
+export function destroy() { ++generation; clearTimeout(timer); }
 
 export async function render(root) {
   destroy();

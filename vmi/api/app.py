@@ -23,11 +23,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from vmi import ai_settings, store
+from vmi.accounts import Accounts
+from vmi.api import accounts as auth
 from vmi.api.jsonsafe import SafeJSONResponse, SafeRoute, clean
-from vmi.config import ROOT
+from vmi.config import ROOT, get_settings
 from vmi.data import ib_fundamentals, market
 from vmi.data.ib import gateway
 from vmi.rules import RULES
+from vmi.workspaces import workspace
 
 log = logging.getLogger("vmi.api")
 STATIC = ROOT / "static"
@@ -38,13 +41,13 @@ def _daily_option_snapshots() -> None:
     from vmi.data.cache import get_cache
     from vmi.options import book
 
-    key = f"optionbook:daily:{__import__('datetime').date.today()}"
+    key = f"optionbook:daily:{workspace.get()}:{__import__('datetime').date.today()}"
     if not get_cache().get(key, 2 * 86400):
         book.snapshot_all("daily")
         get_cache().set(key, 1)
 
 
-async def _watch_loop():
+async def _watch_loop(accounts: Accounts):
     """Every minute: watchlist alerts, tranche-plan automation (incl. offline backfill), then the throttled daily
     journal marks and option snapshots. Each job fails on its own."""
     from vmi.paper import autotrade, journal
@@ -53,28 +56,47 @@ async def _watch_loop():
     jobs = (("watchlist check", wl.check_all), ("tranche plans", autotrade.run),
             ("daily marks", journal.record_all_if_due), ("option snapshots", _daily_option_snapshots))
     while True:
-        for name, fn in jobs:
+        for member in accounts.names():
+            if not accounts.db(member).exists() or not (accounts.record(member) or {}).get("enabled"):
+                continue
+            token = workspace.set(accounts.db(member))
             try:
-                await asyncio.to_thread(fn)
-            except Exception as exc:
-                log.info("%s failed: %s", name, exc)
+                for name, fn in jobs:
+                    try:
+                        await asyncio.to_thread(fn)
+                    except Exception as exc:
+                        log.info("%s failed: %s", name, exc)
+            finally:
+                workspace.reset(token)
         await asyncio.sleep(60)
+
+
+async def _sync_loop(accounts: Accounts):
+    while True:
+        await asyncio.to_thread(accounts.sync)
+        await asyncio.sleep(120)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    store.engine()
-    from vmi.paper.engine import ensure_default_portfolios
-    ensure_default_portfolios()
+    accounts = app.state.accounts = Accounts(get_settings())
     gateway().start()
     from vmi.data.ibportal import job
     job.autosync()
-    task = asyncio.create_task(_watch_loop())
-    yield
-    task.cancel()
+    tasks = [asyncio.create_task(_watch_loop(accounts))]
+    if accounts.github:
+        tasks.append(asyncio.create_task(_sync_loop(accounts)))
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(title="VMI Toolkit", version="0.2.0", lifespan=lifespan, default_response_class=SafeJSONResponse)
+app.middleware("http")(auth.admit)
+app.include_router(auth.router)
 
 
 @app.exception_handler(ValueError)
@@ -92,6 +114,11 @@ sysr = APIRouter(prefix="/api", tags=["system"], route_class=SafeRoute)
 
 
 from vmi.version import version  # noqa: E402
+
+
+@sysr.get("/ready", include_in_schema=False)
+def ready(request: Request):
+    return {"ok": hasattr(request.app.state, "accounts"), "version": version()}
 
 
 @sysr.get("/health")
@@ -228,14 +255,18 @@ def get_override(symbol: str):
 
 
 @ar.put("/{symbol}/override")
-def put_override(symbol: str, body: OverrideIn):
+def put_override(symbol: str, body: OverrideIn, request: Request):
     from vmi.overrides import validate
+    if body.commit:
+        auth.require_admin(request)
     write = store.set_judgement if body.commit else store.set_override
     return write(symbol, validate(body.data), body.note, clear_all=body.replace)
 
 
 @ar.delete("/{symbol}/override")
-def delete_override(symbol: str, commit: bool = False):
+def delete_override(symbol: str, request: Request, commit: bool = False):
+    if commit:
+        auth.require_admin(request)
     return (store.set_judgement if commit else store.set_override)(symbol, None, "", clear_all=True)
 
 

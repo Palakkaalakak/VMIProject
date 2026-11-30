@@ -9,8 +9,6 @@ from __future__ import annotations
 import logging
 import threading
 import time
-import threading
-import time
 
 import pandas as pd
 
@@ -66,121 +64,80 @@ def _latest_scan_ivs() -> tuple[dict[str, float], int | None]:
     return {r["symbol"]: r["intrinsic_value"] for r in res.get("results", []) if r.get("intrinsic_value")}, res.get("run_id")
 
 
-CACHE_KEY = "heatmap:sp500:v2"
-_lock = threading.Lock()
-_refreshing = False
-_error = None
-_retry_after = 0.0
-
-
-def _snapshot():
-    from vmi.data import http
-    from vmi.data.jsobj import find_objects
-
-    html = http.get("https://stockanalysis.com/list/sp-500-stocks/", expect_json=False, retries=0)
-    return {r["s"].replace(".", "-"): r for r in find_objects(html, "{no:")
-            if isinstance(r, dict) and r.get("s") and isinstance(r.get("marketCap"), (int, float))}
-
-
-def _refresh():
-    global _refreshing, _error, _retry_after
-    cache = get_cache()
-    try:
-        try:
-            snapshot = _snapshot()
-        except Exception:
-            log.info("Heatmap snapshot unavailable", exc_info=True)
-            snapshot = {}
-        members = universe.sp500()
-        caps = {sym: row["marketCap"] for sym, row in snapshot.items()}
-        old = cache.get(CACHE_KEY, allow_stale=True) or {}
-        if len(caps) < len(members) * 0.9:
-            caps = {**{t["symbol"]: t["market_cap"] for t in old.get("tiles", [])}, **caps}
-            if len(caps) < len(members) * 0.9:
-                try:
-                    caps = {**{r["symbol"]: r["market_cap"] for r in universe.us_market() if r["market_cap"]}, **caps}
-                except Exception:
-                    log.info("Heatmap market caps unavailable", exc_info=True)
-        tiles = build_tiles(members, caps, {}, {})
-        if not tiles:
-            raise RuntimeError("No market caps are available from the heatmap providers.")
-        # Publish the market snapshot immediately on cold starts, without waiting for 500 histories.
-        if not old and snapshot:
-            for tile in tiles:
-                row = snapshot.get(tile["symbol"], {})
-                tile["price"] = row.get("price")
-                change = row.get("change")
-                tile["change_1d"] = change / 100 if isinstance(change, (float, int)) else None
-            cache.set(CACHE_KEY, {"tiles": tiles, "n_members": len(members), "snapshot_only": True})
-        hist = market.bulk_history([t["symbol"] for t in tiles], "2y", timeout=5)
-        if not hist:
-            raise RuntimeError("Historical prices are temporarily unavailable; showing the last available data.")
-        updated = build_tiles(members, caps, hist, {})
-        previous = cache.get(CACHE_KEY, allow_stale=True) or {}
-        prior_tiles = {t["symbol"]: t for t in previous.get("tiles", [])}
-        for tile in updated:
-            prior = prior_tiles.get(tile["symbol"])
-            if tile["price"] is None and prior:
-                tile.update({k: prior.get(k) for k in ("price", "as_of", "change_1d", "change_1m", "ytd")})
-        cache.set(CACHE_KEY, {"tiles": updated, "n_members": len(members), "snapshot_only": False})
-    except Exception as exc:
-        log.warning("Heatmap refresh failed: %s", exc)
-        with _lock:
-            _error = "Some market data is temporarily unavailable. Try again shortly."
-            _retry_after = time.monotonic() + 60
-    finally:
-        with _lock:
-            _refreshing = False
-
-
 SNAPSHOT = "heatmap:sp500:v2"
 _refresh_lock = threading.Lock()
 _retry_after = 0.0
 _refresh_error = None
 
 
-def _market_caps() -> dict:
+def _market_snapshot() -> dict:
     from vmi.data import http
     from vmi.data.jsobj import find_objects
 
     def fetch():
-        try:
-            html = http.get("https://stockanalysis.com/list/sp-500-stocks/", retries=0, expect_json=False)
-            caps = {r["s"].replace(".", "-"): r["marketCap"] for r in find_objects(html, "{no:")
-                    if isinstance(r, dict) and r.get("s") and r.get("marketCap")}
-            if len(caps) >= 450:
-                return caps
-        except Exception as exc:
-            log.info("S&P 500 cap list unavailable: %s", exc)
-        return {r["symbol"]: r["market_cap"] for r in universe.us_market()}
+        html = http.get("https://stockanalysis.com/list/sp-500-stocks/", retries=0, expect_json=False)
+        rows = {r["s"].replace(".", "-"): r for r in find_objects(html, "{no:")
+                if isinstance(r, dict) and r.get("s") and r.get("marketCap")}
+        if len(rows) < 450:
+            raise RuntimeError("Incomplete cap snapshot")
+        return rows
 
-    return get_cache().get_or_set("heatmap:caps", 86400, fetch)
+    try:
+        return get_cache().get_or_set("heatmap:market-snapshot", TTL, fetch)
+    except Exception as exc:
+        log.info("S&P 500 market snapshot unavailable: %s", exc)
+        return {r["symbol"]: {"marketCap": r["market_cap"]} for r in universe.us_market()}
 
 
 def _refresh(cache):
     global _retry_after, _refresh_error
     try:
-        members = universe.sp500()
-        caps = _market_caps()
+        snapshot = _market_snapshot()
+        caps = {s: r["marketCap"] for s, r in snapshot.items()}
+        # Use the cached sector metadata (if available). A slow constituent feed must not block a cold map.
+        members = cache.get("universe:sp500", allow_stale=True)
+        if not members and sum(bool(r.get("n")) for r in snapshot.values()) >= 450:
+            members = [{"symbol": s, "name": r["n"], "sector": r.get("sector") or "Other"}
+                       for s, r in snapshot.items() if r.get("n")]
+        if not members:
+            members = universe.sp500()
         symbols = sorted((m["symbol"] for m in members if caps.get(m["symbol"], 0) > 0),
                          key=caps.__getitem__, reverse=True)
         if not symbols:
             raise RuntimeError("No constituent market caps returned")
-        prior = cache.get(SNAPSHOT, allow_stale=True) or {}
+        prior = cache.get(SNAPSHOT, allow_stale=True) or cache.get("heatmap:sp500", allow_stale=True) or {}
         history = {}
 
         def publish(complete):
             tiles = build_tiles(members, caps, history, {})
             previous = {t["symbol"]: t for t in prior.get("tiles", []) if t["price"] is not None}
-            tiles = [previous.get(t["symbol"], t) if t["price"] is None else t for t in tiles]
+            for tile in tiles:
+                if tile["price"] is not None:
+                    continue
+                symbol = tile["symbol"]
+                if symbol in previous:
+                    old = previous[symbol]
+                    tile.update({k: old.get(k) for k in ("price", "as_of", "change_1d", "change_1m", "ytd")})
+                else:
+                    tile["price"] = snapshot.get(symbol, {}).get("price")
+                    change = snapshot.get(symbol, {}).get("change")
+                    if isinstance(change, (float, int)):
+                        tile["change_1d"] = change / 100
             cache.set(SNAPSHOT, {"tiles": tiles, "n_members": len(members),
                                  "n_priced": sum(t["price"] is not None for t in tiles),
-                                 "complete": complete})
+                                 "complete": complete, "snapshot_only": not history})
 
         if not prior.get("tiles"):
             publish(False)
+        if not cache.get("universe:sp500", universe.get_settings().ttl_universe):
+            try:
+                members = universe.sp500()
+                if not prior.get("tiles"):
+                    publish(False)
+            except Exception:
+                log.info("S&P 500 sectors unavailable; keeping market snapshot")
         for i in range(0, len(symbols), 64):
-            history.update(market.bulk_history(symbols[i:i + 64], "1y"))
+            history.update(market.bulk_history(symbols[i:i + 64], "2y", timeout=5))
             if history:
                 publish(False)
         if not history:
@@ -199,7 +156,7 @@ def get_heatmap(metric: str) -> dict:
     if metric not in METRICS:
         raise ValueError(f"metric must be one of {', '.join(METRICS)}")
     cache = get_cache()
-    data = cache.get(SNAPSHOT, allow_stale=True) or {"tiles": [], "n_members": 0, "n_priced": 0}
+    data = cache.get(SNAPSHOT, allow_stale=True) or cache.get("heatmap:sp500", allow_stale=True) or {"tiles": [], "n_members": 0, "n_priced": 0}
     stale = not data.get("complete") or (cache.age(SNAPSHOT) or 0) >= TTL
     if stale and time.monotonic() >= _retry_after and _refresh_lock.acquire(blocking=False):
         threading.Thread(target=_refresh, args=(cache,), daemon=True, name="vmi-heatmap").start()

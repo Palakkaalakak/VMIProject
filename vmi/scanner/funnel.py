@@ -21,7 +21,10 @@ import logging
 import threading
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
+from contextvars import copy_context
+
+from vmi.workspaces import WorkspaceExecutor, workspace
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Callable
@@ -89,6 +92,14 @@ class ScanState:
 
 STATE = ScanState()
 _lock = threading.Lock()
+_workspace_states = {}
+
+
+def _state():
+    key = workspace.get()
+    if key is None:
+        return STATE
+    return _workspace_states.get(key) or _workspace_states.setdefault(key, ScanState())
 
 
 # ------------------------------------------------------------------------------------------ stages
@@ -110,9 +121,9 @@ def _apply_size(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
             continue
         c.market_cap = c.market_cap or r.get("market_cap") or 0.0
         if (r.get("market_cap") or 0) < p.min_market_cap:
-            STATE.dropped[c.symbol] = f"Size: market cap ${(r.get('market_cap') or 0) / 1e9:.1f}B < ${p.min_market_cap / 1e9:g}B"
+            _state().dropped[c.symbol] = f"Size: market cap ${(r.get('market_cap') or 0) / 1e9:.1f}B < ${p.min_market_cap / 1e9:g}B"
         elif (r.get("price") or 0) < p.min_price:
-            STATE.dropped[c.symbol] = f"Size: price ${r.get('price') or 0:.2f} < ${p.min_price:g}"
+            _state().dropped[c.symbol] = f"Size: price ${r.get('price') or 0:.2f} < ${p.min_price:g}"
         else:
             out.append(c)
     return out
@@ -130,13 +141,13 @@ def stage_universe(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
     out = []
     for r in universe.us_market():
         if not universe.is_common_stock(r):
-            STATE.dropped[r["symbol"]] = "not a common stock"
+            _state().dropped[r["symbol"]] = "not a common stock"
             continue
         if r["market_cap"] < p.min_market_cap or r["price"] < p.min_price:
             continue
         rec = tm.get(r["symbol"]) or tm.get(r["symbol"].replace("-", "."))
         if not rec:
-            STATE.dropped[r["symbol"]] = "no SEC filer record (foreign/OTC) — use universe=list to force"
+            _state().dropped[r["symbol"]] = "no SEC filer record (foreign/OTC) — use universe=list to force"
             continue
         out.append(Candidate(r["symbol"], r["name"], rec["cik"], r["market_cap"], r["sector"], r["industry"]))
     return out
@@ -151,7 +162,7 @@ def stage_no_moat_industry(cands: list[Candidate], p: ScanParams) -> list[Candid
     out = []
     for c in cands:
         if c.industry and is_no_moat_industry(c.sector, c.industry):
-            STATE.dropped[c.symbol] = f"Industry: no moat ({c.industry})"
+            _state().dropped[c.symbol] = f"Industry: no moat ({c.industry})"
         else:
             out.append(c)
     return out
@@ -173,7 +184,7 @@ def _frame_series(concept: str, years: list[int]) -> dict[int, list[float | None
 
 def stage_track_record(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
     years = _calendar_years(6)
-    STATE.message = f"SEC frames {years[0]}–{years[-1]} (revenue, NI, operating income, CFO, equity)"
+    _state().message = f"SEC frames {years[0]}–{years[-1]} (revenue, NI, operating income, CFO, equity)"
     rev = _frame_series("revenue", years)
     ni = _frame_series("net_income", years)
     oi = _frame_series("operating_income", years)
@@ -192,7 +203,7 @@ def stage_track_record(cands: list[Candidate], p: ScanParams) -> list[Candidate]
         rt = trend(rv, r.max_down_years_5y, 4)
         if not rt.consistent:
             growth = (rv[-1] / rv[-2] - 1) if len(rv) >= 2 and rv[-2] > 0 else 0
-            STATE.dropped[c.symbol] = f"Step 1: revenue {rt.reason}"
+            _state().dropped[c.symbol] = f"Step 1: revenue {rt.reason}"
             continue
         nv = [v for v in ni.get(c.cik, []) if v is not None]
         ov = [v for v in oi.get(c.cik, []) if v is not None]
@@ -203,11 +214,11 @@ def stage_track_record(cands: list[Candidate], p: ScanParams) -> list[Candidate]
             if p.include_speculative and growth >= RULES.speculative.min_revenue_growth:
                 c.notes["speculative"] = True
             elif len(nv) >= 4 or len(ov) >= 4:
-                STATE.dropped[c.symbol] = "Step 1: net income / operating income not consistently increasing"
+                _state().dropped[c.symbol] = "Step 1: net income / operating income not consistently increasing"
                 continue
         margins = [n / r_ for r_, n in zip(rev.get(c.cik, []), ni.get(c.cik, [])) if r_ and n is not None and r_ > 0]
         if len(margins) >= 5 and falling_streak(margins) >= r.reject_if_margin_falls_n_years - 1:   # Adam: REJECT if margins fell 5 straight years
-            STATE.dropped[c.symbol] = f"Step 1: net margin fell {falling_streak(margins)} years in a row"
+            _state().dropped[c.symbol] = f"Step 1: net margin fell {falling_streak(margins)} years in a row"
             continue
         c.notes["revenue_cagr"] = rt.cagr
         cv = [v for v in cfo.get(c.cik, []) if v is not None]
@@ -230,7 +241,7 @@ def stage_profitability(cands: list[Candidate], p: ScanParams) -> list[Candidate
         c.notes["roe_proxy"] = roe
         floor = RULES.profitability.min_roe if p.min_roe is None else p.min_roe
         if roe < floor:
-            STATE.dropped[c.symbol] = f"Step 4: ROE {roe:.1%} < {floor:.0%}"
+            _state().dropped[c.symbol] = f"Step 4: ROE {roe:.1%} < {floor:.0%}"
             continue
         out.append(c)
     return out
@@ -247,7 +258,7 @@ def stage_long_term_chart(cands: list[Candidate], p: ScanParams) -> list[Candida
     by = {c.symbol: c for c in cands}
     for i in range(0, len(syms), 150):
         chunk = syms[i:i + 150]
-        STATE.message = f"10-year monthly charts {i + len(chunk)}/{len(syms)}"
+        _state().message = f"10-year monthly charts {i + len(chunk)}/{len(syms)}"
         try:
             data = yf.download([s.replace(".", "-") for s in chunk], period="10y", interval="1mo",
                                group_by="ticker", auto_adjust=True, threads=True, progress=False)
@@ -278,7 +289,7 @@ def stage_long_term_chart(cands: list[Candidate], p: ScanParams) -> list[Candida
             if sl and sl["angle_deg"] >= RULES.moat.ten_year_min_degrees:
                 out.append(by[s])
             else:
-                STATE.dropped[s] = (f"Lesson 6: 10-year chart not in a clear uptrend (fitted line {sl['angle_deg']:.1f} degrees, "
+                _state().dropped[s] = (f"Lesson 6: 10-year chart not in a clear uptrend (fitted line {sl['angle_deg']:.1f} degrees, "
                                     f"needs {RULES.moat.ten_year_min_degrees:g})")
     return out
 
@@ -340,21 +351,21 @@ def stage_deep(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
     def work(c: Candidate):
         return c, *_deep_report(c, (overrides.get(c.symbol) or {}).get("data"), p)
 
-    with ThreadPoolExecutor(max_workers=p.workers) as ex:
+    with WorkspaceExecutor(max_workers=p.workers) as ex:
         futs = [ex.submit(work, c) for c in todo]
         for fut in as_completed(futs):
             done += 1
-            STATE.progress = 0.6 + 0.4 * done / max(1, len(todo))
+            _state().progress = 0.6 + 0.4 * done / max(1, len(todo))
             try:
                 c, rep, cached = fut.result()
             except Exception as exc:
-                STATE.message = f"deep analysis error: {exc}"
+                _state().message = f"deep analysis error: {exc}"
                 continue
             hits += cached
-            STATE.message = f"deep analysis {done}/{len(todo)} — {c.symbol}" + (f" ({hits} from cache)" if hits else "")
+            _state().message = f"deep analysis {done}/{len(todo)} — {c.symbol}" + (f" ({hits} from cache)" if hits else "")
             why = failed_required_steps(rep, p.require_steps)
             if why:
-                STATE.dropped[c.symbol] = why
+                _state().dropped[c.symbol] = why
                 if p.runner_ups and not rep.get("quick_rejected") and misses(rep, p.require_steps) <= p.runner_up_misses:
                     row = compact(rep, c)
                     row.update(runner_up=True, missed=why, misses=misses(rep, p.require_steps))
@@ -364,7 +375,7 @@ def stage_deep(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
     results.sort(key=lambda r: (not r["great_business"], -(r.get("margin_of_safety") or -9)))
     kept = {r["symbol"] for r in results}
     near.sort(key=lambda t: (t[0], -t[1]["steps_passed"], -(t[1].get("margin_of_safety") or -9)))
-    STATE.results = results + [row for _, row, _ in near[: p.runner_up_count]]
+    _state().results = results + [row for _, row, _ in near[: p.runner_up_count]]
     return [c for c in todo if c.symbol in kept]
 
 
@@ -427,7 +438,7 @@ def _restore_pinned(cands: list[Candidate], pinned: dict[str, Candidate]) -> lis
     have = {c.symbol for c in cands}
     back = [c for sym, c in pinned.items() if sym not in have]
     for c in back:
-        why = STATE.dropped.pop(c.symbol, "")
+        why = _state().dropped.pop(c.symbol, "")
         c.notes["pinned"] = f"judgement override — kept despite pre-filter ({why})" if why else "judgement override"
     return back + cands
 
@@ -436,15 +447,15 @@ def _restore_pinned(cands: list[Candidate], pinned: dict[str, Candidate]) -> lis
 def run(params: dict | None = None) -> dict:
     p = ScanParams.from_dict(params)
     with _lock:
-        if STATE.running:
+        if _state().running:
             raise RuntimeError("a scan is already running")
-        STATE.__init__()
-        STATE.running, STATE.started = True, time.time()
+        _state().__init__()
+        _state().running, _state().started = True, time.time()
     with store.session() as s:
         row = store.ScanRun(universe=p.universe, params=p.__dict__, status="running")
         s.add(row)
         s.commit()
-        STATE.run_id = row.id
+        _state().run_id = row.id
     cands: list[Candidate] = []
     pinned: dict[str, Candidate] = {}
     from vmi import settings as rule_settings
@@ -454,8 +465,8 @@ def run(params: dict | None = None) -> dict:
     try:
         with rule_settings.temporary(changes, course_defaults=course):
             for i, (name, fn) in enumerate(STAGES):
-                STATE.stage = name
-                STATE.progress = min(0.6, i / (len(STAGES) - 1) * 0.6)
+                _state().stage = name
+                _state().progress = min(0.6, i / (len(STAGES) - 1) * 0.6)
                 t0 = time.time()
                 n_in = len(cands)
                 if name == "deep":
@@ -463,42 +474,42 @@ def run(params: dict | None = None) -> dict:
                 cands = fn(cands, p)
                 if name == "universe":
                     pinned = _pinned_candidates(cands)
-                STATE.funnel.append({"stage": name, "in": n_in, "out": len(cands), "secs": round(time.time() - t0, 1)})
+                _state().funnel.append({"stage": name, "in": n_in, "out": len(cands), "secs": round(time.time() - t0, 1)})
             status = "done"
     except Exception as exc:
-        STATE.error = f"{type(exc).__name__}: {exc}"
+        _state().error = f"{type(exc).__name__}: {exc}"
         log.error("scan failed: %s", traceback.format_exc())
         status = "error"
     finally:
-        STATE.running = False
-        STATE.finished = time.time()
-        STATE.stage = status
-        STATE.progress = 1.0
+        _state().running = False
+        _state().finished = time.time()
+        _state().stage = status
+        _state().progress = 1.0
         with store.session() as s:
-            row = s.get(store.ScanRun, STATE.run_id)
+            row = s.get(store.ScanRun, _state().run_id)
             row.finished_at, row.status, row.funnel, row.results = store.now(), status, \
-                {"stages": STATE.funnel, "dropped_count": len(STATE.dropped), "error": STATE.error}, STATE.results
+                {"stages": _state().funnel, "dropped_count": len(_state().dropped), "error": _state().error}, _state().results
             s.commit()
     return status_dict()
 
 
 def start_background(params: dict | None = None) -> dict:
-    if STATE.running:
+    if _state().running:
         raise RuntimeError("a scan is already running")
-    threading.Thread(target=run, args=(params,), daemon=True, name="vmi-scan").start()
+    threading.Thread(target=copy_context().run, args=(run, params), daemon=True, name="vmi-scan").start()
     time.sleep(0.2)
     return status_dict()
 
 
 def status_dict() -> dict:
-    return {"run_id": STATE.run_id, "running": STATE.running, "stage": STATE.stage, "progress": round(STATE.progress, 3),
-            "message": STATE.message, "funnel": STATE.funnel, "n_results": len(STATE.results), "error": STATE.error,
-            "elapsed": round(((time.time() if STATE.running else (STATE.finished or time.time())) - STATE.started), 1) if STATE.started else 0}
+    return {"run_id": _state().run_id, "running": _state().running, "stage": _state().stage, "progress": round(_state().progress, 3),
+            "message": _state().message, "funnel": _state().funnel, "n_results": len(_state().results), "error": _state().error,
+            "elapsed": round(((time.time() if _state().running else (_state().finished or time.time())) - _state().started), 1) if _state().started else 0}
 
 
 def latest_results(run_id: int | None = None) -> dict:
-    if STATE.results and (run_id is None or run_id == STATE.run_id):
-        return {"run_id": STATE.run_id, "results": STATE.results, "funnel": STATE.funnel}
+    if _state().results and (run_id is None or run_id == _state().run_id):
+        return {"run_id": _state().run_id, "results": _state().results, "funnel": _state().funnel}
     with store.session() as s:
         from sqlalchemy import select
         q = select(store.ScanRun).order_by(store.ScanRun.id.desc())
@@ -543,4 +554,4 @@ def list_saved() -> list[dict]:
 
 
 def dropped_reasons(limit: int = 2000) -> dict[str, str]:
-    return dict(list(STATE.dropped.items())[:limit])
+    return dict(list(_state().dropped.items())[:limit])

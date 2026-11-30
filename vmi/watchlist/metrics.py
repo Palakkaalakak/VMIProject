@@ -3,7 +3,7 @@ fetched with a small thread pool. A symbol that fails gets nulls and an `error` 
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from vmi.workspaces import WorkspaceExecutor, workspace
 
 from vmi import store
 from vmi.data.cache import get_cache
@@ -25,7 +25,7 @@ def compact_cached(symbol: str) -> dict:
         rep = analyse_ticker(sym, with_technicals=False, overrides=store.get_override(sym))
         return funnel.compact(rep)
 
-    return get_cache().get_or_set(f"wlcompact:{sym}", TTL, fetch)
+    return get_cache().get_or_set(f"wlcompact:{workspace.get()}:{sym}", TTL, fetch)
 
 
 def _row(symbol: str) -> dict:
@@ -39,7 +39,7 @@ def _row(symbol: str) -> dict:
 def watchlist_metrics(wid: int, workers: int = 4) -> dict:
     w = service.get(wid)                                   # ValueError when the list does not exist
     symbols = sorted({i["symbol"] for i in w["items"] if i.get("stage") != "review"})
-    with ThreadPoolExecutor(max_workers=workers) as ex:
+    with WorkspaceExecutor(max_workers=workers) as ex:
         rows = list(ex.map(_row, symbols))
     items = {i["symbol"]: i for i in w["items"]}
     for r in rows:        # distance to the next buy level lives on the watchlist item, not in the analysis

@@ -160,35 +160,45 @@ def test_build_tiles_skips_no_cap_and_greys_without_iv():
     assert b["change_1d"] == pytest.approx(-0.1)
 
 
-def _patch_sp500(monkeypatch, n=3, prices=True):
+def _patch_sp500(monkeypatch, prices=True):
+    import threading
+    from types import SimpleNamespace
     from vmi.data import market, universe
-    members = [{"symbol": f"S{i}", "name": f"Stock {i}", "sector": "Tech" if i % 2 else "Energy"} for i in range(n)]
+
+    members = [{"symbol": f"S{i}", "name": f"Stock {i}", "sector": "Tech"} for i in range(3)]
     monkeypatch.setattr(universe, "sp500", lambda: members)
-    monkeypatch.setattr(universe, "us_market", lambda min_market_cap=0.0: [{"symbol": m["symbol"], "market_cap": 1e9 * (i + 1)} for i, m in enumerate(members)])
-    calls = []
-    monkeypatch.setattr(market, "bulk_history", lambda syms, period="2y": calls.append(1) or ({s: closes([10.0, 11.0]) for s in syms} if prices else {}))
+    monkeypatch.setattr(heatmap, "_market_snapshot", lambda: {m["symbol"]: {"marketCap": 1e9, "price": 10, "change": 2} for m in members})
+    monkeypatch.setattr(heatmap, "_refresh_lock", threading.Lock())
+    monkeypatch.setattr(heatmap, "_retry_after", 0.0)
+    monkeypatch.setattr(heatmap, "_refresh_error", None)
+    queued, calls = [], []
+    monkeypatch.setattr(heatmap, "threading", SimpleNamespace(Thread=lambda target, args, **kw:
+                        SimpleNamespace(start=lambda: queued.append(lambda: target(*args)))))
+    monkeypatch.setattr(market, "bulk_history", lambda syms, period="2y", **kw: calls.append(1) or ({s: closes([10.0, 11.0]) for s in syms} if prices else {}))
     monkeypatch.setattr(heatmap, "_latest_scan_ivs", lambda: ({"S1": 22.0}, 7))
-    return calls
+    return queued, calls
 
 
 def test_heatmap_endpoint_metrics_and_cache(client, monkeypatch):
-    calls = _patch_sp500(monkeypatch)
+    queued, calls = _patch_sp500(monkeypatch)
+    pending = client.get("/api/heatmap").json()
+    assert pending["refreshing"] and pending["tiles"] == []
+    assert client.get("/api/heatmap?metric=ytd").json()["refreshing"] and len(queued) == 1
+    queued.pop()()
     r = client.get("/api/heatmap?metric=change_1d").json()
     assert r["metric"] == "change_1d" and len(r["tiles"]) == 3 and r["tiles"][0]["value"] == pytest.approx(0.1)
     assert r["n_iv"] == 1 and r["scan_run_id"] == 7
     iv = client.get("/api/heatmap?metric=price_vs_iv").json()
     assert {t["symbol"]: t["value"] for t in iv["tiles"]}["S1"] == pytest.approx(-0.5) and sum(t["value"] is None for t in iv["tiles"]) == 2
-    assert len(calls) == 1                                                      # assembled once, 15-minute cache
+    assert len(calls) == 1 and not queued
     assert client.get("/api/heatmap?metric=nope").status_code == 400
 
 
-def test_heatmap_failures_are_clear_503(client, monkeypatch):
-    from vmi.data import universe
-    _patch_sp500(monkeypatch, prices=False)
-    r = client.get("/api/heatmap")
-    assert r.status_code == 503 and "Prices could not be downloaded" in r.json()["detail"]
-    def boom():
-        raise RuntimeError("all S&P 500 sources failed")
-    monkeypatch.setattr(universe, "sp500", boom)
-    r = client.get("/api/heatmap")
-    assert r.status_code == 503 and "S&P 500 list could not be loaded" in r.json()["detail"]
+def test_heatmap_preserves_snapshot_on_history_failure(client, monkeypatch):
+    queued, calls = _patch_sp500(monkeypatch, prices=False)
+    assert client.get("/api/heatmap").json()["refreshing"]
+    queued.pop()()
+    snapshot = client.get("/api/heatmap").json()
+    assert snapshot["error"] and snapshot["stale"] and snapshot["snapshot_only"]
+    assert snapshot["n_priced"] == 3 and snapshot["tiles"][0]["value"] == pytest.approx(0.02)
+    assert len(calls) == 1 and not queued

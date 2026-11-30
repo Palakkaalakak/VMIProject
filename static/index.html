@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/css/app.css">
 </head>
 <body>
-  <header id="app-header">
+  <header id="app-header" hidden>
     <a href="#/analysis" class="brand">VMI<span>Toolkit</span></a>
     <nav id="main-nav">
       <a href="#/analysis" data-view="analysis">Analysis</a>
@@ -24,10 +24,12 @@
       <a href="#/alerts" data-view="alerts">Alerts <span id="alert-count" class="count" hidden></span></a>
       <a href="#/settings" data-view="settings">Settings</a>
       <a href="#/ai-settings" data-view="ai-settings">AI Settings</a>
+      <a href="#/admin" data-view="admin" hidden>Admin</a>
     </nav>
     <form id="quick-search"><input id="quick-symbol" placeholder="Ticker ↵" autocomplete="off"></form>
     <span id="conn-status" class="status" title="Interactive Brokers connection">IB …</span>
     <button id="mode-btn" class="small secondary" title="Fundamental review mode: stop looking for IB Gateway and stop asking for the IBKR sign-in">Review mode</button>
+    <span id="account-label" class="small"></span><button id="logout-btn" class="small secondary">Sign out</button>
   </header>
   <main id="view" aria-live="polite"></main>
   <footer class="muted small">Paper trading only — no orders are ever sent to IBKR. Not investment advice. <span id="app-version" title="The code version this app is running. After Update VMI.bat, close the app window and start it again."></span></footer>

@@ -6,7 +6,7 @@ settled lazily by `settle_expired()` (called on every portfolio read) using the 
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from vmi.workspaces import WorkspaceExecutor
 from math import isfinite
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -338,7 +338,7 @@ def tab_valuations(exclude: int | None = None) -> list[dict]:
         starting = dict(s.execute(portfolios).all())
         rows = list(s.scalars(positions))
     instruments = {pos.key: pos for pos in rows}
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with WorkspaceExecutor(max_workers=8) as pool:
         marks = dict(zip(instruments, pool.map(_mark, instruments.values())))
     totals = {pid: [0.0, 0, 0] for pid in starting}
     for pos in rows:
@@ -409,7 +409,6 @@ def premarket_view(pid: int) -> dict:
     """The portfolio as if the market opened at the current IBKR extended-hours prices (view only, nothing is saved).
     A stock without one uses its after-hours price of the previous trading day (IBKR history).
     Needs IBKR: no Yahoo fallback. Options keep their normal mark (they do not trade pre-market)."""
-    from concurrent.futures import ThreadPoolExecutor
     from vmi.data.ib import gateway
     from vmi.data import market_hours
     gw = gateway()
@@ -424,7 +423,7 @@ def premarket_view(pid: int) -> dict:
         except Exception:
             return sym, None
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with WorkspaceExecutor(max_workers=8) as ex:
         quotes = dict(ex.map(one, syms))
     live = "pre-market" if datetime.now(market_hours.ET).hour < 12 else "after-hours today"
     prices = {s: (px, live) for s, q in quotes.items() if q and (px := premarket_price(q))}
@@ -436,7 +435,7 @@ def premarket_view(pid: int) -> dict:
             ah = None
         return sym, (ah[0], f"previous after-hours {ah[1]}") if ah else None
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with WorkspaceExecutor(max_workers=8) as ex:
         prices.update({s: v for s, v in ex.map(previous, [s for s in syms if s not in prices]) if v})
     rows, mv, missing = [], 0.0, []
     for r in base["positions"]:

@@ -28,7 +28,7 @@ from __future__ import annotations
 import threading
 from bisect import bisect_right
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from vmi.workspaces import WorkspaceExecutor
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -562,7 +562,7 @@ def _backdate_portfolio(pid: int, days: int, history_fn: Callable, now: datetime
     # Only market-data reads run in the pool. Consuming results in plan order keeps the replay deterministic.
     timeline: dict[date, list[tuple]] = defaultdict(list)
     if states:
-        with ThreadPoolExecutor(max_workers=min(_HISTORY_WORKERS, len(states))) as pool:
+        with WorkspaceExecutor(max_workers=min(_HISTORY_WORKERS, len(states))) as pool:
             futures = [pool.submit(_backdate_bars, history_fn, st["sym"], start, today) for st in states]
             for st, future in zip(states, futures):
                 bars, reason = future.result()

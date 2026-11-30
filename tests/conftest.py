@@ -32,6 +32,15 @@ def no_autosync(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def offline_api(monkeypatch, request):
+    """Legacy API unit tests exercise the endpoints without a server lifecycle or login."""
+    if not request.node.get_closest_marker("with_login"):
+        from vmi.api import accounts
+
+        monkeypatch.setattr(accounts, "protected_path", lambda _path: False)
+
+
+@pytest.fixture(autouse=True)
 def isolated_cache(tmp_path, monkeypatch):
     """Every test gets its own empty cache; tests never read or write the real data/cache."""
     from vmi.data import cache

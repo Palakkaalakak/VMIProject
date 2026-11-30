@@ -2,8 +2,9 @@
 // To add a view: create static/js/views/<name>.js exporting render(root, params) [and optional destroy()],
 // then add one entry to ROUTES and one <a data-view> in index.html.
 import { api } from "./api.js";
-import { $, $$, toast } from "./ui.js";
+import { $, $$, esc, toast } from "./ui.js";
 import { refreshPortfolios } from "./state.js";
+import { loginForm } from "./login.js";
 
 const ROUTES = {
   analysis: { load: () => import("./views/analysis.js"), param: "symbol" },
@@ -19,10 +20,11 @@ const ROUTES = {
   plans: { load: () => import("./views/plans.js"), param: "id" },
   alerts: { load: () => import("./views/alerts.js") },
   "ai-settings": { load: () => import("./views/ai_settings.js") },
+  admin: { load: () => import("./views/admin.js") },
   settings: { load: () => import("./views/settings.js") },
 };
 const DEFAULT = "analysis";
-let current = null;
+let current = null, account, navigation = 0;
 
 function parse() {
   const [path] = location.hash.replace(/^#\/?/, "").split("?");
@@ -33,17 +35,21 @@ function parse() {
 }
 
 async function navigate() {
+  if (!account) return;
+  const id = ++navigation;
   const { route, params } = parse();
+  if (route === "admin" && !account.admin) { location.hash = "#/analysis"; return; }
   $$("#main-nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === route));
   try {
     current?.destroy?.();
     const mod = await ROUTES[route].load();
+    if (id !== navigation || !account) return;
     current = mod;
     const root = $("#view");
     root.innerHTML = "";
     await mod.render(root, params);
   } catch (e) {
-    $("#view").innerHTML = `<div class="card error">Failed to load view: ${e.message}</div>`;
+    if (id === navigation && account) $("#view").innerHTML = `<div class="card error">Failed to load view: ${esc(e.message)}</div>`;
   }
 }
 
@@ -95,11 +101,33 @@ $("#quick-search").addEventListener("submit", (e) => {
   if (s) { location.hash = `#/analysis/${s}`; $("#quick-symbol").value = ""; }
 });
 window.addEventListener("hashchange", navigate);
-if ("Notification" in window && Notification.permission === "default") {
-  document.addEventListener("click", () => Notification.requestPermission(), { once: true });
+function showLogin(message) {
+  account = null;
+  navigation++;
+  current?.destroy?.();
+  current = null;
+  $("#app-header").hidden = true;
+  loginForm($("#view"), enter, message);
 }
 
-await refreshPortfolios();
-navigate();
-pollHealth(); setInterval(pollHealth, 15000);
-pollAlerts(); setInterval(pollAlerts, 30000);
+async function enter(user) {
+  account = user;
+  lastAlertId = 0;
+  document.body.dataset.workspace = user.workspace;
+  $("#account-label").textContent = user.username === user.workspace ? user.username : `${user.username} · ${user.workspace}`;
+  $("#mode-btn").hidden = !user.admin;
+  $("[data-view=admin]").hidden = !user.admin;
+  $("#app-header").hidden = false;
+  await refreshPortfolios();
+  navigate(); pollHealth(); pollAlerts();
+}
+
+$("#logout-btn").onclick = async () => {
+  try { await api.logout(); location.reload(); }
+  catch (e) { if (e.status === 401) showLogin(); else toast(e.message, "error"); }
+};
+window.addEventListener("vmi:session-expired", () => { if (account) showLogin("Your session ended. Sign in again."); });
+setInterval(() => { if (account) pollHealth(); }, 15000);
+setInterval(() => { if (account) pollAlerts(); }, 30000);
+try { await enter(await api.session()); }
+catch (e) { showLogin(e.status === 401 ? "" : e.message); }

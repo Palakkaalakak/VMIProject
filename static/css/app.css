@@ -213,3 +213,8 @@ ul.pie-legend { min-width: 200px; } .pie-legend li { display: flex; align-items:
 #ph-stock-list { display: flex; flex-wrap: wrap; gap: .2rem .75rem; max-height: 10rem; overflow: auto; }
 #ph-stock-list label, .ph-readout span { white-space: nowrap; }
 #ph-performance-chart .ph-readout { max-height: 8rem; overflow: auto; }
+
+#app-header[hidden], #main-nav [hidden], .login-card [hidden], #mode-btn[hidden] { display: none !important; }
+.login-card { width: min(100%, 29rem); margin: 8vh auto 0; }
+.login-card form label { display: grid; gap: .25rem; margin-bottom: .8rem; }
+.admin-row { padding: .6rem 0; border-bottom: 1px solid var(--border); }

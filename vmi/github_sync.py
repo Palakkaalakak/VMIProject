@@ -1,0 +1,100 @@
+"""Runtime backups via GitHub's Contents API; never uses the checkout or its Git credentials."""
+from __future__ import annotations
+
+import base64
+import gzip
+import json
+import re
+import time
+
+import httpx
+
+PREFIX = "backups/vmi/v1"
+MAX_BYTES = 20 * 1024 * 1024
+
+
+def pack(value) -> bytes:
+    return gzip.compress(json.dumps(value, sort_keys=True, separators=(",", ":")).encode(), mtime=0)
+
+
+class GitHub:
+    def __init__(self, token: str, repo: str):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            raise ValueError("Set VMI_GITHUB_BACKUP_REPO to the owner/name of a private repository")
+        self.client = httpx.Client(base_url=f"https://api.github.com/repos/{repo}", timeout=12,
+                                   headers={"Authorization": f"Bearer {token}",
+                                            "X-GitHub-Api-Version": "2022-11-28"})
+        self._verified = 0.0
+
+    def _request(self, method, path, **kwargs):
+        if time.monotonic() >= self._verified:
+            info = self.client.get(self.client.base_url)
+            if not info.is_success or info.json().get("visibility") != "private":
+                raise RuntimeError("GitHub sync requires access to the configured private repository")
+            self._verified = time.monotonic() + 60
+        try:
+            response = self.client.request(method, f"contents/{PREFIX}/{path}", **kwargs)
+        except httpx.RequestError as exc:
+            raise RuntimeError("Could not reach GitHub") from exc
+        if not response.is_success and response.status_code != 404:
+            raise RuntimeError(f"GitHub {method} failed ({response.status_code}); local data was retained")
+        return response
+
+    def files(self, folder: str) -> dict[str, str]:
+        response = self._request("GET", folder, params={"ref": "main"})
+        return {} if response.status_code == 404 else {f["name"]: f["sha"] for f in response.json() if f["type"] == "file"}
+
+    def read(self, path: str) -> bytes:
+        response = self._request("GET", path, params={"ref": "main"}, headers={"Accept": "application/vnd.github.raw+json"})
+        if response.status_code == 404:
+            raise RuntimeError("GitHub backup changed during sync; try again")
+        return response.content
+
+    def write(self, path: str, payload: bytes, sha: str | None) -> str:
+        if len(payload) > MAX_BYTES:
+            raise RuntimeError("Backup exceeds the 20 MiB upload limit")
+        body = {"branch": "main", "message": "Update VMI runtime backup", "content": base64.b64encode(payload).decode()}
+        if sha:
+            body["sha"] = sha
+        response = self._request("PUT", path, json=body)
+        if not response.is_success:
+            raise RuntimeError("GitHub backup path is unavailable")
+        return response.json()["content"]["sha"]
+
+
+# Only provider data, not credentials, browser cookies, watchlists or account-derived analyses.
+FUND_PREFIXES = ("fund:merged:", "ibportal:fund:", "ibportal:est:", "ibf:", "sec:fund:", "sa:",
+                 "yf:stmts:", "yf:est:", "fv:", "zacks:", "fdic:")
+
+
+class FundamentalSync:
+    def __init__(self, github: GitHub):
+        self.github = github
+        self.remote_shas: dict[str, str] = {}
+        self.digests: dict[str, bytes] = {}
+
+    def sync(self):
+        from hashlib import sha256
+        from vmi.data.cache import get_cache
+
+        cache = get_cache()
+        remote = self.github.files("fundamentals")
+        for name, sha in remote.items():
+            if name != f"{name[:1]}.json.gz" or name[0] not in "0123456789abcdef":
+                continue
+            if self.remote_shas.get(name) != sha:
+                data = self.github.read(f"fundamentals/{name}")
+                cache.merge_rows(json.loads(gzip.decompress(data)), FUND_PREFIXES)
+                self.remote_shas[name] = sha
+                self.digests[name] = sha256(data).digest()
+        buckets: dict[str, dict] = {}
+        for key, row in cache.export_rows(FUND_PREFIXES).items():
+            name = f"{sha256(key.encode()).hexdigest()[0]}.json.gz"
+            buckets.setdefault(name, {})[key] = row
+        for name, rows in buckets.items():
+            payload = pack(rows)
+            digest = sha256(payload).digest()
+            if name in remote and digest == self.digests.get(name):
+                continue
+            self.remote_shas[name] = self.github.write(f"fundamentals/{name}", payload, remote.get(name))
+            self.digests[name] = digest

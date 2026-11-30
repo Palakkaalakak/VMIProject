@@ -12,7 +12,7 @@ import math
 import time
 from bisect import bisect_right
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from vmi.workspaces import WorkspaceExecutor, workspace
 from dataclasses import asdict
 from datetime import date, datetime, time as clock, timedelta
 from typing import Any, Callable
@@ -127,9 +127,9 @@ def record(pid: int, day: str | None = None, analyse: bool = True) -> dict:
 def record_all_if_due() -> list[dict]:
     """Background-loop entry: marks for every portfolio at most every THROTTLE_SECS."""
     cache = get_cache()
-    if cache.get("journal:last_run", THROTTLE_SECS):
+    if cache.get(f"journal:last_run:{workspace.get()}", THROTTLE_SECS):
         return []
-    cache.set("journal:last_run", time.time())
+    cache.set(f"journal:last_run:{workspace.get()}", time.time())
     out = []
     with store.session() as s:
         ids = [p.id for p in s.scalars(select(store.Portfolio))]
@@ -203,7 +203,7 @@ def _closes(symbols: set[str], history_fn: Callable | None) -> dict:
     names = sorted(symbols)
     if len(names) == 1:
         return {names[0]: load(names[0])}
-    with ThreadPoolExecutor(max_workers=min(8, len(names))) as pool:
+    with WorkspaceExecutor(max_workers=min(8, len(names))) as pool:
         return dict(zip(names, pool.map(load, names)))
 
 

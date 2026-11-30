@@ -52,12 +52,17 @@ def ensure_deps(root: Path = ROOT, run=subprocess.call) -> bool:
 
 # ------------------------------------------------------------------------------------------------- server
 def health(port: int, timeout: float = 1.5) -> dict | None:
-    """The running app's /api/health answer, or None when nothing (or something else) answers."""
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=timeout) as r:
-            return json.loads(r.read()) if r.status == 200 else None
-    except Exception:
-        return None
+    """The running app's readiness answer, or None when nothing (or something else) answers."""
+    for path in ("ready", "health"):  # /health recognizes older VMI versions during upgrade.
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/{path}", timeout=timeout) as r:
+                if r.status == 200:
+                    result = json.loads(r.read())
+                    if result.get("ok", True):
+                        return result
+        except Exception:
+            continue
+    return None
 
 
 def is_up(port: int, timeout: float = 1.5) -> bool:

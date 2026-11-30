@@ -375,7 +375,7 @@ export async function mountHistoryChart(box, onSelect) {
         s.setData(e.data);
         return s;
       });
-      key = `vmi.portfolio.draw.${drawingKey}`;
+      key = `vmi.portfolio.draw.${document.body.dataset.workspace || "local"}.${drawingKey}`;
       try { const stored = JSON.parse(localStorage.getItem(key)); drawings = Array.isArray(stored) ? stored : []; } catch { drawings = []; }
       tool = pending = undefined;
       if (!days.includes(selected)) selected = undefined;

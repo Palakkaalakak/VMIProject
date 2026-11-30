@@ -15,6 +15,15 @@ class Settings(BaseSettings):
     data_dir: Path = ROOT / "data"
     db_url: str = ""  # default: sqlite in data_dir
 
+    # Local app credentials and optional private GitHub runtime backups; never commit these values.
+    admin_password: str = ""
+    admin_second_password: str = ""
+    github_token: str = ""
+    backup_key: str = ""
+    signup_enabled: bool = True
+    github_backup_repo: str = ""
+    import_legacy_to_admin: bool = False
+
     # SEC requires a descriptive User-Agent with contact info (fair-access policy).
     sec_user_agent: str = "VMI-Toolkit research vmi-toolkit@example.com"
     sec_max_rps: float = 8.0  # SEC limit is 10 req/s; stay under it

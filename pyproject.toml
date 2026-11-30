@@ -16,6 +16,7 @@ dependencies = [
   "ib_async>=2.0",
   "beautifulsoup4>=4.12",
   "lxml>=5.0",
+  "cryptography>=43",
 ]
 
 [project.optional-dependencies]
@@ -34,3 +35,4 @@ include = ["vmi*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["with_login: exercise the actual account middleware"]

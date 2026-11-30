@@ -5,7 +5,7 @@ the NASDAQ screener list (cached daily). A holding whose analysis fails keeps th
 from __future__ import annotations
 
 import logging
-from concurrent.futures import ThreadPoolExecutor
+from vmi.workspaces import WorkspaceExecutor
 
 from vmi.data import universe
 
@@ -30,5 +30,5 @@ def profiles(symbols: list[str], workers: int = 4) -> dict[str, dict]:
         return sym, {"sector": row.get("sector") or s.get("sector"), "category": row.get("category"),
                      "country": s.get("country")}
 
-    with ThreadPoolExecutor(max_workers=workers) as ex:
+    with WorkspaceExecutor(max_workers=workers) as ex:
         return dict(ex.map(one, symbols))

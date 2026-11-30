@@ -10,7 +10,8 @@ async function request(method, path, body) {
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
   if (!res.ok) {
     const msg = (data && data.detail) ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : res.statusText;
-    throw new Error(msg);
+    if (res.status === 401 && !path.startsWith("/api/auth/")) window.dispatchEvent(new Event("vmi:session-expired"));
+    throw Object.assign(new Error(msg), { status: res.status });
   }
   return data;
 }
@@ -21,6 +22,16 @@ const qs = (params = {}) => {
 };
 
 export const api = {
+  session: () => request("GET", "/api/auth/me"),
+  login: (username, password) => request("POST", "/api/auth/login", { username, password }),
+  register: (username, password) => request("POST", "/api/auth/register", { username, password }),
+  adminChallenge: (password) => request("POST", "/api/auth/admin-challenge", { password }),
+  adminLogin: (challenge, password) => request("POST", "/api/auth/admin-login", { challenge, password }),
+  logout: () => request("POST", "/api/auth/logout"),
+  members: () => request("GET", "/api/auth/members"),
+  updateMember: (name, changes) => request("PATCH", `/api/auth/members/${encodeURIComponent(name)}`, changes),
+  openWorkspace: (name) => request("POST", `/api/auth/workspace/${encodeURIComponent(name)}`),
+  syncAccounts: () => request("POST", "/api/auth/sync"),
   health: () => request("GET", "/api/health"),
   setMode: (fundamental_review) => request("PUT", "/api/mode", { fundamental_review }),
   ibSync: () => request("GET", "/api/ib/sync"),

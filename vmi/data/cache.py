@@ -54,6 +54,17 @@ class TTLCache:
             c.execute("REPLACE INTO kv (k, v, ts) VALUES (?, ?, ?)", (key, payload, time.time()))
             c.commit()
 
+    def export_rows(self, prefixes: tuple[str, ...]) -> dict:
+        clause = " OR ".join("k LIKE ?" for _ in prefixes)
+        rows = self._conn().execute(f"SELECT k, v, ts FROM kv WHERE {clause}", tuple(p + "%" for p in prefixes))
+        return {k: [v, ts] for k, v, ts in rows if k.startswith(prefixes)}
+
+    def merge_rows(self, rows: dict, prefixes: tuple[str, ...]) -> None:
+        valid = [(k, v, ts) for k, (v, ts) in rows.items() if k.startswith(prefixes)]
+        with self._lock, self._conn() as conn:
+            conn.executemany("INSERT INTO kv(k,v,ts) VALUES (?,?,?) ON CONFLICT(k) DO UPDATE "
+                             "SET v=excluded.v, ts=excluded.ts WHERE excluded.ts > kv.ts", valid)
+
     def delete(self, key: str) -> None:
         with self._lock:
             c = self._conn()

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import statistics
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from vmi.workspaces import WorkspaceExecutor
 from typing import Any
 
 from vmi import store
@@ -84,6 +84,6 @@ def watchlist_stats(wid: int, threshold: float = 0.15, workers: int = 4) -> dict
             raise ValueError("watchlist not found")
         symbols = sorted({i.symbol for i in w.items if i.stage != "review"})
         name = w.name
-    with ThreadPoolExecutor(max_workers=workers) as ex:
+    with WorkspaceExecutor(max_workers=workers) as ex:
         rows = list(ex.map(_row, symbols))
     return {"watchlist": name, "id": wid, **compute(rows, threshold)}
