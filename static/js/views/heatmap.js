@@ -7,9 +7,13 @@ import { sectorLayout, heatColor, HEAT_LIMITS } from "../treemap.js";
 const METRICS = [["change_1d", "1 day"], ["change_1m", "1 month"], ["ytd", "Year to date"], ["price_vs_iv", "Price vs intrinsic value (−20% = undervalued)"]];
 const W = 1200, H = 700;
 const pct = (v, d = 2) => (v == null ? "—" : `${v > 0 ? "+" : ""}${(v * 100).toFixed(d)}%`);
-let metric = "change_1d";
+let metric = "change_1d", request = 0, timer;
+const pending = "Loading the first market snapshot…";
+export function destroy() { ++request; clearTimeout(timer); }
 
 export async function render(root) {
+  destroy();
+  data = null;
   try { metric = localStorage.getItem("vmi.heatmap.metric") || metric; } catch { /* no storage */ }
   if (!METRICS.some(([k]) => k === metric)) metric = "change_1d";
   root.innerHTML = `<section class="card"><div class="inline">
@@ -17,31 +21,46 @@ export async function render(root) {
       <span class="seg" id="hm-seg">${METRICS.map(([k, l]) => `<button type="button" class="secondary small ${k === metric ? "on" : ""}" data-v="${k}">${esc(l)}</button>`).join("")}</span>
       <span class="spacer"></span><span id="hm-info" class="small muted"></span></div>
     <div id="hm-scale" class="hm-scale"></div></section>
-    <section class="card"><div id="hm-body">${loading("Loading S&P 500 prices (the first load can take a minute)…")}</div></section>`;
+    <section class="card"><div id="hm-body">${loading(pending)}</div></section>`;
   $("#hm-seg", root).addEventListener("click", (e) => {
     const b = e.target.closest("button[data-v]");
     if (!b) return;
     metric = b.dataset.v;
     try { localStorage.setItem("vmi.heatmap.metric", metric); } catch { /* ignore */ }
     $("#hm-seg", root).querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
-    load(root);
+    if (data) paint(root);
   });
   load(root);
 }
 
-async function load(root) {
+async function load(root, id = generation) {
+  try {
+    const next = await api.heatmap(metric);
+    if (id !== generation) return;
+    data = next;
+    paint(root);
+    if (data.refreshing || data.stale) timer = setTimeout(() => load(root, id), data.refreshing ? 2500 : 15000);
+  } catch (e) {
+    if (id !== generation) return;
+    $("#hm-info", root).textContent = e.message;
+    timer = setTimeout(() => load(root, id), 15000);
+  }
+}
+
+function paint(root) {
   const body = $("#hm-body", root), my = metric;
-  body.innerHTML = loading("Loading S&P 500 prices (the first load can take a minute)…");
-  let data;
-  try { data = await api.heatmap(my); }
-  catch (e) { if (my === metric) body.innerHTML = `<p class="note neg">The heatmap could not be built: ${esc(e.message)}</p>`; return; }
-  if (my !== metric) return;                                  // the user switched metric meanwhile
+  $("#hm-info", root).textContent = data.error || (data.refreshing ? "Refreshing prices…" : "");
+  if (!data.tiles.length) {
+    body.innerHTML = data.error ? `<p class="note">${esc(data.error)}</p>` : loading("Loading S&P 500 prices…");
+    return;
+  }
   const limit = HEAT_LIMITS[my], label = METRICS.find(([k]) => k === my)[1];
   const layout = sectorLayout(data.tiles, { x: 0, y: 0, w: W, h: H });
-  const byKey = Object.fromEntries(data.tiles.map((t) => [t.symbol, t]));
+  const byKey = Object.fromEntries(data.tiles.map((t) => [t.symbol, { ...t, value: t[my] }]));
   const parts = layout.map((sec) => {
     const tiles = sec.stocks.map((p) => {
-      const t = byKey[p.symbol], fill = heatColor(my === "price_vs_iv" && t.value != null ? -t.value : t.value, limit)   // undervalued (negative) is green, big = p.w > 46 && p.h > 26;
+      const t = byKey[p.symbol], fill = heatColor(my === "price_vs_iv" && t.value != null ? -t.value : t.value, limit); // undervalued (negative) is green
+      const big = p.w > 46 && p.h > 26;
       const tip = `<strong>${esc(t.symbol)}</strong> ${esc(t.name)}<br>${esc(t.sector)}<br>Price ${esc(fmt.money(t.price))}<br>
         ${esc(label)}: <b>${esc(pct(t.value))}</b>${t.value == null && my === "price_vs_iv" ? " (not in the latest scan)" : ""}<br>
         1d ${esc(pct(t.change_1d))} · 1m ${esc(pct(t.change_1m))} · YTD ${esc(pct(t.ytd))}<br>Market cap ${esc(fmt.big(t.market_cap))}`;
@@ -56,7 +75,7 @@ async function load(root) {
   const wrap = $("#hm-wrap", body);
   bindChartTips(wrap);
   wrap.addEventListener("click", (e) => { const g = e.target.closest(".hm-tile"); if (g) location.hash = `#/analysis/${g.dataset.sym}`; });
-  $("#hm-info", root).textContent = `${data.n_priced} of ${data.n_members} stocks priced · area = market cap · prices from the last close, cached up to 15 minutes`;
+  $("#hm-info", root).textContent = `${data.n_priced} of ${data.n_members} stocks priced · area = market cap · ${data.snapshot_only ? "market snapshot (history pending)" : data.stale ? "cached prices" : "daily prices"}${data.refreshing ? " · refreshing…" : data.error ? ` · ${data.error}` : ""}`;
   const steps = [-1, -0.5, 0, 0.5, 1].map((f) => ({ v: f * limit, c: heatColor(my === "price_vs_iv" ? -f * limit : f * limit, limit) }));
   $("#hm-scale", root).innerHTML = `${steps.map((s) => `<i style="background:${s.c}"></i><span>${pct(s.v, 0)}</span>`).join(" ")}<i style="background:${heatColor(null, 1)}"></i><span>no data</span>
     <span class="muted">· ${esc(label)}; colour is full at ±${(limit * 100).toFixed(0)}%</span>`;

@@ -183,7 +183,7 @@ function historyCard(box, portfolio) {
     </form>
     <div id="ph-stats"></div>
     <div class="ph-section">
-      <h4>Chart metric</h4><div id="ph-metrics" class="inline ph-metrics" role="group" aria-label="Chart metric">
+      <h4>Chart metrics</h4><div id="ph-metrics" class="inline ph-metrics" role="group" aria-label="Chart metrics (select one or more)">
         ${Object.entries(HISTORY_METRICS).map(([key, [label]]) => `<button type="button" class="secondary small" data-metric="${key}" aria-pressed="${key === "equity"}">${label}</button>`).join("")}
       </div><p class="small muted ph-subtitle" id="ph-definition"></p>
       <div class="inline"><label>Compare with <select id="ph-compare" ${peers.length ? "" : "disabled"}><option value="">${peers.length ? "No comparison" : "No other portfolio"}</option>${peers.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join("")}</select></label>
@@ -230,45 +230,58 @@ function historyCard(box, portfolio) {
     stats = $("#ph-stats", box), days = $("#ph-days", box), snapshot = $("#ph-snapshot", box),
     compare = $("#ph-compare", box), scale = $("#ph-scale", box), compareStatus = $("#ph-compare-status", box);
   const start = range.elements.start, end = range.elements.end, atDay = atForm.elements.day, atTime = atForm.elements.time;
-  let data, peerData, widget, snapshotData, peerSnapshot, activeAt, activeRange = {}, metric = "equity";
+  let data, peerData, widget, snapshotData, peerSnapshot, activeAt, activeRange = {}, metrics = new Set(["equity"]);
   let rangeRequest = 0, compareRequest = 0, snapshotRequest = 0, destroyed = false;
   const peer = () => peers.find((p) => p.id === +compare.value);
   const selectDay = (day) => { atDay.value = day; atTime.value = ""; showSnapshot(); };
+  const percentMetric = (key) => ["total_return", "drawdown"].includes(key);
   const layout = () => {
     const comparison = peerData && peer();
-    const rel = !!comparison && metric === "equity" && scale.value === "relative";
+    const keys = Object.keys(HISTORY_METRICS).filter((key) => metrics.has(key));
+    const rel = !!comparison && metrics.has("equity") && scale.value === "relative";
     const left = data?.points.filter((p) => p.day >= data.first_day) || [];
     const right = peerData?.points.filter((p) => p.day >= peerData.first_day) || [];
     const common = left.length && right.length ? [left[0].day, right[0].day].sort().at(-1) : null;
-    const a = rel && left.find((p) => p.day === common), b = rel && right.find((p) => p.day === common);
+    const a = left.find((p) => p.day === common), b = right.find((p) => p.day === common);
     const comparable = a?.equity > 0 && b?.equity > 0;
-    const pct = rel || ["total_return", "drawdown"].includes(metric);
-    const series = (points, base, label) => ({ name: label,
-      data: points.flatMap((p) => (rel && (!comparable || p.day < common)) || !Number.isFinite(p[metric]) ? [] :
-        [{ time: p.day, value: rel ? p.equity / base.equity - 1 : metric === "drawdown" ? -p[metric] : p[metric] }]),
-      estimates: new Map(points.map((p) => [p.day, p.estimated_positions])),
+    const pct = (key) => percentMetric(key) || (rel && key === "equity");
+    const mixed = keys.some(pct) && keys.some((key) => !pct(key));
+    const groups = keys.map((key) => {
+      const relative = rel && key === "equity";
+      const [label] = HISTORY_METRICS[key];
+      const format = pct(key) ? pct2 : fmt.money;
+      const color = stockChartColor(Object.keys(HISTORY_METRICS).indexOf(key));
+      const series = (points, base, portfolioName, isPeer) => ({
+        name: comparison ? `${label} · ${portfolioName}` : label, color, format,
+        minMove: pct(key) ? 0.0001 : 0.01, priceScaleId: mixed && pct(key) ? "left" : "right", lineStyle: isPeer ? 2 : 0,
+        data: points.flatMap((p) => (relative && (!comparable || p.day < common)) || !Number.isFinite(p[key]) ? [] :
+          [{ time: p.day, value: relative ? p.equity / base.equity - 1 : key === "drawdown" ? -p[key] : p[key] }]),
+        estimates: new Map(points.map((p) => [p.day, p.estimated_positions])),
+      });
+      return { label, format, entries: [series(left, a, name, false), ...(comparison ? [series(right, b, comparison.name, true)] : [])] };
     });
-    return { rel, common: comparable ? common : null, entries: [series(left, a, name), ...(comparison ? [series(right, b, comparison.name)] : [])],
-      format: pct ? pct2 : fmt.money, minMove: pct ? 0.0001 : 0.01,
-      drawingKey: `${id}.${comparison?.id || "solo"}.${metric}.${rel ? `relative.${common}` : "absolute"}` };
+    return { rel, common: comparable ? common : null, groups, entries: groups.flatMap((g) => g.entries),
+      drawingKey: `${id}.${comparison?.id || "solo"}.${keys.join("+")}.${rel ? `relative.${common}` : "absolute"}` };
   };
   const paintChart = () => {
     const view = layout();
     const summary = $("#ph-compare-stats", box);
-    $("#ph-scale-label", box).hidden = !compare.value || metric !== "equity";
-    $("#ph-definition", box).textContent = HISTORY_METRICS[metric][1] + (view.rel && view.common ? ` Both lines start at 0% on ${view.common}.` : "");
+    $("#ph-scale-label", box).hidden = !compare.value || !metrics.has("equity");
+    $("#ph-definition", box).textContent = [...metrics].map((key) => HISTORY_METRICS[key].join(": ")).join(" ")
+      + (view.rel && view.common ? ` Compared equity lines start at 0% on ${view.common}.` : "");
     summary.replaceChildren();
     if (!data) return;
     widget?.setData(view);
     if (activeAt) widget?.selectDay(activeAt.slice(0, 10));
-    if (!peerData) return;
-    const [left, right] = view.entries;
-    const rightLast = right.data.at(-1), leftLast = left.data.at(-1);
-    const aligned = leftLast && rightLast && leftLast.time === rightLast.time;
-    if (!aligned) { summary.textContent = "No overlapping values to compare for this metric and range. Try dollar values or another range."; return; }
-    summary.innerHTML = `<p class="small muted">Same-date comparison · ${esc(leftLast.time)}</p><div class="kpis">
-      ${historyKpi(esc(left.name), view.format(leftLast.value))}${historyKpi(esc(right.name), view.format(rightLast.value))}
-      ${historyKpi("Difference (first minus second)", view.format === pct2 ? `${((leftLast.value - rightLast.value) * 100).toFixed(2)} pp` : fmt.money(leftLast.value - rightLast.value))}</div>`;
+    if (!peerData || !peer()) return;
+    summary.innerHTML = view.groups.map(({ label, format, entries: [left, right] }) => {
+      const rightLast = right.data.at(-1), leftLast = left.data.at(-1);
+      if (!leftLast || !rightLast || leftLast.time !== rightLast.time) return `<p class="small muted">${esc(label)}: no overlapping ending values.</p>`;
+      const diff = leftLast.value - rightLast.value;
+      return `<p class="small muted">${esc(label)} · same-date comparison · ${esc(leftLast.time)}</p><div class="kpis">
+        ${historyKpi(esc(name), format(leftLast.value))}${historyKpi(esc(peer().name), format(rightLast.value))}
+        ${historyKpi("Difference (first minus second)", format === pct2 ? `${(diff * 100).toFixed(2)} pp` : fmt.money(diff))}</div>`;
+    }).join("");
   };
   const loadComparison = async () => {
     const request = ++compareRequest, target = peer();
@@ -301,7 +314,7 @@ function historyCard(box, portfolio) {
         ${historyKpi("Days with cost estimates", data.estimated_days)}</div>`;
       days.replaceChildren(table([
         { key: "day", label: "Date (ET)", render: (p) => `<button type="button" class="small secondary" data-action="snapshot">${esc(p.day)}</button>` },
-        numCol("equity", "Equity"), numCol("cash", "Cash"), numCol("market_value", "Market value"),
+        numCol("equity", "Equity"), numCol("cash", "Cash"), numCol("free_cash", "Free cash"), numCol("market_value", "Market value"),
         numCol("realized_pnl", "Realised"), numCol("unrealized_pnl", "Unrealised"), numCol("total_return", "Return", pct2),
         numCol("drawdown", "Drawdown", pct2), { key: "estimated_positions", label: "Estimated marks", cls: "num" },
       ], data.points.slice(-1000), { initialSort: { key: "day", desc: true }, actions: { snapshot: (p) => selectDay(p.day) } }));
@@ -327,7 +340,7 @@ function historyCard(box, portfolio) {
       if (target) {
         if (!peerSnapshot) snapshot.insertAdjacentHTML("beforeend", `<p class="small muted">${esc(target.name)}: ${esc(matched?.error || "No history on this date.")}</p>`);
         else snapshot.appendChild(table([
-          { key: "name", label: "Same-time values" }, numCol("equity", "Equity"), numCol("cash", "Cash"), numCol("market_value", "Net market value"),
+          { key: "name", label: "Same-time values" }, numCol("equity", "Equity"), numCol("cash", "Cash"), numCol("free_cash", "Free cash"), numCol("market_value", "Net market value"),
           numCol("total_return", "Total return", pct2), { key: "estimated_positions", label: "Estimated marks" },
         ], [{ name, ...p }, { name: target.name, ...peerSnapshot }]));
       }
@@ -344,9 +357,10 @@ function historyCard(box, portfolio) {
     if (preset) load(historyPreset(preset), preset);
   };
   $("#ph-metrics", box).onclick = (e) => {
-    if (!e.target.dataset.metric) return;
-    metric = e.target.dataset.metric;
-    box.querySelectorAll("[data-metric]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.metric === metric)));
+    const key = e.target.dataset.metric;
+    if (!key || (metrics.has(key) && metrics.size === 1)) return;
+    if (metrics.has(key)) metrics.delete(key); else metrics.add(key);
+    box.querySelectorAll("[data-metric]").forEach((b) => b.setAttribute("aria-pressed", String(metrics.has(b.dataset.metric))));
     paintChart();
   };
   scale.onchange = paintChart;

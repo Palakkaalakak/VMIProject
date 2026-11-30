@@ -238,7 +238,7 @@ const historyColor = (entry, i) => entry.color || HISTORY_COLORS[i] || stockChar
 const dayKey = (time) => typeof time === "string" ? time : time &&
   `${time.year}-${String(time.month).padStart(2, "0")}-${String(time.day).padStart(2, "0")}`;
 
-/** A single-unit historical chart with exact-date readout and browser-local annotations. */
+/** A historical chart with exact-date readout and browser-local annotations. */
 export async function mountHistoryChart(box, onSelect) {
   await ensureLib();
   if (!box.isConnected) return null;
@@ -263,10 +263,10 @@ export async function mountHistoryChart(box, onSelect) {
   const buttons = [...box.querySelectorAll("[data-draw]")];
   const readDate = (day) => {
     if (!day) { read.textContent = "No data for this date range."; return; }
-    read.innerHTML = `<b>${esc(day)}${selected === day ? " · Selected" : ""}</b>` + configs.map(({ name, values, estimates, color }, i) => {
+    read.innerHTML = `<b>${esc(day)}${selected === day ? " · Selected" : ""}</b>` + configs.map(({ name, values, estimates, color, format }, i) => {
       const value = values.get(day);
       const count = estimates?.get(day);
-      return `<span><i style="background:${historyColor({ color }, i)}"></i>${esc(name)} <strong>${value == null ? "No data" : esc(formatter(value))}</strong>${count ? ` <small class="muted">${count} at cost</small>` : ""}</span>`;
+      return `<span><i style="background:${historyColor({ color }, i)}"></i>${esc(name)} <strong>${value == null ? "No data" : esc((format || formatter)(value))}</strong>${count ? ` <small class="muted">${count} at cost</small>` : ""}</span>`;
     }).join("");
   };
   const tools = () => {
@@ -294,7 +294,7 @@ export async function mountHistoryChart(box, onSelect) {
         const range = Date.parse(b.day) - Date.parse(a.day);
         const valueAt = (day) => a.value + (b.value - a.value) * (Date.parse(day) - Date.parse(a.day)) / range;
         const line = chart.addLineSeries({ color: "#eab308", lineWidth: 2, priceLineVisible: false, lastValueVisible: false,
-          crosshairMarkerVisible: false, autoscaleInfoProvider: () => null });
+          priceScaleId: configs[0].priceScaleId || "right", crosshairMarkerVisible: false, autoscaleInfoProvider: () => null });
         line.setData([{ time: first, value: valueAt(first) }, { time: last, value: valueAt(last) }]);
         annotations.push({ series: line });
       }
@@ -361,12 +361,17 @@ export async function mountHistoryChart(box, onSelect) {
       for (const a of annotations) a.series ? chart.removeSeries(a.series) : series[0].removePriceLine(a.level);
       annotations = [];
       series.forEach((s) => chart.removeSeries(s));
-      formatter = format;
+      formatter = format || String;
+      chart.applyOptions({
+        leftPriceScale: { visible: entries.some((e) => e.priceScaleId === "left"), borderVisible: false },
+        rightPriceScale: { visible: entries.some((e) => e.priceScaleId !== "left") },
+      });
       configs = entries.map((e) => ({ ...e, values: new Map(e.data.map((p) => [p.time, p.value])) }));
       days = [...new Set(entries.flatMap((e) => e.data.map((p) => p.time)))].sort();
       series = entries.map((e, i) => {
         const s = chart.addLineSeries({ color: historyColor(e, i), lineWidth: e.lineWidth || 2, priceLineVisible: false,
-          lastValueVisible: false, priceFormat: { type: "custom", minMove, formatter: format }, pointMarkersVisible: e.data.length === 1, lineStyle: e.lineStyle ?? (i ? 2 : 0) });
+          lastValueVisible: false, priceScaleId: e.priceScaleId || "right",
+          priceFormat: { type: "custom", minMove: e.minMove ?? minMove, formatter: e.format || formatter }, pointMarkersVisible: e.data.length === 1, lineStyle: e.lineStyle ?? (i ? 2 : 0) });
         s.setData(e.data);
         return s;
       });

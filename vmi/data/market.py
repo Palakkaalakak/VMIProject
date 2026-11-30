@@ -57,7 +57,7 @@ def history(symbol: str, period: str = "10y", interval: str = "1d") -> pd.DataFr
     return df.set_index("date").sort_index()
 
 
-def bulk_history(symbols: list[str], period: str = "2y") -> dict[str, pd.DataFrame]:
+def bulk_history(symbols: list[str], period: str = "2y", *, timeout: float = 10) -> dict[str, pd.DataFrame]:
     """Batch download (yfinance threads) for the scanner's technical pass. Cached per symbol."""
     cache = get_cache()
     ttl = get_settings().ttl_history
@@ -78,25 +78,23 @@ def bulk_history(symbols: list[str], period: str = "2y") -> dict[str, pd.DataFra
             chunk = missing[i:i + 100]
             try:
                 data = yf.download([_yf_symbol(s) for s in chunk], period=period, interval="1d",
-                                   group_by="ticker", auto_adjust=False, threads=True, progress=False)
+                                   group_by="ticker", auto_adjust=False, threads=12, progress=False, timeout=timeout)
             except Exception as exc:
                 log.warning("bulk download failed: %s", exc)
                 continue
             for s in chunk:
                 ys = _yf_symbol(s)
                 try:
-                    sub = data[ys] if len(chunk) > 1 else data
-                    sub = sub.dropna(how="all")
-                    if sub.empty:
+                    sub = data[ys] if isinstance(data.columns, pd.MultiIndex) else data
+                    df = sub.rename(columns=str.lower).dropna(subset=["close"]).copy()
+                    if df.empty:
                         continue
-                    rows = [{"date": str(idx)[:10], "open": float(r["Open"]), "high": float(r["High"]),
-                             "low": float(r["Low"]), "close": float(r["Close"]),
-                             "volume": float(r["Volume"]) if r["Volume"] == r["Volume"] else 0.0}
-                            for idx, r in sub.iterrows() if r["Close"] == r["Close"]]
-                    cache.set(f"hist:{s.upper()}:{period}:1d", rows)
-                    df = pd.DataFrame(rows)
-                    df["date"] = pd.to_datetime(df["date"])
-                    out[s] = df.set_index("date").sort_index()
+                    df["volume"] = df["volume"].fillna(0)
+                    df.index = pd.to_datetime(df.index.strftime("%Y-%m-%d"))
+                    df = df.sort_index()
+                    rows = df[["open", "high", "low", "close", "volume"]].assign(date=df.index.strftime("%Y-%m-%d"))
+                    cache.set(f"hist:{s.upper()}:{period}:1d", rows.to_dict("records"))
+                    out[s] = df
                 except Exception:
                     continue
     return out
