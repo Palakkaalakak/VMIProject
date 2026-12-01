@@ -1,0 +1,291 @@
+// Interactive drawings for Lightweight Charts. Draw as a pane primitive, not as price data:
+// annotations must not add time slots, move the price scale, or require unique candle dates.
+const ICONS = {
+  cursor: '<path d="M5 3l13 9-6 1-2 6z"/>',
+  trend: '<path d="M6.5 15.5l11-9"/><circle cx="5" cy="17" r="2"/><circle cx="19" cy="5" r="2"/>',
+  level: '<path d="M3 12h7m4 0h7"/><circle cx="12" cy="12" r="2"/>',
+  undo: '<path d="M9 5l-5 5 5 5m-5-5h10a5 5 0 010 10h-3"/>',
+  redo: '<path d="M15 5l5 5-5 5m5-5H10a5 5 0 000 10h3"/>',
+  delete: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5m4-5v5"/>',
+  clear: '<path d="M4 6h12M4 12h8M4 18h5m6-4l5 6m0-6l-5 6"/>',
+};
+const BUTTONS = [
+  ['cursor', 'Select / pan', 'Esc'], ['trend', 'Trend line', 'Alt+T'], ['level', 'Horizontal line', 'Alt+H'],
+  ['undo', 'Undo drawing change', 'Ctrl/⌘+Z'], ['redo', 'Redo drawing change', 'Ctrl/⌘+Shift+Z'],
+  ['delete', 'Delete selected drawing', 'Delete'], ['clear', 'Clear drawings', 'Undo available'],
+];
+export const drawingToolbar = `<div class="drawing-rail" role="group" aria-label="Drawing tools">${BUTTONS.map(([id, label, shortcut], i) =>
+  `<button type="button" class="small secondary" data-draw="${id}" aria-label="${label}" title="${label} (${shortcut})"${i < 3 ? ' aria-pressed="false"' : ''}><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${ICONS[id]}</svg></button>`
+).join('')}</div>`;
+
+const stamp = (time) => typeof time === 'number' ? time : typeof time === 'string' ? Date.parse(time) / 1000 : NaN;
+const validPoint = (p) => p && Number.isFinite(stamp(p.time)) && Number.isFinite(p.price);
+function readStored(key) {
+  try {
+    const data = JSON.parse(localStorage.getItem(key));
+    if (!Array.isArray(data)) return [];
+    return data.flatMap((d) => {
+      if (d?.kind === 'hline' || d?.kind === 'level') {
+        const price = d.price ?? d.value;
+        return Number.isFinite(price) ? [{ kind: 'level', price }] : [];
+      }
+      if (d?.kind !== 'trend') return [];
+      const point = (p) => ({ time: p?.time ?? p?.day, price: p?.price ?? p?.value, offset: Number.isFinite(p?.offset) ? p.offset : 0 });
+      const a = point(d.a), b = point(d.b);
+      return validPoint(a) && validPoint(b) ? [{ kind: 'trend', a, b }] : [];
+    });
+  } catch { return []; }
+}
+
+const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function segmentDistance(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy || 1)));
+  return distance(p, { x: a.x + t * dx, y: a.y + t * dy });
+}
+
+export function mountDrawings({ chart, canvas, container, status, onPlotClick, idleText }) {
+  const buttons = Object.fromEntries([...container.querySelectorAll('[data-draw]')].map((b) => [b.dataset.draw, b]));
+  const scope = new AbortController();
+  const on = (node, event, handler, capture = false) => node.addEventListener(event, handler, { capture, signal: scope.signal });
+  const scale = chart.timeScale();
+  let series, times = [], indices, stamps, key, requestUpdate;
+  let drawings = [], undo = [], redo = [], tool = 'cursor', pending, preview, selected = -1, hover, gesture, touchingDrawing;
+
+  function logical(p) {
+    const exact = indices.get(p.time);
+    if (exact != null) return exact + (p.offset || 0);
+    if (times.length < 2) return null;
+    // Portfolio ranges may omit stored dates. Project against adjacent timestamps without inserting new time slots.
+    const value = stamp(p.time);
+    let lo = 0, hi = stamps.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (stamps[mid] < value) lo = mid + 1; else hi = mid;
+    }
+    const i = Math.max(0, Math.min(stamps.length - 2, lo - 1));
+    return i + (value - stamps[i]) / (stamps[i + 1] - stamps[i]) + (p.offset || 0);
+  }
+  function anchor({ x, y }) {
+    const price = series?.coordinateToPrice(y);
+    const bar = scale.coordinateToLogical(x);
+    const spacing = scale.options().barSpacing;
+    if (!Number.isFinite(price) || !Number.isFinite(bar) || !spacing || !times.length) return null;
+    const index = Math.max(0, Math.min(times.length - 1, bar));
+    // Keep the sub-bar offset so two points on one candle (or in the chart margin) work.
+    return { time: times[index], price, offset: (x - scale.logicalToCoordinate(index)) / spacing };
+  }
+  function screen(p) {
+    const i = logical(p), y = series.priceToCoordinate(p.price);
+    // Lightweight Charts 4.2 only accepts integer logical indices here.
+    const bar = Math.round(i);
+    const x = i == null ? null : scale.logicalToCoordinate(bar) + (i - bar) * scale.options().barSpacing;
+    return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+  }
+  function geometry(d, width) {
+    if (d.kind === 'level') {
+      const y = series.priceToCoordinate(d.price);
+      return Number.isFinite(y) ? [{ x: 0, y }, { x: width, y }] : null;
+    }
+    const a = screen(d.a), b = screen(d.b);
+    return a && b ? [a, b] : null;
+  }
+  const renderer = { draw(target) {
+    target.useMediaCoordinateSpace(({ context: ctx, mediaSize: { width, height } }) => {
+      function paint(d, active, draft, highlight) {
+        const line = geometry(d, width);
+        if (!line) return;
+        const [a, b] = line;
+        ctx.strokeStyle = active || highlight ? '#60a5fa' : '#eab308';
+        ctx.fillStyle = ctx.strokeStyle;
+        ctx.lineWidth = active || highlight ? 2.5 : 2;
+        ctx.setLineDash(draft || d.kind === 'level' ? [6, 4] : []);
+        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+        ctx.setLineDash([]);
+        const radius = active ? 5 : 4;
+        for (const p of d.kind === 'trend' ? (active ? [a, b] : draft ? [a] : []) : []) {
+          ctx.beginPath(); ctx.arc(p.x, p.y, radius, 0, 2 * Math.PI); ctx.fill();
+        }
+        if (d.kind === 'level' && a.y >= 0 && a.y < height) {
+          const text = series.priceFormatter().format(d.price);
+          ctx.font = '12px system-ui, sans-serif';
+          const textWidth = ctx.measureText(text).width;
+          ctx.fillRect(width - textWidth - 14, a.y - 9, textWidth + 14, 18);
+          ctx.fillStyle = '#111827'; ctx.textBaseline = 'middle';
+          ctx.fillText(text, width - textWidth - 7, a.y);
+        }
+      }
+      ctx.save();
+      for (let i = 0; i < drawings.length; i++) {
+        paint(gesture?.index === i && gesture.draft ? gesture.draft : drawings[i], i === selected, false, i === hover?.index);
+      }
+      if (tool === 'trend' && pending) paint({ kind: 'trend', a: pending, b: preview || pending }, false, true, false);
+      if (tool === 'level' && preview) paint({ kind: 'level', price: preview.price }, false, true, false);
+      ctx.restore();
+    });
+  } };
+  const view = { zOrder: () => 'top', renderer: () => renderer };
+  const primitive = { attached: (info) => { requestUpdate = info.requestUpdate; }, detached: () => { requestUpdate = null; }, paneViews: () => [view] };
+
+  function update() {
+    for (const mode of ['cursor', 'trend', 'level']) {
+      buttons[mode].disabled = !series || !times.length;
+      buttons[mode].setAttribute('aria-pressed', String(tool === mode));
+    }
+    buttons.undo.disabled = !undo.length;
+    buttons.redo.disabled = !redo.length;
+    buttons.delete.disabled = selected < 0;
+    buttons.clear.disabled = !drawings.length;
+    const message = !series || !times.length ? 'Drawing tools are available when chart data is loaded.' : tool === 'trend'
+      ? (pending ? 'Set the end point · Esc to cancel' : 'Set the first point of the trend line · Esc to cancel')
+      : tool === 'level' ? 'Choose a height for the horizontal line · Esc to cancel'
+        : selected >= 0 ? 'Drag the line to move it. Drag a trend-line handle to reshape it. Delete removes it.' : idleText;
+    if (status.textContent !== message) status.textContent = message;
+    canvas.dataset.drawingCursor = gesture?.index != null && gesture.moved ? 'grabbing' : tool !== 'cursor' ? 'crosshair' : hover?.part ? 'grab' : '';
+    canvas.classList.toggle('drawing-touch', tool !== 'cursor' || selected >= 0);
+    requestUpdate?.();
+  }
+  function persist() {
+    try { if (key) localStorage.setItem(key, JSON.stringify(drawings)); } catch { /* storage unavailable */ }
+  }
+  function change(next, selection = -1) {
+    undo.push(drawings);
+    if (undo.length > 100) undo.shift();
+    redo = []; drawings = next; selected = selection;
+    persist(); update();
+  }
+  function resetGesture() {
+    const id = gesture?.id;
+    gesture = null;
+    if (id != null && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+  }
+  function setTool(next) {
+    resetGesture(); tool = next; pending = preview = hover = null; selected = -1; update();
+  }
+  function action(id) {
+    if (id === 'cursor' || id === 'trend' || id === 'level') { setTool(id === tool ? 'cursor' : id); return; }
+    const index = selected;
+    setTool('cursor');
+    if (id === 'delete' && index >= 0) change(drawings.filter((_, i) => i !== index));
+    if (id === 'clear' && drawings.length) change([]);
+    if (id === 'undo' || id === 'redo') {
+      const [from, to] = id === 'undo' ? [undo, redo] : [redo, undo];
+      if (!from.length) return;
+      to.push(drawings); drawings = from.pop(); persist(); update();
+    }
+  }
+  for (const [id, button] of Object.entries(buttons)) on(button, 'click', () => { action(id); canvas.focus({ preventScroll: true }); });
+
+  function plotPoint(e) {
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left - chart.priceScale('left').width(), y = e.clientY - rect.top;
+    const width = scale.width(), height = rect.height - scale.height();
+    return { x, y, width, inside: x >= 0 && x < width && y >= 0 && y < height };
+  }
+  function hit(p, touch) {
+    const tolerance = touch ? 14 : 7;
+    const active = selected < 0 ? null : geometry(drawings[selected], p.width);
+    if (active && drawings[selected].kind === 'trend') {
+      if (distance(p, active[0]) <= tolerance) return { index: selected, part: 'a' };
+      if (distance(p, active[1]) <= tolerance) return { index: selected, part: 'b' };
+    }
+    for (let i = drawings.length - 1; i >= 0; i--) {
+      const line = geometry(drawings[i], p.width);
+      if (line && segmentDistance(p, ...line) <= tolerance) return { index: i, part: 'line' };
+    }
+    return null;
+  }
+  on(canvas, 'pointerdown', (e) => {
+    if (e.button !== 0 || !e.isPrimary || !series || !times.length) return;
+    const p = plotPoint(e);
+    if (!p.inside) return;
+    const target = tool === 'cursor' ? hit(p, e.pointerType === 'touch') : null;
+    const owned = tool !== 'cursor' || !!target;
+    gesture = { id: e.pointerId, start: p, ...target };
+    if (owned) {
+      e.preventDefault(); // no compatibility mouse drag on the underlying chart
+      canvas.focus({ preventScroll: true });
+      canvas.setPointerCapture(e.pointerId);
+      if (e.pointerType === 'touch') touchingDrawing = true;
+    }
+    if (target) selected = target.index;
+    update();
+  }, true);
+  // Lightweight Charts also listens to native TouchEvents, independently of PointerEvents.
+  for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) on(canvas, type, (e) => {
+    if (!touchingDrawing) return;
+    e.stopPropagation();
+    if (!e.touches.length) touchingDrawing = false;
+  }, true);
+  on(canvas, 'pointermove', (e) => {
+    if (!e.isPrimary || !series || !times.length) return;
+    const p = plotPoint(e);
+    if (gesture?.id === e.pointerId) {
+      if (distance(p, gesture.start) > (e.pointerType === 'touch' ? 7 : 3)) gesture.moved = true;
+      if (gesture.index != null && gesture.moved) {
+        const d = drawings[gesture.index];
+        const dx = p.x - gesture.start.x, dy = p.y - gesture.start.y;
+        if (d.kind === 'level') {
+          const y = series.priceToCoordinate(d.price);
+          const price = y == null ? null : series.coordinateToPrice(y + dy);
+          if (Number.isFinite(price)) gesture.draft = { ...d, price };
+        } else {
+          const shift = (point) => { const s = screen(point); return s && anchor({ x: s.x + dx, y: s.y + dy }); };
+          const a = gesture.part === 'b' ? d.a : shift(d.a), b = gesture.part === 'a' ? d.b : shift(d.b);
+          if (a && b) gesture.draft = { ...d, a, b };
+        }
+      }
+    }
+    const previousHover = hover;
+    preview = p.inside && tool !== 'cursor' ? anchor(p) : null;
+    hover = p.inside && tool === 'cursor' ? hit(p, e.pointerType === 'touch') : null;
+    if (tool !== 'cursor' || gesture?.draft || previousHover?.index !== hover?.index) update();
+  }, true);
+  on(canvas, 'pointerup', (e) => {
+    if (gesture?.id !== e.pointerId) return;
+    const { index, draft, moved, start } = gesture;
+    const p = plotPoint(e);
+    resetGesture();
+    if (draft) { change(drawings.map((d, i) => i === index ? draft : d), index); return; }
+    if (index != null || moved || !p.inside || distance(p, start) > 7) { update(); return; }
+    if (tool === 'cursor') {
+      if (selected >= 0) { selected = -1; update(); }
+      else onPlotClick?.(scale.coordinateToTime(p.x));
+      return;
+    }
+    const point = anchor(p);
+    if (!point) return;
+    if (tool === 'trend' && !pending) { pending = preview = point; update(); return; }
+    if (tool === 'trend' && distance(screen(pending) || p, p) < 2) return;
+    const line = tool === 'trend' ? { kind: 'trend', a: pending, b: point } : { kind: 'level', price: point.price };
+    setTool('cursor'); change([...drawings, line], drawings.length);
+  }, true);
+  for (const type of ['pointercancel', 'lostpointercapture']) on(canvas, type, (e) => {
+    if (gesture?.id === e.pointerId) { resetGesture(); preview = hover = null; update(); }
+  });
+  on(canvas, 'pointerleave', () => { hover = preview = null; if (gesture && !canvas.hasPointerCapture(gesture.id)) gesture = null; update(); });
+  on(container, 'keydown', (e) => {
+    if (e.target !== canvas && !Object.values(buttons).includes(e.target)) return;
+    const k = e.key.toLowerCase();
+    let id;
+    if (k === 'escape' && (tool !== 'cursor' || selected >= 0)) id = 'cursor';
+    if (e.altKey && !e.ctrlKey && !e.metaKey && k === 't') id = 'trend';
+    if (e.altKey && !e.ctrlKey && !e.metaKey && k === 'h') id = 'level';
+    if ((k === 'delete' || k === 'backspace') && selected >= 0) id = 'delete';
+    if ((e.ctrlKey || e.metaKey) && k === 'z') id = e.shiftKey ? 'redo' : 'undo';
+    if ((e.ctrlKey || e.metaKey) && k === 'y') id = 'redo';
+    if (!id || buttons[id].disabled) return;
+    e.preventDefault(); e.stopPropagation(); action(id); canvas.focus({ preventScroll: true });
+  }, true);
+  update();
+  return {
+    get active() { return tool !== 'cursor' || selected >= 0; },
+    setData(next, nextTimes, nextKey) {
+      if (series !== next) { series?.detachPrimitive(primitive); series = next; series?.attachPrimitive(primitive); }
+      times = nextTimes; indices = new Map(times.map((t, i) => [t, i])); stamps = times.map(stamp);
+      if (key !== nextKey) { key = nextKey; drawings = key ? readStored(key) : []; undo = []; redo = []; }
+      setTool('cursor');
+    },
+    destroy() { scope.abort(); resetGesture(); series?.detachPrimitive(primitive); },
+  };
+}

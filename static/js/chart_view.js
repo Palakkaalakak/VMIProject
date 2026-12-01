@@ -6,6 +6,7 @@
 // and OFF on daily. Bollinger bands are NOT from Adam (neither course document mentions them): shown as an owner extra, off by default.
 import { api } from "./api.js";
 import { esc } from "./ui.js";
+import { drawingToolbar, mountDrawings } from "./chart_drawings.js";
 
 const LIB = "/static/vendor/lightweight-charts.standalone.production.js";
 export const TIMEFRAMES = [["5m", "5m"], ["15m", "15m"], ["1h", "1h"], ["1d", "Daily"], ["1wk", "Weekly"], ["1mo", "Monthly"]];
@@ -71,15 +72,12 @@ export async function mountChart(box, symbol, { interval = "1d", levels: initial
   box.innerHTML = `<p class="small muted">Loading the chart …</p>`;
   try { await ensureLib(); } catch (e) { box.innerHTML = `<p class="small neg">${esc(e.message)}</p>`; return { destroy() {} }; }
   const L = window.LightweightCharts;
-  const st = { interval, tool: null, pending: null, indicators: { sma: new Set([50, 100, 150, 200]), ema: new Set(), bb: true, vol: true, stoch: true }, lines: [] };
+  const st = { interval, indicators: { sma: new Set([50, 100, 150, 200]), ema: new Set(), bb: true, vol: true, stoch: true } };
   const KEY = () => `vmi.chart.draw.${symbol}.${st.interval}`;
 
   box.innerHTML = `<div class="chart-bar inline">
       <span class="seg" id="ch-tf">${TIMEFRAMES.map(([v, l]) => `<button type="button" class="small secondary" data-tf="${v}">${l}</button>`).join("")}</span>
       <span class="seg" id="ch-rg">${RANGES.map(([l, d]) => `<button type="button" class="small secondary" data-rg="${d}">${l}</button>`).join("")}</span>
-      <span class="seg"><button type="button" class="small secondary" data-tool="trend" title="Click two points on the chart">Trend line</button>
-        <button type="button" class="small secondary" data-tool="hline" title="Click a price level">Horizontal line</button>
-        <button type="button" class="small secondary" data-tool="clear">Clear drawings</button></span>
       <span class="spacer"></span><span class="small muted" id="ch-src"></span>
       <button type="button" class="small secondary" id="ch-full" title="Fill the whole screen (Esc to leave)">⛶ Fullscreen</button></div>
     <div class="chart-ind small inline">
@@ -91,7 +89,10 @@ export async function mountChart(box, symbol, { interval = "1d", levels: initial
       </div>
     <div class="small muted">Adam: the 50/100/150/200 SMAs are his daily set; the 20 and 40 EMAs are meant for weekly and monthly charts only (they are allowed here on every timeframe).</div>
     <div class="chart-read small" id="ch-read">&nbsp;</div>
-    <div id="ch-canvas" style="height:420px;position:relative"></div>
+    <div class="small muted drawing-help" role="status"></div>
+    <div class="drawing-layout stock-drawing-layout">${drawingToolbar}
+      <div id="ch-canvas" class="drawing-canvas" tabindex="0" aria-label="Price chart"></div>
+    </div>
     <div class="small" id="ch-stoch-read">&nbsp;</div>
     <div id="ch-stoch-box" style="height:130px;position:relative"></div>`;
   const canvas = box.querySelector("#ch-canvas");
@@ -118,7 +119,9 @@ export async function mountChart(box, symbol, { interval = "1d", levels: initial
   const stochWord = (v) => (v == null ? "" : v >= STOCH_HIGH ? "overbought" : v <= STOCH_LOW ? "oversold" : "neutral");
   const stochRead = (i) => { const x = stochData[i]; box.querySelector("#ch-stoch-read").innerHTML = x ? `Stochastic (5,3,3) · %K <b>${x.k.toFixed(1)}</b> · %D <b>${x.d == null ? "—" : x.d.toFixed(1)}</b> · ${stochWord(x.k)}` : "Stochastic (5,3,3)"; };
   sc.subscribeCrosshairMove((p) => { if (p.time) { const i = bars.findIndex((b) => b.time === p.time); if (i >= 0) stochRead(i); } });
-  let bars = [], overlays = [], drawn = [];
+  let bars = [], overlays = [];
+  const drawings = mountDrawings({ chart, canvas, container: box, status: box.querySelector(".drawing-help"),
+    idleText: "Choose a drawing tool on the left, or click a drawing to edit it." });
 
   const readout = (b, prev) => {
     if (!b) return "&nbsp;";
@@ -150,40 +153,23 @@ export async function mountChart(box, symbol, { interval = "1d", levels: initial
     stochRead(bars.length - 1);
   }
 
-  // ---- drawings: kept per symbol and timeframe in this browser -----------------------------------------------------
-  const loadDrawings = () => { try { return JSON.parse(localStorage.getItem(KEY()) || "[]"); } catch { return []; } };
-  const saveDrawings = () => { try { localStorage.setItem(KEY(), JSON.stringify(st.lines)); } catch { /* private window */ } };
-  function renderDrawings() {
-    drawn.forEach((d) => (d.series ? chart.removeSeries(d.series) : candles.removePriceLine(d.line))); drawn = [];
-    for (const d of st.lines) {
-      if (d.kind === "hline") drawn.push({ line: candles.createPriceLine({ price: d.price, color: "#eab308", lineWidth: 1, lineStyle: 2, title: d.price.toFixed(2) }) });
-      else { const s = chart.addLineSeries({ color: "#eab308", lineWidth: 2, priceLineVisible: false, lastValueVisible: false }); s.setData([{ time: d.a.time, value: d.a.price }, { time: d.b.time, value: d.b.price }].sort((x, y) => (x.time > y.time ? 1 : -1))); drawn.push({ series: s }); }
-    }
-  }
   // tranche buy levels (set for this stock): one green dotted line each, T1 = highest price
   let levelLines = [];
   function renderLevels() {
     levelLines.forEach((l) => candles.removePriceLine(l)); levelLines = [];
     levels.forEach((b, i) => { if (b && b.price > 0) levelLines.push(candles.createPriceLine({ price: b.price, color: "#22c55e", lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: `T${b.tranche ?? i + 1}` })); });
   }
-  chart.subscribeClick((p) => {
-    if (!st.tool || !p.point) return;
-    const price = candles.coordinateToPrice(p.point.y);
-    if (price == null) return;
-    if (st.tool === "hline") { st.lines.push({ kind: "hline", price }); st.tool = null; }
-    else if (st.tool === "trend" && p.time) {
-      if (!st.pending) { st.pending = { time: p.time, price }; return; }
-      st.lines.push({ kind: "trend", a: st.pending, b: { time: p.time, price } }); st.pending = null; st.tool = null;
-    } else return;
-    saveDrawings(); renderDrawings(); markTool();
-  });
-  const markTool = () => box.querySelectorAll("[data-tool]").forEach((b) => b.classList.toggle("primary", b.dataset.tool === st.tool));
-
   // ---- data ---------------------------------------------------------------------------------------------------------
+  let loadVersion = 0;
   async function load() {
+    const version = ++loadVersion;
     box.querySelector("#ch-read").textContent = "Loading …";
     let res;
-    try { res = await api.bars(symbol, st.interval); } catch (e) { box.querySelector("#ch-read").innerHTML = `<span class="neg">${esc(e.message)}</span>`; return; }
+    try { res = await api.bars(symbol, st.interval); } catch (e) {
+      if (version === loadVersion) box.querySelector("#ch-read").innerHTML = `<span class="neg">${esc(e.message)}</span>`;
+      return;
+    }
+    if (version !== loadVersion) return;
     bars = res.bars || [];
     box.querySelector("#ch-src").textContent = `${res.source} · ${bars.length} bars`;
     candles.setData(bars.map(({ time, open, high, low, close }) => ({ time, open, high, low, close })));
@@ -192,8 +178,7 @@ export async function mountChart(box, symbol, { interval = "1d", levels: initial
     const higher = st.interval === "1wk" || st.interval === "1mo";
     st.indicators.ema = new Set(higher ? [20, 40] : []);
     box.querySelectorAll("[data-ema]").forEach((c) => { c.checked = st.indicators.ema.has(+c.dataset.ema); });
-    st.lines = loadDrawings();
-    drawIndicators(); renderDrawings(); renderLevels(); lastBar();
+    drawIndicators(); drawings.setData(candles, bars.map((b) => b.time), KEY()); renderLevels(); lastBar();
     setRange(365);
     box.querySelectorAll("[data-tf]").forEach((b) => b.classList.toggle("primary", b.dataset.tf === st.interval));
   }
@@ -218,12 +203,8 @@ export async function mountChart(box, symbol, { interval = "1d", levels: initial
   box.querySelector("#ch-bb").addEventListener("change", (e) => { st.indicators.bb = e.target.checked; drawIndicators(); });
   box.querySelector("#ch-stoch").addEventListener("change", (e) => { st.indicators.stoch = e.target.checked; drawIndicators(); });
   box.querySelector("#ch-vol").addEventListener("change", (e) => { st.indicators.vol = e.target.checked; drawIndicators(); });
-  box.querySelectorAll("[data-tool]").forEach((b) => b.addEventListener("click", () => {
-    if (b.dataset.tool === "clear") { st.lines = []; st.pending = null; st.tool = null; saveDrawings(); renderDrawings(); markTool(); return; }
-    st.tool = st.tool === b.dataset.tool ? null : b.dataset.tool; st.pending = null; markTool();
-  }));
   await load();
-  return { setLevels(l) { levels = l || []; renderLevels(); }, destroy() { document.removeEventListener("keydown", onEsc); document.body.classList.remove("chart-full-open"); chart.remove(); sc.remove(); } };
+  return { setLevels(l) { levels = l || []; renderLevels(); }, destroy() { loadVersion++; drawings.destroy(); document.removeEventListener("keydown", onEsc); document.body.classList.remove("chart-full-open"); chart.remove(); sc.remove(); } };
 }
 
 const HISTORY_COLORS = ["#60a5fa", "#fb923c"];
@@ -243,24 +224,21 @@ export async function mountHistoryChart(box, onSelect) {
   await ensureLib();
   if (!box.isConnected) return null;
   box.innerHTML = `<div class="inline ph-tools" aria-label="Chart tools">
-      <button type="button" class="secondary small" data-draw="trend" aria-pressed="false">Trend line</button>
-      <button type="button" class="secondary small" data-draw="level" aria-pressed="false">Horizontal line</button>
-      <button type="button" class="secondary small" data-draw="undo">Undo drawing</button>
-      <button type="button" class="secondary small" data-draw="clear">Clear drawings</button>
       <span class="spacer"></span><label class="small"><input type="checkbox" data-grid checked> Grid</label>
       <button type="button" class="secondary small" data-fit>Reset zoom</button>
     </div>
-    <p class="small muted ph-chart-help"></p><div class="ph-readout"></div>
-    <div class="ph-canvas" tabindex="0" aria-label="Daily chart. Use arrow keys to inspect dates; Enter opens a snapshot."></div>`;
-  const canvas = box.querySelector(".ph-canvas"), read = box.querySelector(".ph-readout"), help = box.querySelector(".ph-chart-help");
+    <div class="small muted drawing-help" role="status"></div><div class="ph-readout"></div>
+    <div class="drawing-layout">${drawingToolbar}
+      <div class="ph-canvas drawing-canvas" tabindex="0" aria-label="Daily chart. Use arrow keys to inspect dates; Enter opens a snapshot."></div>
+    </div>`;
+  const canvas = box.querySelector(".ph-canvas"), read = box.querySelector(".ph-readout"), help = box.querySelector(".drawing-help");
   const chart = window.LightweightCharts.createChart(canvas, { autoSize: true,
     layout: { background: { color: "transparent" }, textColor: getComputedStyle(document.body).color },
     grid: { vertLines: { color: "rgba(128,128,128,.13)" }, horzLines: { color: "rgba(128,128,128,.16)" } },
     crosshair: { mode: 0 }, rightPriceScale: { borderVisible: false, minimumWidth: 80 }, timeScale: { borderVisible: false },
   });
   const fit = () => chart.timeScale().fitContent();
-  let series = [], annotations = [], drawings = [], configs = [], days = [], selected, keyboardDay, pending, tool, key, formatter = String;
-  const buttons = [...box.querySelectorAll("[data-draw]")];
+  let series = [], configs = [], days = [], selected, keyboardDay, formatter = String;
   const readDate = (day) => {
     if (!day) { read.textContent = "No data for this date range."; return; }
     read.innerHTML = `<b>${esc(day)}${selected === day ? " · Selected" : ""}</b>` + configs.map(({ name, values, estimates, color, format }, i) => {
@@ -269,83 +247,19 @@ export async function mountHistoryChart(box, onSelect) {
       return `<span><i style="background:${historyColor({ color }, i)}"></i>${esc(name)} <strong>${value == null ? "No data" : esc((format || formatter)(value))}</strong>${count ? ` <small class="muted">${count} at cost</small>` : ""}</span>`;
     }).join("");
   };
-  const tools = () => {
-    const prompt = tool === "level" ? "Click a value on the chart to place a horizontal line."
-      : tool === "trend" ? (pending ? "Click a second date to finish the line." : "Click the first point of the trend line.")
-        : "Hover for exact daily values. Click for that day’s snapshot. Drag to pan and scroll or pinch to zoom.";
-    help.textContent = prompt;
-    for (const b of buttons) {
-      if (["trend", "level"].includes(b.dataset.draw)) b.setAttribute("aria-pressed", String(b.dataset.draw === tool));
-      else b.disabled = !drawings.length;
-    }
-  };
-  function draw() {
-    for (const a of annotations) a.series ? chart.removeSeries(a.series) : series[0].removePriceLine(a.level);
-    annotations = [];
-    if (!series.length || !days.length) return;
-    for (const d of drawings) {
-      if (d.kind === "level" && Number.isFinite(d.value)) {
-        annotations.push({ level: series[0].createPriceLine({ price: d.value, color: "#eab308", lineWidth: 1, lineStyle: 2, title: "Level" }) });
-      } else if (d.kind === "trend" && d.a && d.b && Number.isFinite(d.a.value) && Number.isFinite(d.b.value)) {
-        const [a, b] = [d.a, d.b].sort((x, y) => x.day.localeCompare(y.day));
-        const first = a.day < days[0] ? days[0] : a.day;
-        const last = b.day > days.at(-1) ? days.at(-1) : b.day;
-        if (first >= last) continue;
-        const range = Date.parse(b.day) - Date.parse(a.day);
-        const valueAt = (day) => a.value + (b.value - a.value) * (Date.parse(day) - Date.parse(a.day)) / range;
-        const line = chart.addLineSeries({ color: "#eab308", lineWidth: 2, priceLineVisible: false, lastValueVisible: false,
-          priceScaleId: configs[0].priceScaleId || "right", crosshairMarkerVisible: false, autoscaleInfoProvider: () => null });
-        line.setData([{ time: first, value: valueAt(first) }, { time: last, value: valueAt(last) }]);
-        annotations.push({ series: line });
-      }
-    }
-  }
-  const save = () => {
-    try { localStorage.setItem(key, JSON.stringify(drawings)); } catch { /* optional local persistence */ }
-    draw(); tools();
-  };
-  for (const button of buttons) button.onclick = () => {
-    const action = button.dataset.draw;
-    pending = undefined;
-    if (action === "clear" || action === "undo") {
-      tool = undefined;
-      if (action === "clear") drawings = []; else drawings.pop();
-      save();
-    } else {
-      tool = (tool === action ? undefined : action);
-      tools();
-    }
-  };
+  const drawings = mountDrawings({ chart, canvas, container: box, status: help,
+    idleText: "Choose a drawing tool on the left. Click a date for its snapshot, or drag the chart to pan.",
+    onPlotClick(time) { const day = dayKey(time); if (day) { selected = day; readDate(day); onSelect(day); } },
+  });
   box.querySelector("[data-fit]").onclick = fit;
   box.querySelector("[data-grid]").onchange = (e) => chart.applyOptions({ grid: {
     vertLines: { visible: e.target.checked }, horzLines: { visible: e.target.checked },
   } });
   chart.subscribeCrosshairMove(({ time }) => readDate(dayKey(time) || selected || days.at(-1)));
-  chart.subscribeClick(({ time, point }) => {
-    const day = dayKey(time);
-    if (!tool && point && day) { selected = day; readDate(day); onSelect(day); }
-  });
-  // Draw on native clicks so a quick second point isn't swallowed by the chart's double-click handling.
-  let pointerStart;
-  canvas.addEventListener("pointerdown", (e) => { pointerStart = { x: e.clientX, y: e.clientY }; });
-  canvas.addEventListener("click", (e) => {
-    if (!tool || !pointerStart || Math.hypot(e.clientX - pointerStart.x, e.clientY - pointerStart.y) > 5) return;
-    const rect = canvas.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top;
-    if (x < 0 || x >= chart.timeScale().width() || y < 0 || y >= rect.height - chart.timeScale().height()) return;
-    const day = dayKey(chart.timeScale().coordinateToTime(x));
-    const value = series[0]?.coordinateToPrice(y);
-    if (value == null || !Number.isFinite(value) || (tool === "trend" && !day)) return;
-    if (tool === "level") drawings.push({ kind: "level", value });
-    else if (!pending) { pending = { day, value }; tools(); return; }
-    else if (pending.day === day) return;
-    else drawings.push({ kind: "trend", a: pending, b: { day, value } });
-    pending = tool = undefined;
-    save();
-  });
   canvas.addEventListener("focus", () => { keyboardDay = selected || days.at(-1); });
   canvas.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") { pending = tool = undefined; tools(); return; }
-    if (e.key === "Enter" && keyboardDay && !tool) { selected = keyboardDay; readDate(selected); onSelect(selected); }
+    if (drawings.active) return;
+    if (e.key === "Enter" && keyboardDay) { selected = keyboardDay; readDate(selected); onSelect(selected); }
     if (!days.length || !["ArrowLeft", "ArrowRight"].includes(e.key)) return;
     e.preventDefault();
     const previous = keyboardDay || selected || days.at(-1);
@@ -355,11 +269,10 @@ export async function mountHistoryChart(box, onSelect) {
     if (index !== -1) chart.setCrosshairPosition(configs[index].values.get(day), day, series[index]);
     readDate(day);
   });
-  tools();
   return {
     setData({ entries, format, minMove, drawingKey }) {
-      for (const a of annotations) a.series ? chart.removeSeries(a.series) : series[0].removePriceLine(a.level);
-      annotations = [];
+      const key = `vmi.portfolio.draw.${document.body.dataset.workspace || "local"}.${drawingKey}`;
+      drawings.setData(null, [], key);
       series.forEach((s) => chart.removeSeries(s));
       formatter = format || String;
       chart.applyOptions({
@@ -375,15 +288,14 @@ export async function mountHistoryChart(box, onSelect) {
         s.setData(e.data);
         return s;
       });
-      key = `vmi.portfolio.draw.${document.body.dataset.workspace || "local"}.${drawingKey}`;
-      try { const stored = JSON.parse(localStorage.getItem(key)); drawings = Array.isArray(stored) ? stored : []; } catch { drawings = []; }
-      tool = pending = undefined;
+      const main = entries.findIndex((e) => e.data.length);
+      drawings.setData(series[main], days, key);
       if (!days.includes(selected)) selected = undefined;
       keyboardDay = selected || days.at(-1);
-      draw(); tools(); readDate(selected || days.at(-1));
+      readDate(selected || days.at(-1));
       if (days.length) fit();
     },
     selectDay(day) { selected = days.includes(day) ? day : undefined; readDate(selected || days.at(-1)); },
-    destroy() { chart.remove(); },
+    destroy() { drawings.destroy(); chart.remove(); },
   };
 }

@@ -114,10 +114,25 @@ table.compact tr.fail td { background: rgba(220, 38, 38, .10); }
 .chart-bar .seg { display: inline-flex; gap: .2rem; }
 /* fullscreen chart: the chart box fills the window; the price chart takes the free height, the stochastic pane a fixed share */
 .chart-full { position: fixed; inset: 0; z-index: 1000; background: var(--bg, #0f1218); padding: .8rem 1rem; display: flex; flex-direction: column; overflow: auto; }
-.chart-full #ch-canvas { flex: 1 1 auto; height: auto !important; min-height: 240px; }
+.chart-full .stock-drawing-layout { flex: 1 0 250px; }
+.chart-full #ch-canvas { height: auto; }
 .chart-full #ch-stoch-box { flex: 0 0 18vh; height: 18vh !important; }
 body.chart-full-open { overflow: hidden; }
 .chart-read { min-height: 1.4em; margin: .2rem 0; }
+.drawing-layout { display: grid; grid-template-columns: 38px minmax(0, 1fr); }
+.drawing-rail { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 2px 3px 2px 0; border-right: 1px solid var(--line); }
+.drawing-rail button { display: grid; place-items: center; padding: 0; width: 32px; height: 32px; }
+.drawing-rail button:nth-child(4) { margin-top: 6px; }
+.drawing-rail button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: white; }
+.drawing-rail svg { width: 19px; height: 19px; }
+.drawing-help { margin: .25rem 0; min-height: 1.4em; }
+.drawing-canvas { position: relative; min-width: 0; }
+.drawing-canvas[data-drawing-cursor="crosshair"] canvas { cursor: crosshair !important; }
+.drawing-canvas[data-drawing-cursor="grab"] canvas { cursor: grab !important; }
+.drawing-canvas[data-drawing-cursor="grabbing"] canvas { cursor: grabbing !important; }
+.drawing-canvas.drawing-touch { touch-action: none; }
+#ch-canvas { height: 420px; }
+#ch-stoch-box, #ch-stoch-read { margin-left: 38px; }
 
 /* "More detailed overview" tab (views/overview*.js, charts.js period charts) */
 .an-tabs { margin-bottom: 1rem; }
@@ -184,7 +199,6 @@ ul.pie-legend { min-width: 200px; } .pie-legend li { display: flex; align-items:
 .ph-canvas { height: clamp(270px, 42vh, 480px); position: relative; }
 .ph-readout { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem 1rem; min-height: 2rem; padding: .4rem .65rem; background: var(--panel-2); border-radius: 6px; font-size: .85rem; }
 .ph-readout i { display: inline-block; width: .7em; height: .7em; margin-right: .4em; border-radius: 2px; }
-.ph-chart-help { margin: .35rem 0; }
 .ph-ai-options { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin: .5rem 0; }
 .ph-ai-options label { display: inline-flex; align-items: center; gap: .35rem; }
 #ph-presets { margin-bottom: .55rem; }
