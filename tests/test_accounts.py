@@ -23,10 +23,23 @@ def remote_repo(monkeypatch):
     files, visibility, lock = {}, ["private"], Lock()
 
     def remote(req):
+        token = req.headers["authorization"].removeprefix("Bearer ")
         parts = req.url.path.split("/contents/backups/vmi/v1/", 1)
         if len(parts) == 1:
             assert req.url.path == "/repos/Palakkaalakak/VMIProject"
+            if token == "test_invalid":
+                return httpx.Response(401)
+            if token == "test_no_repo_access":
+                return httpx.Response(404)
+            if token == "test_rate_limited":
+                return httpx.Response(403, headers={"x-ratelimit-remaining": "0"})
+            if token == "test_outage":
+                return httpx.Response(503)
             return httpx.Response(200, json={"visibility": visibility[0]})
+        if token == "test_expired_after_lookup":
+            return httpx.Response(401)
+        if token == "test_metadata_only":
+            return httpx.Response(403)
         path = parts[1]
         with lock:
             if "/" not in path:
@@ -69,6 +82,26 @@ def setup_body():
 def local_client(manager, monkeypatch):
     monkeypatch.setitem(app.state._state, "accounts", manager)
     return TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50001))
+
+
+@pytest.mark.parametrize(("token", "status", "message"), [
+    ("test_invalid", 409, "ERROR: GitHub token invalid"),
+    ("test_expired_after_lookup", 409, "ERROR: GitHub token invalid"),
+    ("test_no_repo_access", 409, "GitHub repository access denied"),
+    ("test_metadata_only", 409, "Contents: Read and write"),
+    ("test_rate_limited", 409, "GitHub is rate-limiting requests"),
+    ("test_outage", 409, "GitHub is temporarily unavailable"),
+    ("Bearer test_token", 422, "ERROR: Invalid GitHub token format"),
+    ('"test_token"', 422, "ERROR: Invalid GitHub token format"),
+])
+def test_setup_reports_token_errors_without_echoing_token(tmp_path, monkeypatch, remote_repo, token, status, message):
+    manager = Accounts(Settings(data_dir=tmp_path))
+    client = local_client(manager, monkeypatch)
+    response = client.post("/api/auth/setup/check", json={"token": token})
+    assert response.status_code == status
+    assert message in response.json()["detail"]
+    assert "test_" not in response.json()["detail"]
+    assert not manager.connection_file.exists()
 
 
 def test_signup_isolation_admin_challenge_and_session_revocation(tmp_path, monkeypatch, remote_repo):

@@ -94,9 +94,10 @@ function newRecoveryKey() {
 export function setupForm(root, options, { onConnected, onLogin, onCancel }) {
   root.innerHTML = `<section class="card login-card"><h2>Connect VMI to your team</h2>
     <p class="muted">A one-time connection on this computer. Normal sign-in only needs a VMI username and password.</p>
-    <p>In <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">GitHub token settings</a>, create a fine-grained access token for <strong>Palakkaalakak/VMIProject</strong> with <strong>Contents: Read and write</strong>. Paste it below.</p>
+    <p>In <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">GitHub token settings</a>, create a fine-grained access token for <strong>Palakkaalakak/VMIProject</strong> with <strong>Contents: Read and write</strong>.</p>
+    <p id="vmi-token-hint" class="small muted">Paste the full token starting with <code>github_pat_</code>, without quotes or a <code>Bearer</code> prefix.</p>
     <form id="vmi-connect">
-      <label>GitHub token <input name="token" type="password" autocomplete="off" required></label>
+      <label>GitHub token <input name="token" type="password" autocomplete="off" aria-describedby="vmi-token-hint" required></label>
       <button class="primary" type="submit">Check repository</button>
     </form><div id="vmi-setup-next"></div>
     <p id="vmi-setup-status" role="status"></p>

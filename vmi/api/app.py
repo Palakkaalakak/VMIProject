@@ -103,7 +103,12 @@ app.include_router(auth.router)
 @app.exception_handler(RequestValidationError)
 async def validation_error(request, exc):
     if request.url.path.startswith("/api/auth/"):
-        return JSONResponse(status_code=422, content={"detail": "Check the fields and try again."})
+        detail = "Check the fields and try again."
+        if request.url.path.startswith("/api/auth/setup/") and any(
+            error["loc"] == ("body", "token") for error in exc.errors()
+        ):
+            detail = "ERROR: Invalid GitHub token format. Paste the full token as shown by GitHub, without quotes or a Bearer prefix."
+        return JSONResponse(status_code=422, content={"detail": detail})
     return await request_validation_exception_handler(request, exc)
 
 
