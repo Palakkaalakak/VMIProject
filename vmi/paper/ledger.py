@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from math import isfinite
 from typing import Any, Iterable
 
 from sqlalchemy import select
@@ -192,26 +193,48 @@ def verify(pid: int) -> dict:
                 "lowest_cash": rep["lowest_cash"]}
 
 
+def _apply_replay(s, p: store.Portfolio, rep: dict) -> None:
+    stored = {x.key: x for x in p.positions}
+    for k, st in rep["positions"].items():
+        x = stored.get(k)
+        if x is None:
+            x = store.Position(portfolio_id=p.id, key=k, symbol=st["symbol"], sec_type=st["sec_type"],
+                               expiry=st["expiry"], strike=st["strike"], right=st["right"],
+                               multiplier=st["multiplier"], meta={})
+            s.add(x)
+        x.qty, x.avg_cost, x.realized_pnl = st["qty"], st["avg_cost"], st["realized_pnl"]
+        x.tranches_filled = st["tranches_filled"]
+    for k, x in stored.items():                       # positions with no trades left
+        if k not in rep["positions"]:
+            s.delete(x)
+    p.cash = rep["cash"]
+
+
+def correct_starting_cash(pid: int, amount: float, reason: str, allow_negative_cash: bool = False) -> dict:
+    """Correct the opening baseline, not current cash; commit only a valid replay and its audit."""
+    if not isfinite(amount) or amount < 0 or not reason.strip():
+        raise LedgerError("A finite nonnegative starting cash amount and a reason are required.")
+    with store.session() as s:
+        p = _portfolio(s, pid)
+        before = {"starting_cash": p.starting_cash, "cash": p.cash}
+        rep = replay(amount, _replay_rows(s, pid), allow_negative_cash)
+        if rep["errors"]:
+            raise LedgerError("; ".join(rep["errors"][:5]))
+        p.starting_cash = amount
+        _apply_replay(s, p, rep)
+        after = {"starting_cash": p.starting_cash, "cash": p.cash}
+        s.add(store.TradeAudit(portfolio_id=pid, action="starting_cash", reason=reason.strip(), before=before, after=after))
+        s.commit()
+    return after
+
+
 def rebuild(pid: int, reason: str = "rebuild") -> dict:
     """Overwrite positions + cash with the replay (keeps each position's meta). Audited."""
     with store.session() as s:
         p = _portfolio(s, pid)
         before = verify(pid)
         rep = replay(p.starting_cash, _rows(s, pid))
-        stored = {x.key: x for x in p.positions}
-        for k, st in rep["positions"].items():
-            x = stored.get(k)
-            if x is None:
-                x = store.Position(portfolio_id=pid, key=k, symbol=st["symbol"], sec_type=st["sec_type"],
-                                   expiry=st["expiry"], strike=st["strike"], right=st["right"],
-                                   multiplier=st["multiplier"], meta={})
-                s.add(x)
-            x.qty, x.avg_cost, x.realized_pnl = st["qty"], st["avg_cost"], st["realized_pnl"]
-            x.tranches_filled = st["tranches_filled"]
-        for k, x in stored.items():                       # positions with no trades left
-            if k not in rep["positions"]:
-                s.delete(x)
-        p.cash = rep["cash"]
+        _apply_replay(s, p, rep)
         s.add(store.TradeAudit(portfolio_id=pid, action="rebuild", reason=reason,
                                before={"cash": before["cash_stored"], "diffs": before["position_diffs"]},
                                after={"cash": rep["cash"], "errors": rep["errors"]}))
@@ -236,7 +259,7 @@ def _normalise(d: dict, base: dict | None = None) -> dict:
         out["qty"], out["price"] = float(out["qty"]), float(out["price"])
     except (KeyError, TypeError, ValueError):
         raise LedgerError("qty and price must be numbers")
-    if out["qty"] <= 0 or out["price"] < 0:
+    if not all(isfinite(out[k]) for k in ("qty", "price")) or out["qty"] <= 0 or out["price"] < 0:
         raise LedgerError("qty must be > 0 and price >= 0")
     if out["sec_type"] == "OPT":
         if not (out.get("expiry") and out.get("strike") and out.get("right")):
@@ -255,6 +278,8 @@ def _normalise(d: dict, base: dict | None = None) -> dict:
     out["ts"] = (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)  # stored as UTC
     out["fees"] = float(out.get("fees") or 0.0)
     out["mid"] = float(out.get("mid") if out.get("mid") is not None else out["price"])
+    if not all(isfinite(out[k]) for k in ("fees", "mid")):
+        raise LedgerError("fees and mid must be finite")
     if isinstance(out.get("tags"), list):
         out["tags"] = ",".join(t.strip() for t in out["tags"] if t.strip())
     return out

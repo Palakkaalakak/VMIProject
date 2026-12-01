@@ -1102,3 +1102,12 @@ See `git log`, `docs/CALIBRATION.md` (valuation calibration history) and `docs/G
   Member sign-ins read the same encrypted identity records; workspace and fundamentals backups retain their existing sync.
 - The launcher always opens the sign-in UI, even if it reuses the server. Tests simulate simultaneous enrollment, joining
   and backup/restore without writing to the live GitHub repository.
+
+## 2026-12-01 — Workspace-targeted administration and engineering handbook
+
+- Ordinary sign-in no longer reveals the administrator shortcut. Both configured passwords are still required, and the
+  challenge binds administration to the intended existing workspace without changing its owner or credentials.
+- Added confirmed admin workspace replacement with a private encrypted pre-copy checkpoint, and audited opening-cash
+  correction through ledger replay. A negative-cash override now requires admin; ordinary valid ledger edits still work.
+- `Learning_doc.md` consolidates source contracts, dated findings, provider fallbacks, math and bookkeeping invariants,
+  pitfalls, testing, architecture and migration notes for future market apps.

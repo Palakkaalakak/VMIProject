@@ -83,6 +83,10 @@ class AdminPassword(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class ChallengeInput(AdminPassword):
+    username: str = Field(default=ADMIN, min_length=3, max_length=32)
+
+
 class Verify(AdminPassword):
     challenge: str = Field(max_length=128)
 
@@ -97,12 +101,13 @@ def _throttle(request: Request):
         raise HTTPException(429, "Too many sign-in attempts. Try again in a minute.")
 
 
-def _session(request: Request, response: Response, name: str):
+def _session(request: Request, response: Response, name: str, target: str | None = None):
     service = accounts(request)
-    _prepare_workspace(service, name)
+    target = target or name
+    _prepare_workspace(service, target)
     service.logout(request.cookies.get(COOKIE, ""))
-    response.set_cookie(COOKIE, service.issue(name), httponly=True, samesite="strict", secure=request.url.scheme == "https")
-    return {"username": name, "admin": name == ADMIN, "workspace": name}
+    response.set_cookie(COOKIE, service.issue(name, target), httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    return {"username": name, "admin": name == ADMIN, "workspace": target}
 
 
 def _prepare_workspace(service, name):
@@ -162,19 +167,21 @@ def login(body: Credentials, request: Request, response: Response):
 
 
 @router.post("/admin-challenge")
-def admin_challenge(body: AdminPassword, request: Request):
+def admin_challenge(body: ChallengeInput, request: Request):
     _throttle(request)
-    if challenge := accounts(request).challenge(body.password):
+    if challenge := accounts(request).challenge(body.password, body.username):
         return {"challenge": challenge}
-    raise HTTPException(401, "Administrator sign-in failed.")
+    raise HTTPException(401, "Incorrect username or password, or account disabled.")
 
 
 @router.post("/admin-login")
 def verify(body: Verify, request: Request, response: Response):
     _throttle(request)
-    if not accounts(request).admin_login(body.challenge, body.password):
-        raise HTTPException(401, "Incorrect second password or expired challenge. Sign in again.")
-    return _session(request, response, ADMIN)
+    service = accounts(request)
+    with service.lock:
+        if target := service.admin_login(body.challenge, body.password):
+            return _session(request, response, ADMIN, target)
+    raise HTTPException(401, "Incorrect second password or expired challenge. Sign in again.")
 
 
 @router.post("/register", status_code=201)
@@ -233,3 +240,20 @@ def sync(request: Request):
     service = accounts(request)
     service.sync()
     return {"backup_enabled": bool(service.github), "last_sync": service.last_sync, "sync_error": service.sync_error}
+
+
+class WorkspaceCopy(BaseModel):
+    source: str = Field(min_length=3, max_length=32)
+    destination: str = Field(min_length=3, max_length=32)
+    confirm_destination: str = Field(min_length=3, max_length=32)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+@router.post("/workspace-copy")
+def copy_workspace(body: WorkspaceCopy, request: Request):
+    require_admin(request)
+    if body.confirm_destination != username(body.destination):
+        raise ValueError("Type the destination username exactly to confirm replacement.")
+    operation = accounts(request).copy_workspace(body.source, body.destination, body.reason,
+                                                 request.cookies.get(COOKIE, ""))
+    return {"ok": True, "operation": operation}

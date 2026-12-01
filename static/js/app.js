@@ -47,7 +47,7 @@ async function navigate() {
     current = mod;
     const root = $("#view");
     root.innerHTML = "";
-    await mod.render(root, params);
+    await mod.render(root, params, account);
   } catch (e) {
     if (id === navigation && account) $("#view").innerHTML = `<div class="card error">Failed to load view: ${esc(e.message)}</div>`;
   }

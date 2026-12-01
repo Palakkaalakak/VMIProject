@@ -49,8 +49,8 @@ over a trusted HTTPS connection, where they need only their VMI login. Do not ex
 After setup, use **Reconnect GitHub** on the sign-in screen to replace an expired token. New sign-ins and signups need
 GitHub access; established sessions can continue locally during a temporary outage.
 
-To sign in as `admin` again, type the first password, press Enter twice, and enter the second. The Admin tab can open member
-workspaces, reset passwords or disable accounts. Encrypted backups and the shared fundamentals cache sync periodically
+Administrator authentication requires both configured passwords. The Admin tab can open and copy workspaces, reset member
+passwords, or disable accounts. Administrators can also correct starting cash and approve negative cash during ledger replay. Encrypted backups and the shared fundamentals cache sync periodically
 and can be triggered from **Admin → Sync now**. Keep one writer per workspace; conflicting backup updates are reported
 rather than overwritten. Only share market data your provider agreement permits.
 

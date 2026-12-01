@@ -11,7 +11,7 @@ const isoLocal = (instant) => {
 const toIso = (local) => (local ? new Date(local).toISOString() : undefined);   // browser local time -> UTC instant
 const label = (r) => (r.sec_type === "OPT" ? r.key : r.symbol);
 
-export async function render(root, params = {}) {
+export async function render(root, params = {}, account = {}) {
   await refreshPortfolios();
   const id = params.id ? +params.id : state.portfolios[0]?.id;
   if (!id) { root.innerHTML = `<div class="card">Create a portfolio first.</div>`; return; }
@@ -22,14 +22,15 @@ export async function render(root, params = {}) {
       <div id="lg-status"></div></div>
     <div id="lg-body">${loading()}</div>`;
   $("#lg-pf", root).addEventListener("change", (e) => (location.hash = `#/ledger/${e.target.value}`));
-  await draw(root, id);
+  await draw(root, id, account.admin);
 }
 
-async function draw(root, id) {
+async function draw(root, id, admin) {
   const [rows, ver, audit] = await Promise.all([api.ledger(id), api.verify(id), api.audit(id)]);
   $("#lg-status", root).innerHTML = verifyHtml(ver) + `<div class="inline">
       <button id="lg-add">+ Add order</button><button id="lg-verify" class="secondary">Check drift</button>
       <button id="lg-rebuild" class="secondary">Rebuild from ledger</button>
+      ${admin ? '<button id="lg-cash" class="secondary">Correct starting cash</button>' : ""}
       <button id="lg-export" class="secondary">Download everything (JSON)</button></div>`;
   $("#lg-body", root).innerHTML = `<section class="card"><h3>Trades (${rows.length})</h3><div id="lg-table"></div></section>
     <section class="card"><h3>Audit trail</h3><div id="lg-audit"></div></section>`;
@@ -49,18 +50,35 @@ async function draw(root, id) {
   ];
   $("#lg-table", root).appendChild(table(cols, rows, {
     initialSort: { key: "ts", desc: true }, empty: "No trades yet.",
-    actions: { edit: (r) => editModal(root, id, r), del: (r) => deleteModal(root, id, r) },
+    actions: { edit: (r) => editModal(root, id, r, admin), del: (r) => deleteModal(root, id, r, admin) },
   }));
   $("#lg-audit", root).appendChild(table([
     { key: "ts", label: "Recorded time (UTC)", render: (r) => esc(String(r.ts).replace("T", " ").slice(0, 19)) },
     { key: "action", label: "Action" }, { key: "trade_id", label: "Trade" }, { key: "reason", label: "Reason" },
     { key: "after", label: "Change", render: (r) => `<span class="small">${esc(r.action === "rebuild" ? rebuildDiff(r) : diff(r.before, r.after))}</span>` },
   ], audit, { initialSort: { key: "ts", desc: true }, empty: "No admin changes yet." }));
-  $("#lg-add", root).addEventListener("click", () => addModal(root, id));
-  $("#lg-verify", root).addEventListener("click", (e) => run(e.target, () => draw(root, id)));
+  $("#lg-add", root).addEventListener("click", () => addModal(root, id, admin));
+  $("#lg-verify", root).addEventListener("click", (e) => run(e.target, () => draw(root, id, admin)));
   $("#lg-rebuild", root).addEventListener("click", (e) => {
     const reason = prompt("Rebuild positions and cash from the ledger. Reason?", "manual rebuild");
-    if (reason) run(e.target, async () => { await api.rebuild(id, reason); toast("Rebuilt from ledger", "ok"); draw(root, id); });
+    if (reason) run(e.target, async () => { await api.rebuild(id, reason); toast("Rebuilt from ledger", "ok"); draw(root, id, admin); });
+  });
+  $("#lg-cash", root)?.addEventListener("click", () => {
+    const current = state.portfolios.find((p) => p.id === id)?.starting_cash ?? "";
+    const m = modal("Correct portfolio starting cash", `<p>This changes the original funding used for the entire replay. It does not record a deposit today or backfill existing daily marks.</p>
+      <form class="grid">${field("amount", "Starting cash", "number", `min="0" step="any" value="${current}" required`)}
+        ${field("reason", "Reason", "text", "required")}${negativeCashControl}<button>Save correction</button></form>`);
+    $("form", m.el).onsubmit = (e) => {
+      e.preventDefault();
+      const f = e.currentTarget.elements;
+      run(e.submitter, async () => {
+        await api.correctStartingCash(id, { amount: +f.amount.value, reason: f.reason.value, allow_negative_cash: f.neg.checked });
+        m.close();
+        toast("Starting cash corrected", "ok");
+        await refreshPortfolios();
+        await draw(root, id, admin);
+      });
+    };
   });
   $("#lg-export", root).addEventListener("click", (e) => run(e.target, async () => {
     const data = await api.exportAll(id);
@@ -91,7 +109,9 @@ function diff(b, a) {
 
 const field = (name, label, type = "text", extra = "") => `<label>${label} <input name="${name}" type="${type}" ${extra}></label>`;
 
-function orderForm(r = {}) {
+const negativeCashControl = '<label class="check"><input type="checkbox" name="neg"> Allow negative cash during replay</label>';
+
+function orderForm(r = {}, admin) {
   const opt = r.sec_type === "OPT";
   return `<form class="grid">
     ${field("symbol", "Symbol", "text", `required value="${esc(r.symbol || "")}"`)}
@@ -107,9 +127,9 @@ function orderForm(r = {}) {
     ${field("tags", "Tags (comma separated)", "text", `value="${esc(r.tags || "")}"`)}
     <label class="wide">Thesis / why this trade <input name="thesis" value="${esc(r.thesis || "")}"></label>
     <label class="wide">Note <input name="note" value="${esc(r.note || "")}"></label>
-    <label class="wide"><b>Reason for this admin change (required)</b> <input name="reason" required placeholder="e.g. fill missed while IBKR was offline"></label>
+    <label class="wide"><b>Reason for this correction (required)</b> <input name="reason" required placeholder="e.g. fill missed while IBKR was offline"></label>
     ${r.id ? "" : `<label class="check wide"><input type="checkbox" name="auto"> auto-size one VMI tranche (type the fill price first; fills the shares for you)</label><div class="small muted wide" id="auto-note"></div>`}
-    <label class="check"><input type="checkbox" name="neg"> allow cash to go negative at some point</label>
+    ${admin ? negativeCashControl : ""}
     <button class="primary">Save</button></form>`;
 }
 
@@ -118,11 +138,11 @@ function payload(form) {
   const d = { symbol: g("symbol").toUpperCase(), side: g("side"), qty: +g("qty"), price: +g("price"), ts: toIso(g("ts")),
     fees: +g("fees") || 0, sec_type: g("sec_type"), tags: g("tags"), thesis: g("thesis"), note: g("note") };
   if (d.sec_type === "OPT") Object.assign(d, { expiry: g("expiry"), strike: +g("strike"), right: g("right"), multiplier: 100 });
-  return { d, reason: g("reason"), allow_negative_cash: form.neg.checked };
+  return { d, reason: g("reason"), allow_negative_cash: Boolean(form.elements.neg?.checked) };
 }
 
-function addModal(root, id) {
-  const m = modal("Add a real order (back-dated allowed)", orderForm());
+function addModal(root, id, admin) {
+  const m = modal("Add a real order (back-dated allowed)", orderForm({}, admin));
   const frm = $("form", m.el);
   // The tranche's $ amount does not depend on the price, but asking the server is slow (it values the whole portfolio):
   // ask once per symbol (at $1, so "shares" = dollars), then work out the shares here, instantly, on every keystroke.
@@ -154,26 +174,26 @@ function addModal(root, id) {
   frm.addEventListener("submit", (e) => {
     e.preventDefault();
     const { d, reason, allow_negative_cash } = payload(e.target);
-    run(e.submitter, async () => { await api.ledgerAdd(id, { ...d, reason, allow_negative_cash }); m.close(); toast("Order added; portfolio rebuilt", "ok"); draw(root, id); });
+    run(e.submitter, async () => { await api.ledgerAdd(id, { ...d, reason, allow_negative_cash }); m.close(); toast("Order added; portfolio rebuilt", "ok"); draw(root, id, admin); });
   });
 }
 
-function editModal(root, id, r) {
-  const m = modal(`Edit trade #${r.id}`, orderForm(r));
+function editModal(root, id, r, admin) {
+  const m = modal(`Edit trade #${r.id}`, orderForm(r, admin));
   $("form", m.el).addEventListener("submit", (e) => {
     e.preventDefault();
     const { d, reason, allow_negative_cash } = payload(e.target);
     if (d.ts === toIso(isoLocal(r.ts))) delete d.ts;  // keep original sub-second timestamp if unchanged
-    run(e.submitter, async () => { await api.ledgerUpdate(r.id, { changes: d, reason, allow_negative_cash }); m.close(); toast("Trade updated; portfolio rebuilt", "ok"); draw(root, id); });
+    run(e.submitter, async () => { await api.ledgerUpdate(r.id, { changes: d, reason, allow_negative_cash }); m.close(); toast("Trade updated; portfolio rebuilt", "ok"); draw(root, id, admin); });
   });
 }
 
-function deleteModal(root, id, r) {
+function deleteModal(root, id, r, admin) {
   const m = modal(`Delete trade #${r.id}`, `<p>${esc(r.side)} ${fmt.num(r.qty, 4)} ${esc(label(r))} @ ${fmt.money(r.price, 4)} on ${esc(String(r.ts).slice(0, 16))}</p>
     <form><label class="wide"><b>Reason (required)</b> <input name="reason" required></label>
-    <label class="check"><input type="checkbox" name="neg"> allow cash to go negative</label><button class="danger">Delete trade</button></form>`);
+    ${admin ? negativeCashControl : ""}<button class="danger">Delete trade</button></form>`);
   $("form", m.el).addEventListener("submit", (e) => {
     e.preventDefault();
-    run(e.submitter, async () => { await api.ledgerDelete(r.id, { reason: e.target.reason.value, allow_negative_cash: e.target.neg.checked }); m.close(); toast("Trade deleted; portfolio rebuilt", "ok"); draw(root, id); });
+    run(e.submitter, async () => { await api.ledgerDelete(r.id, { reason: e.target.reason.value, allow_negative_cash: Boolean(e.target.elements.neg?.checked) }); m.close(); toast("Trade deleted; portfolio rebuilt", "ok"); draw(root, id, admin); });
   });
 }

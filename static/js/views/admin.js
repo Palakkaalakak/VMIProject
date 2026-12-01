@@ -3,6 +3,8 @@ import { $, esc } from "../ui.js";
 
 export async function render(root) {
   const result = await api.members();
+  const workspaceOptions = ["admin", ...result.members.map((m) => m.username)]
+    .map((name) => `<option value="${esc(name)}">${esc(name)}</option>`).join("");
   root.innerHTML = `<section class="card"><h3>Administration</h3>
     <p>Manage member access or open a workspace to review and edit its data.</p>
     <div id="admin-members">${result.members.map(({ username, enabled }) => `<form class="inline admin-row" data-user="${esc(username)}">
@@ -13,6 +15,16 @@ export async function render(root) {
       <button class="secondary">Reset password</button></form>`).join("") || "<p>No member accounts yet.</p>"}</div>
     <button id="admin-home" class="secondary">Open administrator workspace</button>
     <p id="admin-status" role="status"></p></section>
+    <section class="card"><h3>Copy workspace</h3>
+      <p>Replace the destination’s portfolios, trades, plans and other workspace data. Its login and access settings stay the same. Copied paper automation remains configured as in the source.</p>
+      <form id="admin-copy" class="grid">
+        <label>Copy from <select name="source" required>${workspaceOptions}</select></label>
+        <label>Replace <select name="destination" required><option value="">Choose destination</option>${workspaceOptions}</select></label>
+        <label>Type destination username <input name="confirm_destination" maxlength="32" autocomplete="off" required></label>
+        <label>Reason <input name="reason" maxlength="500" required></label>
+        <button class="danger">Replace destination data</button>
+      </form><p id="admin-copy-status" role="status"></p>
+    </section>
     <section class="card"><h3>GitHub backup &amp; shared fundamentals</h3>
       <p id="admin-sync-status" role="status"></p>
       <button id="admin-sync" class="secondary" ${result.backup_enabled ? "" : "disabled"}>Sync now</button>
@@ -45,6 +57,18 @@ export async function render(root) {
       });
     };
   }
+  $("#admin-copy", root).onsubmit = async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget, button = e.submitter, result = $("#admin-copy-status", root);
+    button.disabled = true;
+    result.textContent = "Copying…";
+    try {
+      const { operation } = await api.copyWorkspace(Object.fromEntries(new FormData(form)));
+      form.reset();
+      result.textContent = `Workspace copied. Local recovery checkpoint: ${operation}. Reopen the workspace to see its new data.`;
+    } catch (error) { result.textContent = error.message; }
+    finally { button.disabled = false; }
+  };
   $("#admin-home", root).onclick = (e) => run(e.currentTarget, () => switchWorkspace("admin"));
   const syncStatus = $("#admin-sync-status", root);
   const showSync = (data) => {

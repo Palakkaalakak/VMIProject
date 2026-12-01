@@ -17,58 +17,73 @@ export function loginForm(root, onLogin, initialError = "", { signup_enabled = t
   const [signIn, register] = form.querySelectorAll("button");
   register.hidden = !signup_enabled;
   if (onSetup) $("#login-connect", root).onclick = onSetup;
-  let challenge, primed = false, busy = false;
+  let challenge, enterTimer, busy = false;
   try { fields.username.value = localStorage.getItem("vmi.username") || ""; } catch { /* storage is optional */ }
   status.textContent = initialError;
   (fields.username.value ? fields.password : fields.username).focus();
-  form.addEventListener("input", (event) => {
-    if (event.target === fields.second) return;
-    challenge = undefined; primed = false;
-    fields.second.value = "";
-    fields.second.required = false;
-    fields.password.required = true;
-    $("#login-second", root).hidden = true;
-  });
-  form.onsubmit = async (event) => {
+  const clearEnter = () => { clearTimeout(enterTimer); enterTimer = undefined; };
+  const secondField = (show) => {
+    $("#login-second", root).hidden = !show;
+    fields.second.required = show;
+    fields.password.required = !show;
+    fields.username.readOnly = fields.password.readOnly = show;
+    register.disabled = show || busy;
+    if (!show) fields.second.value = "";
+  };
+  form.addEventListener("input", clearEnter);
+  form.addEventListener("keydown", (event) => {
+    if (challenge || event.isComposing || event.key !== "Enter" ||
+        ![fields.password, fields.username].includes(event.target)) return;
     event.preventDefault();
+    if (event.repeat || busy) return;
+    if (enterTimer !== undefined) {
+      clearEnter();
+      if (fields.password.reportValidity()) submit("challenge");
+    } else {
+      // Give the second distinct keypress a chance to arrive before normal form submission.
+      enterTimer = setTimeout(() => {
+        clearEnter();
+        if (form.isConnected) form.requestSubmit(signIn);
+      }, 500);
+    }
+  });
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    clearEnter();
+    submit(event.submitter === register ? "register" : challenge ? "verify" : "login");
+  };
+  async function submit(action) {
     if (busy) return;
     const username = fields.username.value.trim().toLowerCase(), password = fields.password.value;
-    if (username === "admin" && event.submitter !== register && !primed) {
-      status.textContent = "Press Enter again to unlock the second admin password field.";
-      primed = true;
-      fields.password.focus();
-      return;
-    }
     busy = signIn.disabled = register.disabled = true;
     status.textContent = "Working…";
     try {
-      if (username === "admin" && event.submitter !== register && !challenge) {
-        ({ challenge } = await api.adminChallenge(password));
+      if (action === "challenge") {
+        ({ challenge } = await api.adminChallenge(username || "admin", password));
+        fields.username.value = username || "admin";
         fields.password.value = "";
-        fields.password.required = false;
-        $("#login-second", root).hidden = false;
-        fields.second.required = true;
+        secondField(true);
         fields.second.focus();
         status.textContent = "Enter the second password to finish signing in.";
         return;
       }
-      const account = challenge ? await api.adminLogin(challenge, fields.second.value)
-        : await (event.submitter === register ? api.register : api.login)(username, password);
-      rememberUsername(account.username);
+      const account = action === "verify" ? await api.adminLogin(challenge, fields.second.value)
+        : await (action === "register" ? api.register : api.login)(username, password);
+      rememberUsername(account.workspace);
       fields.password.value = fields.second.value = "";
       await onLogin(account);
     } catch (error) {
       status.textContent = error.message;
       if (challenge) {
-        challenge = undefined; primed = false;
-        fields.second.required = false;
-        fields.second.value = "";
-        $("#login-second", root).hidden = true;
-        fields.password.required = true;
+        challenge = undefined;
+        secondField(false);
         fields.password.focus();
       }
-    } finally { busy = signIn.disabled = register.disabled = false; }
-  };
+    } finally {
+      busy = signIn.disabled = false;
+      register.disabled = Boolean(challenge);
+    }
+  }
 }
 
 function newRecoveryKey() {

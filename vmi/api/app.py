@@ -807,6 +807,17 @@ class AdminReason(BaseModel):
     allow_negative_cash: bool = False
 
 
+class StartingCash(AdminReason):
+    amount: float = Field(ge=0, allow_inf_nan=False)
+
+
+@pr.put("/{pid}/starting-cash")
+def pf_starting_cash(pid: int, body: StartingCash, request: Request):
+    from vmi.paper import ledger
+    auth.require_admin(request)
+    return ledger.correct_starting_cash(pid, body.amount, body.reason, body.allow_negative_cash)
+
+
 @pr.get("/{pid}/ledger")
 def pf_ledger(pid: int):
     from vmi.paper import ledger
@@ -814,8 +825,10 @@ def pf_ledger(pid: int):
 
 
 @pr.post("/{pid}/ledger")
-def pf_ledger_add(pid: int, body: AdminTrade):
+def pf_ledger_add(pid: int, body: AdminTrade, request: Request):
     from vmi.paper import ledger
+    if body.allow_negative_cash:
+        auth.require_admin(request)
     d = body.model_dump(exclude={"reason", "allow_negative_cash"}, exclude_none=True)
     return ledger.add_trade(pid, d, body.reason, body.allow_negative_cash)
 
@@ -1030,14 +1043,18 @@ lg = APIRouter(prefix="/api/ledger", tags=["ledger"], route_class=SafeRoute)
 
 
 @lg.put("/{trade_id}")
-def ledger_update(trade_id: int, body: AdminChange):
+def ledger_update(trade_id: int, body: AdminChange, request: Request):
     from vmi.paper import ledger
+    if body.allow_negative_cash:
+        auth.require_admin(request)
     return ledger.update_trade(trade_id, body.changes, body.reason, body.allow_negative_cash)
 
 
 @lg.post("/{trade_id}/delete")
-def ledger_delete(trade_id: int, body: AdminReason):
+def ledger_delete(trade_id: int, body: AdminReason, request: Request):
     from vmi.paper import ledger
+    if body.allow_negative_cash:
+        auth.require_admin(request)
     return ledger.delete_trade(trade_id, body.reason, body.allow_negative_cash)
 
 

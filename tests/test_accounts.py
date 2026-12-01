@@ -192,3 +192,49 @@ def test_first_setup_is_global_and_race_safe(tmp_path, monkeypatch, remote_repo)
     assert restarted.admin_login(restarted.challenge(winner["password"]), winner["second_password"])
     assert winner["password"].encode() not in files[ADMIN_ENTRY][1]
     assert winner["recovery_key"].encode() not in files[ADMIN_ENTRY][1]
+
+
+def test_targeted_admin_session_copy_and_ledger_override(tmp_path, monkeypatch, remote_repo):
+    import gzip
+    import json
+
+    manager = Accounts(Settings(data_dir=tmp_path))
+    alice, bob, admin = [local_client(manager, monkeypatch) for _ in range(3)]
+    setup = setup_body()
+    assert admin.post("/api/auth/setup/admin", json=setup).status_code == 201
+    assert admin.post("/api/auth/logout").status_code == 200
+    for client, name in ((alice, "alice"), (bob, "bob")):
+        assert client.post("/api/auth/register", json={"username": name, "password": f"{name}-secret"}).status_code == 201
+        assert client.post("/api/portfolios", json={"name": f"{name}-portfolio"}).status_code == 200
+    pid = next(p["id"] for p in alice.get("/api/portfolios").json() if p["name"] == "alice-portfolio")
+    trade = {"symbol": "ABC", "side": "BUY", "qty": 2, "price": 10, "reason": "paper history"}
+    assert alice.post(f"/api/portfolios/{pid}/ledger", json={**trade, "allow_negative_cash": True}).status_code == 403
+    assert alice.post(f"/api/portfolios/{pid}/ledger", json=trade).status_code == 200
+    correction = {"amount": 50, "reason": "correct opening balance"}
+    assert alice.put(f"/api/portfolios/{pid}/starting-cash", json=correction).status_code == 403
+    copy = {"source": "alice", "destination": "bob", "confirm_destination": "bob", "reason": "paper template"}
+    assert alice.post("/api/auth/workspace-copy", json=copy).status_code == 403
+    assert admin.post("/api/auth/login", json={"username": "alice", "password": setup["password"]}).status_code == 401
+    first = {"username": "alice", "password": setup["password"]}
+    start = admin.post("/api/auth/admin-challenge", json=first)
+    assert start.status_code == 200 and admin.get("/api/auth/me").status_code == 401
+    second = {"challenge": start.json()["challenge"], "password": setup["second_password"]}
+    assert admin.post("/api/auth/admin-login", json=second).json() == {"username": "admin", "workspace": "alice", "admin": True}
+    assert admin.get("/api/auth/me").json()["workspace"] == "alice"
+    assert admin.post("/api/auth/admin-login", json=second).status_code == 401
+    cash_url = f"/api/portfolios/{pid}/starting-cash"
+    assert admin.put(cash_url, json={**correction, "amount": 5}).status_code == 400
+    assert admin.put(cash_url, json=correction).json() == {"cash": 30, "starting_cash": 50}
+    assert any(a["action"] == "starting_cash" for a in alice.get(f"/api/portfolios/{pid}/audit").json())
+    assert admin.post("/api/auth/workspace-copy", json={**copy, "confirm_destination": "alice"}).status_code == 400
+    copied = admin.post("/api/auth/workspace-copy", json=copy)
+    assert copied.status_code == 200, copied.text
+    checkpoint = manager.root / "workspace-copies" / f"{copied.json()['operation']}.fernet"
+    saved = json.loads(gzip.decompress(manager.cipher.decrypt(checkpoint.read_bytes())))
+    assert saved["destination"] == "bob" and saved["previous_db"] and saved["reason"] == "paper template"
+    assert bob.get("/api/portfolios").status_code == 401
+    assert bob.post("/api/auth/login", json={"username": "bob", "password": "bob-secret"}).status_code == 200
+    assert bob.get("/api/auth/me").json() == {"username": "bob", "workspace": "bob", "admin": False}
+    portfolios = {p["name"] for p in bob.get("/api/portfolios").json()}
+    assert "alice-portfolio" in portfolios and "bob-portfolio" not in portfolios
+    assert bob.get(f"/api/portfolios/{pid}/verify").json()["cash_replay"] == 30

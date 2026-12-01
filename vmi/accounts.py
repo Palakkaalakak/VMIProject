@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -63,7 +64,7 @@ class Accounts:
         self.lock = threading.RLock()
         self.sync_lock = threading.Lock()
         self.sessions: dict[str, Session] = {}
-        self.challenges: dict[str, float] = {}
+        self.challenges: dict[str, tuple[float, str]] = {}
         self.attempts: dict[str, list[float]] = {}
         self.connection: Connection | None = None
         self.github: GitHub | None = None
@@ -129,8 +130,6 @@ class Accounts:
             self._ensure_admin_workspace()
 
     def _import_legacy(self):
-        from contextlib import closing
-
         legacy = self.config.data_dir / "vmi.db"
         if not self.config.db_url and legacy.is_file() and not self.db(ADMIN).exists():
             with closing(sqlite3.connect(legacy)) as source, closing(sqlite3.connect(self.db(ADMIN))) as target:
@@ -234,34 +233,34 @@ class Accounts:
             bucket.append(now)
             return True
 
-    def challenge(self, password: str) -> str | None:
+    def challenge(self, password: str, target: str = ADMIN) -> str | None:
         with self.lock:
             admin = self._require_connection().admin()
             if not admin or not verify_password(admin["first"], password):
                 return None
             now = time.monotonic()
-            self.challenges = {k: v for k, v in self.challenges.items() if v > now}
+            self.challenges = {k: v for k, v in self.challenges.items() if v[0] > now}
             token = secrets.token_urlsafe(32)
-            self.challenges[token] = now + 120
+            self.challenges[token] = (now + 120, username(target))
             return token
 
-    def admin_login(self, token: str, password: str) -> bool:
+    def admin_login(self, token: str, password: str) -> str | None:
         with self.lock:
-            expires = self.challenges.pop(token, 0)
+            expires, target = self.challenges.pop(token, (0, ADMIN))
             if expires <= time.monotonic():
-                return False
+                return None
             admin = self._require_connection().admin()
             if not admin or not verify_password(admin["second"], password):
-                return False
-            self._ensure_admin_workspace()
-            return True
+                return None
+            self._open_workspace(target)
+            return target
 
-    def issue(self, name: str) -> str:
+    def issue(self, name: str, workspace: str | None = None) -> str:
         with self.lock:
             now = time.monotonic()
             self.sessions = {k: v for k, v in self.sessions.items() if v.expires > now}
             token = secrets.token_urlsafe(32)
-            self.sessions[token] = Session(name, name, now + SESSION_SECONDS)
+            self.sessions[token] = Session(name, workspace or name, now + SESSION_SECONDS)
             return token
 
     def session(self, token: str) -> Session | None:
@@ -301,27 +300,67 @@ class Accounts:
                 self._save_member(name, record, identity, next_sha)
             self.sessions = {token: s for token, s in self.sessions.items() if s.name != name}
 
+    def _open_workspace(self, target: str):
+        if target == ADMIN:
+            self._ensure_admin_workspace()
+            return
+        identity, sha = self._identity(target)
+        if not identity:
+            raise ValueError("Workspace not found")
+        record = self._restore_missing(target) or {}
+        if record.get("hash"):
+            raise RuntimeError("This local account must be linked by its owner before opening it here.")
+        self._save_member(target, record, identity, sha)
+
     def select(self, token: str, target: str):
         with self.lock:
             session = self.session(token)
             if not session or session.name != ADMIN:
                 raise ValueError("Workspace not found")
-            if target != ADMIN:
-                identity, sha = self._identity(target)
-                if not identity:
-                    raise ValueError("Workspace not found")
-                record = self._restore_missing(target) or {}
-                if record.get("hash"):
-                    raise RuntimeError("This local account must be linked by its owner before opening it here.")
-                self._save_member(target, record, identity, sha)
-            self.sessions[token] = Session(ADMIN, target, session.expires)
+            self._open_workspace(target)
+            self.sessions[token] = Session(session.name, target, session.expires)
+
+    def copy_workspace(self, source: str, destination: str, reason: str, token: str) -> str:
+        """Replace workspace data, not identity. Preserve a private, encrypted pre-copy snapshot."""
+        source, destination = username(source), username(destination)
+        if source == destination or not reason.strip():
+            raise ValueError("Choose two different workspaces and provide a reason.")
+        with self.lock:
+            login = self.session(token)
+            if not login or login.name != ADMIN:
+                raise ValueError("Administrator access required.")
+            self._open_workspace(source)
+            self._open_workspace(destination)
+            if not self.db(source).is_file():
+                raise ValueError("The source has no workspace data to copy.")
+            from vmi import store
+            from vmi.workspaces import workspace
+
+            # Bring a downloaded older workspace up to the running schema before copying it.
+            scope = workspace.set(self.db(source))
+            try:
+                store.engine()
+            finally:
+                workspace.reset(scope)
+            operation = secrets.token_hex(12)
+            history = self.root / "workspace-copies"
+            history.mkdir(mode=0o700, exist_ok=True)
+            checkpoint = {"source": source, "destination": destination, "reason": reason.strip(),
+                          "actor": login.name, "ts": time.time(), "previous_db": self._snapshot(destination)}
+            cipher = self._require_connection().cipher
+            write_atomic(history / f"{operation}.fernet", cipher.encrypt(pack(checkpoint)))
+            # Use SQLite's online backup API in both directions rather than replacing an open DB file.
+            with closing(sqlite3.connect(self.db(source).resolve().as_uri() + "?mode=ro", uri=True)) as src, \
+                 closing(sqlite3.connect(self.db(destination), timeout=30)) as dst:
+                src.backup(dst)
+            self.sessions = {key: s for key, s in self.sessions.items()
+                             if key == token or s.workspace != destination}
+            return operation
 
     def _snapshot(self, name: str) -> str | None:
         path = self.db(name)
         if not path.exists():
             return None
-        from contextlib import closing
-
         with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(":memory:")) as copy:
             source.backup(copy)
             return base64.b64encode(copy.serialize()).decode()
