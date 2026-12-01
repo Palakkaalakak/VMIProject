@@ -22,7 +22,7 @@ def _yf_symbol(sym: str) -> str:
     return sym.upper().replace(".", "-")
 
 
-def history(symbol: str, period: str = "10y", interval: str = "1d") -> pd.DataFrame:
+def history(symbol: str, period: str = "10y", interval: str = "1d", *, force: bool = False) -> pd.DataFrame:
     """Daily OHLCV (adjusted for splits; NOT dividend-adjusted — per Lesson 6 §4.7 single-stock view)."""
     key = f"hist:{symbol.upper()}:{period}:{interval}"
     ttl = get_settings().ttl_history
@@ -49,7 +49,10 @@ def history(symbol: str, period: str = "10y", interval: str = "1d") -> pd.DataFr
                  "low": float(r["Low"]), "close": float(r["Close"]), "volume": float(r["Volume"])}
                 for _, r in df.iterrows()]
 
-    rows = get_cache().get_or_set(key, ttl, fetch) or []
+    cache = get_cache()
+    rows = (fetch() if force else cache.get_or_set(key, ttl, fetch)) or []
+    if force and rows:
+        cache.set(key, rows)
     if not rows:
         return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
     df = pd.DataFrame(rows)

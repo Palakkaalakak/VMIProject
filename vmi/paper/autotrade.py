@@ -25,6 +25,7 @@ staggering there. A rejected buy (cash, IV, ledger, minimum order) leaves the le
 """
 from __future__ import annotations
 
+import math
 import threading
 from bisect import bisect_right
 from collections import defaultdict
@@ -64,13 +65,17 @@ def settings(pid: int) -> dict:
         p = s.get(store.Portfolio, pid)
         if not p:
             raise PlanError("portfolio not found")
-        out = {**DEFAULTS, **(p.settings or {})}
+        out = {**DEFAULTS, **(p.settings or {}), "target_positions": p.target_positions or RULES.portfolio.default_target_stocks}
     if not out["sizing_mode"]:
         out["sizing_mode"] = "watchlist" if out.get("watchlist_id") else "target"
     return out
 
 
 def update_settings(pid: int, changes: dict) -> dict:
+    changes = dict(changes)
+    target = changes.pop("target_positions", None)
+    if target is not None and (type(target) is not int or target <= 0):
+        raise PlanError("target positions must be a positive whole number")
     bad = set(changes) - set(DEFAULTS)
     if bad:
         raise PlanError(f"unknown settings: {sorted(bad)}")
@@ -78,10 +83,12 @@ def update_settings(pid: int, changes: dict) -> dict:
         raise PlanError(f"sizing_mode must be one of {SIZING_MODES}")
     if changes.get("watchlist_id") == 0:
         changes = {**changes, "watchlist_id": None}
-    with store.session() as s:
+    with _LOCK, store.session() as s:
         p = s.get(store.Portfolio, pid)
         if not p:
             raise PlanError("portfolio not found")
+        if target is not None:
+            p.target_positions = target
         p.settings = {**(p.settings or {}), **changes}
         s.commit()
     return settings(pid)
@@ -124,6 +131,12 @@ def _levels(raw: list | None, kind: str) -> list[dict]:
              "fraction": float(x["fraction"]) if x.get("fraction") is not None else None,
              "status": x.get("status", "pending"), "trade_id": x.get("trade_id"), "filled_at": x.get("filled_at"),
              "fill_price": x.get("fill_price"), "note": x.get("note", "")}
+        if not all(math.isfinite(v) for v in (d["price"], d["over_iv"], d["fraction"]) if v is not None):
+            raise PlanError("level values must be finite")
+        if d["price"] is not None and d["price"] <= 0:
+            raise PlanError("level prices must be positive")
+        if d["fraction"] is not None and not 0 < d["fraction"] <= 1:
+            raise PlanError("level fraction must be greater than 0 and at most 1")
         if d["price"] is None and (kind == "buy" or d["over_iv"] is None):
             raise PlanError(f"{kind} level needs a price" + (" or over_iv" if kind == "sell" else ""))
         out.append(d)
@@ -150,7 +163,7 @@ def upsert_plan(pid: int, symbol: str, **fields) -> dict:
     bad = set(fields) - allowed
     if bad:
         raise PlanError(f"unknown plan fields: {sorted(bad)}")
-    with store.session() as s:
+    with _LOCK, store.session() as s:
         if not s.get(store.Portfolio, pid):
             raise PlanError("portfolio not found")
         plan = s.scalar(select(store.TranchePlan).where(store.TranchePlan.portfolio_id == pid,
@@ -170,6 +183,14 @@ def _write_plan(s, plan, pid: int, symbol: str, fields: dict) -> store.TranchePl
     for k, v in fields.items():
         if k in ("buy_levels", "sell_levels"):
             v = _levels(v, "buy" if k == "buy_levels" else "sell")
+            # Changing notes or sizing must not re-arm a completed tranche.
+            prior = list(getattr(plan, k) or [])
+            for level in v:
+                match = next((i for i, old in enumerate(prior) if
+                              (old.get("price"), old.get("over_iv")) == (level["price"], level["over_iv"])), None)
+                if match is not None:
+                    old = prior.pop(match)
+                    level.update({name: old[name] for name in ("status", "trade_id", "filled_at", "fill_price", "note", "fill_after") if name in old})
         setattr(plan, k, v)
     plan.updated_at = datetime.now(timezone.utc)
     _log(plan, "created" if new else "updated", changes=fields, before=before)
@@ -183,7 +204,7 @@ def get_plans(pid: int) -> list[dict]:
 
 
 def delete_plan(pid: int, symbol: str) -> None:
-    with store.session() as s:
+    with _LOCK, store.session() as s:
         p = s.scalar(select(store.TranchePlan).where(store.TranchePlan.portfolio_id == pid,
                                                      store.TranchePlan.symbol == symbol.upper()))
         if p:
@@ -191,11 +212,9 @@ def delete_plan(pid: int, symbol: str) -> None:
             s.commit()
 
 
-def plans_from_watchlist(pid: int, wid: int, overwrite: bool = False) -> dict:
-    """One EMPTY plan per watchlist stock. Tranche levels are never calculated for you (owner, 2026-11-16): you set the buy
-    and sell levels yourself; a plan without levels does nothing. The IV is copied only when you typed it in the watchlist
-    (iv_source "manual"). Links the watchlist to the portfolio (watchlist sizing) if none is linked yet."""
-    with store.session() as s:
+def plans_from_watchlist(pid: int, wid: int, overwrite: bool = False, *, auto_supports: bool = False) -> dict:
+    """Import stated supports; explicit auto creation never overwrites existing plans."""
+    with _LOCK, store.session() as s:
         if not wid or not s.get(store.Watchlist, wid):
             raise PlanError("watchlist not found: choose a watchlist")
         items = list(s.scalars(select(store.WatchItem).where(store.WatchItem.watchlist_id == wid, store.WatchItem.stage != "review")))
@@ -205,14 +224,25 @@ def plans_from_watchlist(pid: int, wid: int, overwrite: bool = False) -> dict:
         if not portfolio:
             raise PlanError("portfolio not found")
         cfg = {**DEFAULTS, **(portfolio.settings or {})}
-        if not cfg.get("watchlist_id"):
+        if not auto_supports and not cfg.get("watchlist_id"):
             portfolio.settings = {**(portfolio.settings or {}), "watchlist_id": wid}
         existing = {p.symbol: p for p in s.scalars(select(store.TranchePlan).where(store.TranchePlan.portfolio_id == pid))}
         made, skipped = [], {}
         for it in items:
             symbol = it.symbol.upper().strip()
             plan = existing.get(symbol)
-            if plan is not None and not overwrite:
+            if auto_supports:
+                if plan is not None:
+                    skipped[symbol] = "plan exists; edit it to change execution"
+                    continue
+                supports = sorted({float(x) for x in (it.supports or []) if x and math.isfinite(float(x)) and float(x) > 0}, reverse=True)
+                if not supports:
+                    skipped[symbol] = "no stated supports"
+                    continue
+                fields = {"source": "watchlist", "status": "active", "buy_levels": supports, "sell_levels": [], "auto": True}
+                if it.iv_source == "manual" and it.intrinsic_value:
+                    fields["intrinsic_value"] = it.intrinsic_value
+            elif plan is not None and not overwrite:
                 if not (cfg.get("dynamic_tranches") and it.supports and not plan.buy_levels):
                     skipped[it.symbol] = "plan exists"
                     continue
@@ -284,9 +314,9 @@ def _default_quote(symbol: str):
     return market.quote(symbol)
 
 
-def _default_history(symbol: str) -> pd.DataFrame:
+def _default_history(symbol: str, *, force: bool = False) -> pd.DataFrame:
     from vmi.data import market
-    return market.history(symbol, "1y")
+    return market.history(symbol, "1y", force=True) if force else market.history(symbol, "1y")
 
 
 def _in_session() -> bool:
@@ -399,22 +429,51 @@ def _active_plans(pid: int | None) -> list[int]:
 
 
 # --------------------------------------------------------------------------------------------- backdater
-def backdate(pid: int | None, days: int, *, history_fn: Callable | None = None, now: datetime | None = None) -> dict:
-    """Re-scan the past `days` days (max 365) and EXECUTE missed buys / sells, whatever the last-check date or the
-    alert-only / backfill settings say. Filled or skipped levels never fill again."""
-    history_fn = history_fn or _default_history
-    now = now or datetime.now(timezone.utc)
+def backdate(pid: int | None, days: int, *, mode: str = "full", history_fn: Callable | None = None,
+             now: datetime | None = None) -> dict:
+    """Full: original explicit replay. Additive: auto buys only. Update: additive since the last scan."""
+    if mode not in ("full", "additive", "update") or (mode == "update" and pid is None):
+        raise PlanError("invalid backdater mode")
+    history_fn = history_fn or (lambda symbol: _default_history(symbol, force=True))
     days = max(1, min(365, int(days)))
-    out: dict = {"events": [], "days": days, "plans_checked": 0, "plans_created": [], "buys": 0, "sells": 0,
+    out: dict = {"events": [], "days": days, "mode": mode, "plans_checked": 0, "plans_created": [], "buys": 0, "sells": 0,
                  "filled_at_window_open": 0, "reasons": {}, "warnings": []}
     with _LOCK:
+        now = now or datetime.now(timezone.utc)
+        today = now.astimezone(ET).date()
+        out["through_exclusive"] = str(today)
         if pid is None:
             with store.session() as s:
                 pids = [p.id for p in s.scalars(select(store.Portfolio))]
         else:
             pids = [pid]
         for one in pids:
-            _backdate_portfolio(one, days, history_fn, now, out)
+            cfg = settings(one)
+            start = today - timedelta(days=days)
+            checkpoint = cfg.get("backdater_checkpoint")
+            if mode == "update" and checkpoint:
+                start = date.fromisoformat(checkpoint)
+                if (today - start).days > 365:
+                    start = today - timedelta(days=365)
+                    out["warnings"].append("Checkpoint is older than available history; checked at most 365 days.")
+            out.update(start=str(start), days=max(0, (today - start).days), previous_checkpoint=checkpoint)
+            if start >= today:
+                out["warnings"].append("No new completed daily bars since the last scan. Use Add missed buys to rescan a date range.")
+                continue
+            errors_before = len(out["events"])
+            checked_before = out["plans_checked"]
+            complete = _backdate_portfolio(one, start, history_fn, now, out, mode=mode)
+            complete = complete and not any(e["event"] == "error" for e in out["events"][errors_before:])
+            continuous = not checkpoint or start <= date.fromisoformat(checkpoint) or mode == "update"
+            if complete and continuous and out["plans_checked"] > checked_before and (not checkpoint or checkpoint < str(today)):
+                with store.session() as s:
+                    portfolio = s.get(store.Portfolio, one)
+                    portfolio.settings = {**(portfolio.settings or {}), "backdater_checkpoint": str(today)}
+                    s.commit()
+            elif not continuous:
+                out["warnings"].append("Checkpoint not advanced: this lookback starts after the last checkpoint. Run Update to cover the gap.")
+            elif not complete:
+                out["warnings"].append("Checkpoint not advanced: history coverage or execution was incomplete. You can retry safely.")
     out["buys"] = sum(e["event"] == "backfill_buy" for e in out["events"])
     out["sells"] = sum(e["event"] == "backfill_sell" for e in out["events"])
     _track_timing(out["events"])
@@ -428,20 +487,22 @@ def _reason(out: dict, sym: str, text: str) -> None:
         got.append(text)
 
 
-def _match_trades(plan: store.TranchePlan, trades: list[store.Trade]) -> None:
+def _match_trades(plan: store.TranchePlan, trades: list[store.Trade], *, preserve_closed: bool = False) -> None:
     """Buys already in the ledger (since the position was last flat) count as their level's fill."""
     levels = [dict(l) for l in plan.buy_levels or []]
     trades = sorted(trades, key=lambda t: (ledger._ts(t.ts), t.id))
-    held, buys = 0.0, []
+    held, buys, tagged = 0.0, [], []
     for t in trades:
         held += t.qty if t.side == "BUY" else -t.qty
         if t.side == "BUY" and (t.kind or "fill") == "fill":
             buys.append(t)
+            if preserve_closed and ((t.context or {}).get("plan") or {}).get("plan_id") == plan.id:
+                tagged.append(t)
         if held <= 1e-6:
             buys = []
     linked = {l.get("trade_id") for l in levels}
     changed = False
-    for t in buys:
+    for t in {t.id: t for t in tagged + buys}.values():
         if t.id in linked:
             continue
         ref = None
@@ -497,7 +558,10 @@ def _backdate_bars(history_fn: Callable, symbol: str, start: date, today: date) 
             # Compare timestamps in pandas, and avoid building a Series per daily bar.
             dates = pd.to_datetime(bars.index).tz_localize(None).normalize()
             mask = (dates >= pd.Timestamp(start)) & (dates < pd.Timestamp(today))
-            return dict(zip(dates[mask].date, bars.loc[mask, ["open", "high", "low"]].itertuples(index=False))), None
+            rows = dict(zip(dates[mask].date, bars.loc[mask, ["open", "high", "low"]].itertuples(index=False)))
+            valid = {day: bar for day, bar in rows.items()
+                     if all(math.isfinite(price) and price > 0 for price in bar) and bar.low <= bar.open <= bar.high}
+            return valid, "invalid OHLC bars skipped" if len(valid) < len(rows) else None
     except Exception as exc:
         return {}, f"price history failed: {exc}"[:200]
     return {}, None
@@ -513,27 +577,29 @@ def _save_levels(st: dict, event: dict) -> None:
         s.commit()
 
 
-def _backdate_portfolio(pid: int, days: int, history_fn: Callable, now: datetime, out: dict) -> None:
+def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: datetime, out: dict, *, mode: str) -> bool:
     cfg = settings(pid)
     wid = cfg.get("watchlist_id")
-    if wid:
+    if mode == "full" and wid:
         try:
             out["plans_created"] += plans_from_watchlist(pid, wid)["created"]
         except PlanError as exc:
             out["warnings"].append(f"linked watchlist: {exc}")
-    else:
+    elif mode == "full":
         out["warnings"].append("no linked watchlist: choose one under Sizing & automation to create plans automatically")
     today = now.astimezone(ET).date()
-    start = today - timedelta(days=days)
+    complete = True
     holdings = _BackdateHoldings(pid)
     states: list[dict] = []
     checked: dict[int, bool] = {}  # plan id → finished?
     with store.session() as s:
         plans = list(s.scalars(select(store.TranchePlan).where(store.TranchePlan.portfolio_id == pid,
                              store.TranchePlan.status == "active").order_by(store.TranchePlan.symbol)))
+        if mode != "full":
+            plans = [p for p in plans if p.buy_levels and (cfg["auto_trade"] if p.auto is None else p.auto)]
         if not plans:
-            out["warnings"].append("no active plans: nothing was checked")
-            return
+            out["warnings"].append("no active plans: nothing was checked" if mode == "full" else "No active automatic plans with buy levels to check.")
+            return True
         equity = _equity(pid)
         # Match existing buys once, before deciding which symbols need a price history.
         matchable = [p.symbol for p in plans if any(l["status"] in OPEN for l in p.buy_levels or [])]
@@ -549,9 +615,9 @@ def _backdate_portfolio(pid: int, days: int, history_fn: Callable, now: datetime
                 _reason(out, plan.symbol, "plan has no levels (no supports in the watchlist, or none set)")
                 continue
             if plan.symbol in trades_by_symbol:
-                _match_trades(plan, trades_by_symbol[plan.symbol])
+                _match_trades(plan, trades_by_symbol[plan.symbol], preserve_closed=mode != "full")
                 buys = plan.buy_levels
-            if not any(l["status"] in OPEN for l in buys + sells):
+            if not any(l["status"] in OPEN for l in buys + (sells if mode == "full" else [])):
                 _reason(out, plan.symbol, "no open buy levels left (already filled or skipped)")
                 checked[plan.id] = bool(buys) and all(l["status"] in ("filled", "skipped") for l in buys + sells)
                 continue
@@ -568,6 +634,8 @@ def _backdate_portfolio(pid: int, days: int, history_fn: Callable, now: datetime
                 bars, reason = future.result()
                 if reason:
                     _reason(out, st["sym"], reason)
+                if reason or not bars:
+                    complete = False
                 if not bars:
                     _reason(out, st["sym"], "no price history for the period")
                     continue
@@ -602,7 +670,7 @@ def _backdate_portfolio(pid: int, days: int, history_fn: Callable, now: datetime
         today_states = timeline[day]
         end_of_day = ledger._ts(datetime.combine(day, dtime(23, 59), ET))
         for st, bar in today_states:                                       # sells first: they free cash
-            for i, lvl in enumerate(st["sells"]):
+            for i, lvl in enumerate(st["sells"] if mode == "full" else []):
                 trig = _sell_trigger(lvl, st["plan"].intrinsic_value)
                 if lvl["status"] not in OPEN or trig is None or bar.high < trig:
                     continue
@@ -631,8 +699,10 @@ def _backdate_portfolio(pid: int, days: int, history_fn: Callable, now: datetime
             try:
                 if st["alloc"] is None:
                     st["alloc"] = full_allocation(pid, equity, plan, cfg)
-                amount, alloc, why = _buy_amount(pid, plan, lvl, ref, equity, cfg, holdings.at(sym, end_of_day),
-                                                 alloc=st["alloc"])
+                held = holdings.at(sym, end_of_day)
+                if mode != "full":  # don't over-allocate today's position to reconstruct an older one
+                    held = max(held, holdings.at(sym, ledger._ts(now)))
+                amount, alloc, why = _buy_amount(pid, plan, lvl, ref, equity, cfg, held, alloc=st["alloc"])
                 if why:
                     _reason(out, sym, f"level {lvl['price']:.2f}: {why}")
                     continue
@@ -654,7 +724,7 @@ def _backdate_portfolio(pid: int, days: int, history_fn: Callable, now: datetime
             _reason(out, st["sym"], f"no open level touched (lowest price {low:.2f}, highest open level {max(open_buys):.2f})"
                     if open_buys else "no open buy levels left (already filled or skipped)")
         checked[st["id"]] = bool(st["buys"]) and all(l["status"] in ("filled", "skipped") for l in st["buys"] + st["sells"])
-    if checked:
+    if checked and mode == "full":
         with store.session() as s:
             for plan in s.scalars(select(store.TranchePlan).where(store.TranchePlan.portfolio_id == pid,
                                   store.TranchePlan.status == "active")):
@@ -663,6 +733,8 @@ def _backdate_portfolio(pid: int, days: int, history_fn: Callable, now: datetime
                     if checked[plan.id]:
                         plan.status = "done"
             s.commit()
+
+    return complete
 
 
 def _stagger_days(day, n: int):

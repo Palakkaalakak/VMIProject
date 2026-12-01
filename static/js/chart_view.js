@@ -62,7 +62,34 @@ export function stochastic(highs, lows, closes, k = 5, smoothK = 3, d = 3) {
   const kk = smooth(raw, smoothK), dd = smooth(kk, d);
   return kk.map((v, i) => (v == null ? null : { k: v, d: dd[i] }));
 }
-const STOCH_HIGH = 80, STOCH_LOW = 20;
+export function rsi(values, n = 14) {
+  let gain = 0, loss = 0;
+  return values.map((value, i) => {
+    if (!i) return null;
+    const change = value - values[i - 1], up = Math.max(0, change), down = Math.max(0, -change);
+    gain = i <= n ? gain + up / n : (gain * (n - 1) + up) / n;
+    loss = i <= n ? loss + down / n : (loss * (n - 1) + down) / n;
+    return i < n ? null : loss ? 100 - 100 / (1 + gain / loss) : gain ? 100 : 50;
+  });
+}
+export function macd(values) {
+  const slow = ema(values, 26), fast = ema(values, 12);
+  const main = slow.map((value, i) => value == null ? null : fast[i] - value);
+  const signal = [...Array(Math.min(values.length, 25)).fill(null), ...ema(main.slice(25), 9)];
+  return { main, signal, histogram: main.map((value, i) => signal[i] == null ? null : value - signal[i]) };
+}
+export function donchian(bars, n = 20) {
+  return bars.map((_, i) => {
+    if (i < n - 1) return null;
+    const window = bars.slice(i - n + 1, i + 1);
+    return { high: Math.max(...window.map((b) => b.high)), low: Math.min(...window.map((b) => b.low)) };
+  });
+}
+const STUDIES = {
+  stoch: { name: 'Stochastic (5, 3, 3)', labels: ['%K', '%D'], guides: [20, 80] },
+  rsi: { name: 'RSI (14)', labels: ['RSI'], guides: [30, 70] },
+  macd: { name: 'MACD (12, 26, 9)', labels: ['MACD', 'Signal'], guides: [0] },
+};
 const pairs = (bars, vals) => bars.map((b, i) => (vals[i] == null ? null : { time: b.time, value: vals[i] })).filter(Boolean);
 
 // ---- the widget ---------------------------------------------------------------------------------------------------
@@ -72,22 +99,24 @@ export async function mountChart(box, symbol, { interval = "1d", levels: initial
   box.innerHTML = `<p class="small muted">Loading the chart …</p>`;
   try { await ensureLib(); } catch (e) { box.innerHTML = `<p class="small neg">${esc(e.message)}</p>`; return { destroy() {} }; }
   const L = window.LightweightCharts;
-  const st = { interval, indicators: { sma: new Set([50, 100, 150, 200]), ema: new Set(), bb: true, vol: true, stoch: true } };
+  const st = { interval, indicators: { sma: new Set([50, 100, 150, 200]), ema: new Set(), bb: true, vol: true, donchian: false, oscillator: "stoch" } };
   const KEY = () => `vmi.chart.draw.${symbol}.${st.interval}`;
 
   box.innerHTML = `<div class="chart-bar inline">
       <span class="seg" id="ch-tf">${TIMEFRAMES.map(([v, l]) => `<button type="button" class="small secondary" data-tf="${v}">${l}</button>`).join("")}</span>
       <span class="seg" id="ch-rg">${RANGES.map(([l, d]) => `<button type="button" class="small secondary" data-rg="${d}">${l}</button>`).join("")}</span>
       <span class="spacer"></span><span class="small muted" id="ch-src"></span>
+      <button type="button" class="small secondary" id="ch-ind-toggle" aria-controls="ch-ind-panel" aria-expanded="false">Indicators</button>
       <button type="button" class="small secondary" id="ch-full" title="Fill the whole screen (Esc to leave)">⛶ Fullscreen</button></div>
-    <div class="chart-ind small inline">
+    <div id="ch-ind-panel" class="chart-ind small inline" hidden>
       ${SMAS.map(([n, c]) => `<label><input type="checkbox" data-sma="${n}" ${st.indicators.sma.has(n) ? "checked" : ""}> <b style="color:${c}">SMA ${n}</b></label>`).join(" ")}
       ${EMAS.map(([n, c]) => `<label><input type="checkbox" data-ema="${n}"> <b style="color:${c}">EMA ${n}</b></label>`).join(" ")}
       <label title="Not from Adam (neither course document mentions Bollinger bands): an owner extra. SMA basis, length 20, 2 standard deviations"><input type="checkbox" id="ch-bb" checked> Bollinger (SMA 20, 2σ) <span class="muted">(owner)</span></label>
-      <label title="Not from Adam: an owner extra. Period 5, %K smoothing 3, %D 3, overbought 80, oversold 20"><input type="checkbox" id="ch-stoch" checked> Stochastic (5, 3, 3) <span class="muted">(owner)</span></label>
+      <label><input type="checkbox" id="ch-donchian"> Donchian channel (20)</label>
       <label><input type="checkbox" id="ch-vol" checked> Volume</label>
-      </div>
-    <div class="small muted">Adam: the 50/100/150/200 SMAs are his daily set; the 20 and 40 EMAs are meant for weekly and monthly charts only (they are allowed here on every timeframe).</div>
+      <label>Lower panel <select id="ch-study"><option value="">None</option>${Object.entries(STUDIES).map(([id, study]) => `<option value="${id}" ${id === 'stoch' ? 'selected' : ''}>${study.name}</option>`).join('')}</select></label>
+      <p class="muted chart-ind-note">VMI: daily SMA 50/100/150/200; weekly and monthly EMA 20/40. The other studies are optional chart tools.</p>
+    </div>
     <div class="chart-read small" id="ch-read">&nbsp;</div>
     <div class="small muted drawing-help" role="status"></div>
     <div class="drawing-layout stock-drawing-layout">${drawingToolbar}
@@ -106,19 +135,28 @@ export async function mountChart(box, symbol, { interval = "1d", levels: initial
   const sc = L.createChart(sbox, { autoSize: true, layout: { background: { color: "transparent" }, textColor: getComputedStyle(document.body).color },
     grid: { vertLines: { color: "rgba(128,128,128,.15)" }, horzLines: { visible: false } }, rightPriceScale: { borderVisible: false, scaleMargins: { top: 0.08, bottom: 0.08 } },
     timeScale: { visible: false }, crosshair: { mode: 0 } });
-  const kLine = sc.addLineSeries({ color: "#38bdf8", lineWidth: 2, priceLineVisible: false, lastValueVisible: true, title: "%K",
-    autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 100 } }) });
-  const dLine = sc.addLineSeries({ color: "#f59e0b", lineWidth: 1, priceLineVisible: false, lastValueVisible: true, title: "%D",
-    autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 100 } }) });
-  kLine.createPriceLine({ price: STOCH_HIGH, color: "#ef4444", lineWidth: 1, lineStyle: 2, title: "80" });
-  kLine.createPriceLine({ price: STOCH_LOW, color: "#22c55e", lineWidth: 1, lineStyle: 2, title: "20" });
-  let syncing = false;                                   // keep the two charts on the same time window
-  const link = (from, to) => from.timeScale().subscribeVisibleLogicalRangeChange((r) => { if (!r || syncing) return; syncing = true; to.timeScale().setVisibleLogicalRange(r); syncing = false; });
+  const sizeOptions = { priceLineVisible: false, lastValueVisible: false, priceFormat: { type: 'price', precision: 2, minMove: .01 } };
+  const hist = sc.addHistogramSeries(sizeOptions);
+  const lines = ['#38bdf8', '#f59e0b'].map((color) => sc.addLineSeries({ ...sizeOptions, color, lineWidth: 2,
+    autoscaleInfoProvider: (original) => st.indicators.oscillator === 'macd' ? original() : ({ priceRange: { minValue: 0, maxValue: 100 } }) }));
+  const backdrop = sc.addLineSeries({ visible: false }); // same bar indices through indicator warm-up
+  chart.priceScale('right').applyOptions({ minimumWidth: 76 });
+  sc.priceScale('right').applyOptions({ minimumWidth: 76 });
+  let syncing = false;
+  const link = (from, to) => from.timeScale().subscribeVisibleLogicalRangeChange((r) => {
+    if (!r || syncing || !st.indicators.oscillator) return;
+    syncing = true;
+    try { to.timeScale().setVisibleLogicalRange(r); } finally { syncing = false; }
+  });
   link(chart, sc); link(sc, chart);
-  let stochData = [];
-  const stochWord = (v) => (v == null ? "" : v >= STOCH_HIGH ? "overbought" : v <= STOCH_LOW ? "oversold" : "neutral");
-  const stochRead = (i) => { const x = stochData[i]; box.querySelector("#ch-stoch-read").innerHTML = x ? `Stochastic (5,3,3) · %K <b>${x.k.toFixed(1)}</b> · %D <b>${x.d == null ? "—" : x.d.toFixed(1)}</b> · ${stochWord(x.k)}` : "Stochastic (5,3,3)"; };
-  sc.subscribeCrosshairMove((p) => { if (p.time) { const i = bars.findIndex((b) => b.time === p.time); if (i >= 0) stochRead(i); } });
+  let studyValues = [], guides = [];
+  const studyRead = (i) => {
+    const study = STUDIES[st.indicators.oscillator];
+    if (!study) return;
+    box.querySelector('#ch-stoch-read').textContent = [study.name, ...study.labels.map((label, line) =>
+      `${label} ${studyValues[line]?.[i]?.toFixed(2) ?? '—'}`)].join(' · ');
+  };
+  sc.subscribeCrosshairMove(({ time }) => studyRead(time == null ? bars.length - 1 : bars.findIndex((b) => b.time === time)));
   let bars = [], overlays = [];
   const drawings = mountDrawings({ chart, canvas, container: box, status: box.querySelector(".drawing-help"),
     idleText: "Choose a drawing tool on the left, or click a drawing to edit it." });
@@ -130,8 +168,9 @@ export async function mountChart(box, symbol, { interval = "1d", levels: initial
   };
   const lastBar = () => { const r = box.querySelector("#ch-read"); r.innerHTML = readout(bars[bars.length - 1], bars[bars.length - 2]); };
   chart.subscribeCrosshairMove((p) => {
-    if (!p.time || !bars.length) return lastBar();
+    if (p.time == null || !bars.length) { studyRead(bars.length - 1); return lastBar(); }
     const i = bars.findIndex((b) => b.time === p.time);
+    if (i >= 0) studyRead(i);
     if (i >= 0) box.querySelector("#ch-read").innerHTML = readout(bars[i], bars[i - 1]);
   });
 
@@ -145,12 +184,35 @@ export async function mountChart(box, symbol, { interval = "1d", levels: initial
       const bb = bollinger(closes);
       add(bb.map((x) => x && x.up), "#a78bfa", 1, "BB up"); add(bb.map((x) => x && x.mid), "#a78bfa80", 1, "BB mid"); add(bb.map((x) => x && x.lo), "#a78bfa", 1, "BB low");
     }
+    if (st.indicators.donchian) {
+      const channel = donchian(bars);
+      for (const side of ['high', 'low']) add(channel.map((x) => x?.[side]), '#2dd4bf', 1, `Donchian ${side}`);
+    }
     volume.applyOptions({ visible: st.indicators.vol });
-    stochData = stochastic(bars.map((b) => b.high), bars.map((b) => b.low), closes);
-    kLine.setData(stochData.map((x, i) => (x ? { time: bars[i].time, value: x.k } : null)).filter(Boolean));
-    dLine.setData(stochData.map((x, i) => (x && x.d != null ? { time: bars[i].time, value: x.d } : null)).filter(Boolean));
-    sbox.parentElement.querySelector("#ch-stoch-read").hidden = sbox.hidden = !st.indicators.stoch;
-    stochRead(bars.length - 1);
+    const id = st.indicators.oscillator, study = STUDIES[id];
+    box.querySelector('#ch-stoch-read').hidden = sbox.hidden = !study;
+    if (!study) return;
+    const range = chart.timeScale().getVisibleLogicalRange();
+    syncing = true;
+    try {
+      backdrop.setData(bars.map(({ time }) => ({ time })));
+      let histogram = [];
+      if (id === 'rsi') studyValues = [rsi(closes)];
+      else if (id === 'macd') {
+        const m = macd(closes);
+        studyValues = [m.main, m.signal];
+        histogram = pairs(bars, m.histogram).map((b) => ({ ...b, color: b.value >= 0 ? '#22c55e80' : '#ef444480' }));
+      } else {
+        const osc = stochastic(bars.map((b) => b.high), bars.map((b) => b.low), closes);
+        studyValues = [osc.map((x) => x?.k), osc.map((x) => x?.d)];
+      }
+      for (const guide of guides) lines[0].removePriceLine(guide);
+      guides = study.guides.map((price) => lines[0].createPriceLine({ price, color: '#94a3b8', lineWidth: 1, lineStyle: 2 }));
+      lines.forEach((line, i) => line.setData(pairs(bars, studyValues[i] || [])));
+      hist.setData(histogram);
+      if (range && bars.length) sc.timeScale().setVisibleLogicalRange(range);
+    } finally { syncing = false; }
+    studyRead(bars.length - 1);
   }
 
   // tranche buy levels (set for this stock): one green dotted line each, T1 = highest price
@@ -179,13 +241,15 @@ export async function mountChart(box, symbol, { interval = "1d", levels: initial
     st.indicators.ema = new Set(higher ? [20, 40] : []);
     box.querySelectorAll("[data-ema]").forEach((c) => { c.checked = st.indicators.ema.has(+c.dataset.ema); });
     drawIndicators(); drawings.setData(candles, bars.map((b) => b.time), KEY()); renderLevels(); lastBar();
-    setRange(365);
-    box.querySelectorAll("[data-tf]").forEach((b) => b.classList.toggle("primary", b.dataset.tf === st.interval));
+    setRange(typeof bars[0]?.time === "number" ? 0 : 365);
+    box.querySelectorAll("[data-tf]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tf === st.interval)));
   }
   function setRange(days) {
     if (!bars.length) return;
-    if (!days || typeof bars[0].time !== "string") return chart.timeScale().fitContent();
-    const last = new Date(bars[bars.length - 1].time), from = new Date(last.getTime() - days * 864e5).toISOString().slice(0, 10);
+    box.querySelectorAll("[data-rg]").forEach((b) => b.setAttribute("aria-pressed", String(+b.dataset.rg === days)));
+    if (!days) return chart.timeScale().fitContent();
+    const last = bars.at(-1).time;
+    const from = typeof last === "number" ? last - days * 86400 : new Date(Date.parse(last) - days * 864e5).toISOString().slice(0, 10);
     const first = bars.find((b) => b.time >= from) || bars[0];
     chart.timeScale().setVisibleRange({ from: first.time, to: bars[bars.length - 1].time });
   }
@@ -201,7 +265,13 @@ export async function mountChart(box, symbol, { interval = "1d", levels: initial
   box.querySelectorAll("[data-sma]").forEach((c) => c.addEventListener("change", () => { c.checked ? st.indicators.sma.add(+c.dataset.sma) : st.indicators.sma.delete(+c.dataset.sma); drawIndicators(); }));
   box.querySelectorAll("[data-ema]").forEach((c) => c.addEventListener("change", () => { c.checked ? st.indicators.ema.add(+c.dataset.ema) : st.indicators.ema.delete(+c.dataset.ema); drawIndicators(); }));
   box.querySelector("#ch-bb").addEventListener("change", (e) => { st.indicators.bb = e.target.checked; drawIndicators(); });
-  box.querySelector("#ch-stoch").addEventListener("change", (e) => { st.indicators.stoch = e.target.checked; drawIndicators(); });
+  box.querySelector('#ch-ind-toggle').addEventListener('click', (e) => {
+    const panel = box.querySelector('#ch-ind-panel');
+    panel.hidden = !panel.hidden;
+    e.currentTarget.setAttribute('aria-expanded', String(!panel.hidden));
+  });
+  box.querySelector('#ch-study').addEventListener('change', (e) => { st.indicators.oscillator = e.target.value; drawIndicators(); });
+  box.querySelector('#ch-donchian').addEventListener('change', (e) => { st.indicators.donchian = e.target.checked; drawIndicators(); });
   box.querySelector("#ch-vol").addEventListener("change", (e) => { st.indicators.vol = e.target.checked; drawIndicators(); });
   await load();
   return { setLevels(l) { levels = l || []; renderLevels(); }, destroy() { loadVersion++; drawings.destroy(); document.removeEventListener("keydown", onEsc); document.body.classList.remove("chart-full-open"); chart.remove(); sc.remove(); } };

@@ -53,6 +53,14 @@ Related docs: `README.md` (overview, architecture, recipes), `docs/GROUND_RULES.
 
 ## Entries
 
+### 2026-12-01 — Chart tools, guided Plans, and additive recovery
+
+- **What / why:** Expanded the shared chart rail with rays, vertical markers, zones, Fibonacci retracements and measurements; added an Indicators picker with RSI, MACD and Donchian without replacing the existing moving averages or stochastic. Split manual sizing from automatic paper execution and added an explicit watchlist-support creator, so sizing a manual order does not opt the user into unattended fills.
+- **Recovery:** Added an explicit date-window buy-only scan and a checkpoint-based update. Both reuse ledger validation and preserve existing order rows; the original buy/sell scan is still available under Advanced. Explicit scans refresh provider history, exclude today's New York bar, report incomplete runs, and leave the checkpoint retryable on data failure. Unchanged plan levels retain their saved fills after edits.
+- **Files:** `static/css/app.css`, `static/js/{api,chart_drawings,chart_view}.js`, `static/js/views/plans.js`, `vmi/api/app.py`, `vmi/data/market.py`, `vmi/paper/autotrade.py`, chart and automation tests, and `Learning_doc.md` (owner rules, implied handoff log convention, and reusable lessons).
+- **Verification:** Offline Python suite: 325 passed. All five `tests/js/*.mjs` scripts passed using Node ES-module mode, including drawing persistence/undo and indicator warm-up. `git diff --check` passed. Chromium smoke was attempted but the sandbox lacks GTK/AT-SPI/X11 runtime libraries (`libatk-1.0.so.0` first); browser layout/interaction and live provider behavior remain unverified in this session. No outside-system behavior was assumed to be live-verified.
+
+
 ### 2026-11-26 — Heatmap uses Price vs IV too
 - Heatmap metric `discount_to_iv` became `price_vs_iv` = (price - IV) / IV: -20% = price 20% below IV (undervalued, drawn green), +20% = overvalued (red); labels and legend follow. Tests updated; suite passes. Not re-checked in the browser.
 

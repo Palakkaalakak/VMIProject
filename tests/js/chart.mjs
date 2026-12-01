@@ -23,3 +23,15 @@ import { stochastic } from "../../static/js/chart_view.js";
   const up = stochastic(hi, lo, cl, 5, 3, 3);
   eq(up[6].k > 80 ? 1 : 0, 1, "steady rise is overbought");
 }
+
+import { rsi, macd, donchian } from "../../static/js/chart_view.js";
+const growth = Array.from({ length: 40 }, (_, i) => i + 1);
+const r = rsi(growth);
+eq(r[13] ?? -1, -1, 'RSI warm-up'); eq(r[14], 100, 'RSI rising');
+eq(rsi(growth.map((x) => -x))[14], 0, 'RSI falling');
+eq(rsi(growth.map(() => 7))[14], 50, 'RSI flat');
+const m = macd(growth);
+eq(m.main[25], 7, 'MACD EMA difference'); eq(m.signal[32] ?? -1, -1, 'signal warm-up');
+eq(m.signal[33], 7, 'signal seed'); eq(m.histogram[33], 0, 'MACD histogram');
+const dc = donchian([{ high: 10, low: 2 }, { high: 7, low: 3 }, { high: 8, low: 4 }], 2);
+eq(dc[1].high, 10, 'rolling high'); eq(dc[2].low, 3, 'rolling low drops expired data');

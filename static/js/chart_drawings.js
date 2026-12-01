@@ -4,19 +4,27 @@ const ICONS = {
   cursor: '<path d="M5 3l13 9-6 1-2 6z"/>',
   trend: '<path d="M6.5 15.5l11-9"/><circle cx="5" cy="17" r="2"/><circle cx="19" cy="5" r="2"/>',
   level: '<path d="M3 12h7m4 0h7"/><circle cx="12" cy="12" r="2"/>',
+  ray: '<path d="M4 18l15-13m-6 0h6v6"/>',
+  vertical: '<path d="M12 3v18m-4-9h8"/>',
+  box: '<rect x="4" y="6" width="16" height="12" rx="1"/>',
+  fib: '<path d="M4 4h16M4 9h12M4 14h16M4 20h12"/>',
+  measure: '<path d="M4 17L17 4l4 4L8 21zM8 13l2 2m2-6l2 2m2-6l2 2"/>',
   undo: '<path d="M9 5l-5 5 5 5m-5-5h10a5 5 0 010 10h-3"/>',
   redo: '<path d="M15 5l5 5-5 5m5-5H10a5 5 0 000 10h3"/>',
   delete: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5m4-5v5"/>',
   clear: '<path d="M4 6h12M4 12h8M4 18h5m6-4l5 6m0-6l-5 6"/>',
 };
-const BUTTONS = [
-  ['cursor', 'Select / pan', 'Esc'], ['trend', 'Trend line', 'Alt+T'], ['level', 'Horizontal line', 'Alt+H'],
-  ['undo', 'Undo drawing change', 'Ctrl/⌘+Z'], ['redo', 'Redo drawing change', 'Ctrl/⌘+Shift+Z'],
-  ['delete', 'Delete selected drawing', 'Delete'], ['clear', 'Clear drawings', 'Undo available'],
-];
-export const drawingToolbar = `<div class="drawing-rail" role="group" aria-label="Drawing tools">${BUTTONS.map(([id, label, shortcut], i) =>
-  `<button type="button" class="small secondary" data-draw="${id}" aria-label="${label}" title="${label} (${shortcut})"${i < 3 ? ' aria-pressed="false"' : ''}><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${ICONS[id]}</svg></button>`
-).join('')}</div>`;
+const TOOLS = {
+  cursor: ['Select / pan', 'Esc'], trend: ['Trend line', 'Alt+T'], level: ['Horizontal line', 'Alt+H'],
+  ray: ['Trend ray'], vertical: ['Vertical marker'], box: ['Rectangle zone'],
+  fib: ['Fibonacci retracement'], measure: ['Price & bar range'],
+};
+const TWO_POINTS = new Set(['trend', 'ray', 'box', 'fib', 'measure']);
+const ACTIONS = { undo: ['Undo', 'Ctrl/⌘+Z'], redo: ['Redo', 'Ctrl/⌘+Shift+Z'], delete: ['Delete selected', 'Delete'], clear: ['Clear drawings', 'Undo available'] };
+const toolButtons = (entries, toggle) => Object.entries(entries).map(([id, [label, shortcut]]) =>
+  `<button type="button" class="small secondary" data-draw="${id}" aria-label="${label}" title="${label}${shortcut ? ` (${shortcut})` : ''}"${toggle ? ' aria-pressed="false"' : ''}><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${ICONS[id]}</svg></button>`
+).join('');
+export const drawingToolbar = `<div class="drawing-rail" role="group" aria-label="Drawing tools"><div>${toolButtons(TOOLS, true)}</div><div>${toolButtons(ACTIONS, false)}</div></div>`;
 
 const stamp = (time) => typeof time === 'number' ? time : typeof time === 'string' ? Date.parse(time) / 1000 : NaN;
 const validPoint = (p) => p && Number.isFinite(stamp(p.time)) && Number.isFinite(p.price);
@@ -29,10 +37,11 @@ function readStored(key) {
         const price = d.price ?? d.value;
         return Number.isFinite(price) ? [{ kind: 'level', price }] : [];
       }
-      if (d?.kind !== 'trend') return [];
+      if (!TWO_POINTS.has(d?.kind) && d?.kind !== 'vertical') return [];
       const point = (p) => ({ time: p?.time ?? p?.day, price: p?.price ?? p?.value, offset: Number.isFinite(p?.offset) ? p.offset : 0 });
       const a = point(d.a), b = point(d.b);
-      return validPoint(a) && validPoint(b) ? [{ kind: 'trend', a, b }] : [];
+      if (d.kind === 'vertical') return validPoint(a) ? [{ kind: d.kind, a }] : [];
+      return validPoint(a) && validPoint(b) ? [{ kind: d.kind, a, b }] : [];
     });
   } catch { return []; }
 }
@@ -82,45 +91,78 @@ export function mountDrawings({ chart, canvas, container, status, onPlotClick, i
     const x = i == null ? null : scale.logicalToCoordinate(bar) + (i - bar) * scale.options().barSpacing;
     return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
   }
-  function geometry(d, width) {
+  function geometry(d, width, height) {
+    const line = (a, b) => ({ segments: [[a, b]], handles: [] });
     if (d.kind === 'level') {
       const y = series.priceToCoordinate(d.price);
-      return Number.isFinite(y) ? [{ x: 0, y }, { x: width, y }] : null;
+      return Number.isFinite(y) ? line({ x: 0, y }, { x: width, y }) : null;
     }
-    const a = screen(d.a), b = screen(d.b);
-    return a && b ? [a, b] : null;
+    const a = screen(d.a);
+    if (!a) return null;
+    if (d.kind === 'vertical') return line({ x: a.x, y: 0 }, { x: a.x, y: height });
+    const b = screen(d.b);
+    if (!b) return null;
+    const g = { ...line(a, b), handles: [a, b], labels: [] };
+    if (d.kind === 'ray') {
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const tx = dx ? ((dx > 0 ? width : 0) - a.x) / dx : Infinity;
+      const ty = dy ? ((dy > 0 ? height : 0) - a.y) / dy : Infinity;
+      const t = Math.max(1, Math.min(tx, ty));
+      if (Number.isFinite(t)) g.segments = [[a, { x: a.x + t * dx, y: a.y + t * dy }]];
+    } else if (d.kind === 'box' || d.kind === 'measure') {
+      const c = { x: b.x, y: a.y }, e = { x: a.x, y: b.y };
+      g.segments = [[a, c], [c, b], [b, e], [e, a]];
+      g.zone = [Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x), Math.abs(b.y - a.y)];
+      if (d.kind === 'measure') {
+        const delta = d.b.price - d.a.price;
+        const pct = d.a.price ? ` (${(delta / Math.abs(d.a.price) * 100).toFixed(2)}%)` : '';
+        g.labels.push([`${delta >= 0 ? '+' : ''}${series.priceFormatter().format(delta)}${pct} · ${Math.round(Math.abs(logical(d.b) - logical(d.a)))} bars`, g.zone[0], g.zone[1]]);
+      }
+    } else if (d.kind === 'fib') {
+      const left = Math.min(a.x, b.x), right = Math.max(a.x, b.x);
+      g.segments = [0, .236, .382, .5, .618, .786, 1].flatMap((r) => {
+        const y = series.priceToCoordinate(d.b.price + r * (d.a.price - d.b.price));
+        if (!Number.isFinite(y)) return [];
+        g.labels.push([`${+(100 * r).toFixed(1)}%`, left, y]);
+        return [[{ x: left, y }, { x: right, y }]];
+      });
+    }
+    return g;
   }
   const renderer = { draw(target) {
     target.useMediaCoordinateSpace(({ context: ctx, mediaSize: { width, height } }) => {
       function paint(d, active, draft, highlight) {
-        const line = geometry(d, width);
-        if (!line) return;
-        const [a, b] = line;
-        ctx.strokeStyle = active || highlight ? '#60a5fa' : '#eab308';
-        ctx.fillStyle = ctx.strokeStyle;
+        const g = geometry(d, width, height);
+        if (!g) return;
+        const color = active || highlight ? '#60a5fa' : '#eab308';
+        if (g.zone) { ctx.fillStyle = `${color}22`; ctx.fillRect(...g.zone); }
+        ctx.strokeStyle = ctx.fillStyle = color;
         ctx.lineWidth = active || highlight ? 2.5 : 2;
-        ctx.setLineDash(draft || d.kind === 'level' ? [6, 4] : []);
-        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
-        ctx.setLineDash([]);
-        const radius = active ? 5 : 4;
-        for (const p of d.kind === 'trend' ? (active ? [a, b] : draft ? [a] : []) : []) {
-          ctx.beginPath(); ctx.arc(p.x, p.y, radius, 0, 2 * Math.PI); ctx.fill();
+        ctx.setLineDash(draft || ['level', 'vertical'].includes(d.kind) ? [6, 4] : []);
+        ctx.beginPath();
+        for (const [a, b] of g.segments) { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); }
+        ctx.stroke(); ctx.setLineDash([]);
+        for (const p of active ? g.handles : draft ? g.handles.slice(0, 1) : []) {
+          ctx.beginPath(); ctx.arc(p.x, p.y, active ? 5 : 4, 0, 2 * Math.PI); ctx.fill();
         }
-        if (d.kind === 'level' && a.y >= 0 && a.y < height) {
-          const text = series.priceFormatter().format(d.price);
-          ctx.font = '12px system-ui, sans-serif';
-          const textWidth = ctx.measureText(text).width;
-          ctx.fillRect(width - textWidth - 14, a.y - 9, textWidth + 14, 18);
-          ctx.fillStyle = '#111827'; ctx.textBaseline = 'middle';
-          ctx.fillText(text, width - textWidth - 7, a.y);
+        function label(text, x, y) {
+          if (y < 0 || y >= height) return;
+          ctx.font = '12px system-ui, sans-serif'; ctx.textBaseline = 'middle';
+          const w = ctx.measureText(text).width + 12;
+          x = Math.max(0, Math.min(width - w, x));
+          ctx.fillStyle = color; ctx.fillRect(x, y - 9, w, 18);
+          ctx.fillStyle = '#111827'; ctx.fillText(text, x + 6, y);
         }
+        if (d.kind === 'level') label(series.priceFormatter().format(d.price), width, g.segments[0][0].y);
+        for (const args of g.labels || []) label(...args);
       }
       ctx.save();
       for (let i = 0; i < drawings.length; i++) {
         paint(gesture?.index === i && gesture.draft ? gesture.draft : drawings[i], i === selected, false, i === hover?.index);
       }
-      if (tool === 'trend' && pending) paint({ kind: 'trend', a: pending, b: preview || pending }, false, true, false);
+      if (TWO_POINTS.has(tool) && pending) paint({ kind: tool, a: pending, b: preview || pending }, false, true, false);
       if (tool === 'level' && preview) paint({ kind: 'level', price: preview.price }, false, true, false);
+      if (tool === 'vertical' && preview) paint({ kind: 'vertical', a: preview }, false, true, false);
       ctx.restore();
     });
   } };
@@ -128,7 +170,8 @@ export function mountDrawings({ chart, canvas, container, status, onPlotClick, i
   const primitive = { attached: (info) => { requestUpdate = info.requestUpdate; }, detached: () => { requestUpdate = null; }, paneViews: () => [view] };
 
   function update() {
-    for (const mode of ['cursor', 'trend', 'level']) {
+    for (const mode of Object.keys(TOOLS)) {
+      if (!buttons[mode]) continue;
       buttons[mode].disabled = !series || !times.length;
       buttons[mode].setAttribute('aria-pressed', String(tool === mode));
     }
@@ -136,10 +179,10 @@ export function mountDrawings({ chart, canvas, container, status, onPlotClick, i
     buttons.redo.disabled = !redo.length;
     buttons.delete.disabled = selected < 0;
     buttons.clear.disabled = !drawings.length;
-    const message = !series || !times.length ? 'Drawing tools are available when chart data is loaded.' : tool === 'trend'
-      ? (pending ? 'Set the end point · Esc to cancel' : 'Set the first point of the trend line · Esc to cancel')
-      : tool === 'level' ? 'Choose a height for the horizontal line · Esc to cancel'
-        : selected >= 0 ? 'Drag the line to move it. Drag a trend-line handle to reshape it. Delete removes it.' : idleText;
+    const message = !series || !times.length ? 'Drawing tools are available when chart data is loaded.' : TWO_POINTS.has(tool)
+      ? `${pending ? 'Set the end point' : 'Set the first point'} · ${TOOLS[tool][0]} · Esc to cancel`
+      : tool !== 'cursor' ? `Place ${TOOLS[tool][0].toLowerCase()} · Esc to cancel`
+        : selected >= 0 ? 'Drag to move · Drag a handle to reshape · Delete to remove' : idleText;
     if (status.textContent !== message) status.textContent = message;
     canvas.dataset.drawingCursor = gesture?.index != null && gesture.moved ? 'grabbing' : tool !== 'cursor' ? 'crosshair' : hover?.part ? 'grab' : '';
     canvas.classList.toggle('drawing-touch', tool !== 'cursor' || selected >= 0);
@@ -163,7 +206,7 @@ export function mountDrawings({ chart, canvas, container, status, onPlotClick, i
     resetGesture(); tool = next; pending = preview = hover = null; selected = -1; update();
   }
   function action(id) {
-    if (id === 'cursor' || id === 'trend' || id === 'level') { setTool(id === tool ? 'cursor' : id); return; }
+    if (Object.hasOwn(TOOLS, id)) { setTool(id === tool ? 'cursor' : id); return; }
     const index = selected;
     setTool('cursor');
     if (id === 'delete' && index >= 0) change(drawings.filter((_, i) => i !== index));
@@ -180,18 +223,17 @@ export function mountDrawings({ chart, canvas, container, status, onPlotClick, i
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left - chart.priceScale('left').width(), y = e.clientY - rect.top;
     const width = scale.width(), height = rect.height - scale.height();
-    return { x, y, width, inside: x >= 0 && x < width && y >= 0 && y < height };
+    return { x, y, width, height, inside: x >= 0 && x < width && y >= 0 && y < height };
   }
   function hit(p, touch) {
     const tolerance = touch ? 14 : 7;
-    const active = selected < 0 ? null : geometry(drawings[selected], p.width);
-    if (active && drawings[selected].kind === 'trend') {
-      if (distance(p, active[0]) <= tolerance) return { index: selected, part: 'a' };
-      if (distance(p, active[1]) <= tolerance) return { index: selected, part: 'b' };
+    const active = selected < 0 ? null : geometry(drawings[selected], p.width, p.height);
+    for (const [i, point] of (active?.handles || []).entries()) {
+      if (distance(p, point) <= tolerance) return { index: selected, part: i ? 'b' : 'a' };
     }
     for (let i = drawings.length - 1; i >= 0; i--) {
-      const line = geometry(drawings[i], p.width);
-      if (line && segmentDistance(p, ...line) <= tolerance) return { index: i, part: 'line' };
+      const shape = geometry(drawings[i], p.width, p.height);
+      if (shape?.segments.some((line) => segmentDistance(p, ...line) <= tolerance)) return { index: i, part: 'line' };
     }
     return null;
   }
@@ -231,8 +273,13 @@ export function mountDrawings({ chart, canvas, container, status, onPlotClick, i
           if (Number.isFinite(price)) gesture.draft = { ...d, price };
         } else {
           const shift = (point) => { const s = screen(point); return s && anchor({ x: s.x + dx, y: s.y + dy }); };
-          const a = gesture.part === 'b' ? d.a : shift(d.a), b = gesture.part === 'a' ? d.b : shift(d.b);
-          if (a && b) gesture.draft = { ...d, a, b };
+          if (d.kind === 'vertical') {
+            const a = shift(d.a);
+            if (a) gesture.draft = { ...d, a };
+          } else {
+            const a = gesture.part === 'b' ? d.a : shift(d.a), b = gesture.part === 'a' ? d.b : shift(d.b);
+            if (a && b) gesture.draft = { ...d, a, b };
+          }
         }
       }
     }
@@ -255,9 +302,10 @@ export function mountDrawings({ chart, canvas, container, status, onPlotClick, i
     }
     const point = anchor(p);
     if (!point) return;
-    if (tool === 'trend' && !pending) { pending = preview = point; update(); return; }
-    if (tool === 'trend' && distance(screen(pending) || p, p) < 2) return;
-    const line = tool === 'trend' ? { kind: 'trend', a: pending, b: point } : { kind: 'level', price: point.price };
+    if (TWO_POINTS.has(tool) && !pending) { pending = preview = point; update(); return; }
+    if (TWO_POINTS.has(tool) && distance(screen(pending) || p, p) < 2) return;
+    const line = TWO_POINTS.has(tool) ? { kind: tool, a: pending, b: point }
+      : tool === 'vertical' ? { kind: tool, a: point } : { kind: tool, price: point.price };
     setTool('cursor'); change([...drawings, line], drawings.length);
   }, true);
   for (const type of ['pointercancel', 'lostpointercapture']) on(canvas, type, (e) => {

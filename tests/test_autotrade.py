@@ -421,3 +421,57 @@ def test_backdated_trade_updates_history_and_does_not_consume_todays_touch(pid):
     ledger.delete_trade(tid, "cancelled")
     plan = autotrade.get_plans(pid)[0]
     assert plan["status"] == "active" and plan["buy_levels"][0]["status"] == "pending"
+
+
+def test_auto_support_creator_skips_existing_plans_and_works_with_fixed_sizing(pid):
+    wid = _watchlist({"NEW": [100, 80, 100], "OLD": [95], "EMPTY": []})
+    autotrade.update_settings(pid, {"dynamic_tranches": False, "target_positions": 20})
+    autotrade.upsert_plan(pid, "OLD", auto=False, buy_levels=[55])
+    result = autotrade.plans_from_watchlist(pid, wid, overwrite=True, auto_supports=True)
+    assert result["created"] == ["NEW"]
+    assert set(result["skipped"]) == {"OLD", "EMPTY"}
+    plans = {p["symbol"]: p for p in autotrade.get_plans(pid)}
+    assert plans["NEW"]["auto"] is True and plans["NEW"]["sell_levels"] == []
+    assert [(l["price"], l["fraction"]) for l in plans["NEW"]["buy_levels"]] == [(100, .5), (80, .5)]
+    assert plans["OLD"]["auto"] is False and plans["OLD"]["buy_levels"][0]["price"] == 55
+    assert autotrade.settings(pid)["auto_trade"] is False
+    assert autotrade.full_allocation(pid, 100000)["full"] == 5000
+
+
+def test_additive_backdater_appends_buys_and_leaves_existing_rows_and_sells(pid):
+    now = datetime(2026, 11, 20, 20, tzinfo=timezone.utc)
+    bars = pd.DataFrame([{"open": 100, "high": 130, "low": 80}], index=["2026-11-18"])
+    tid = ledger.add_trade(pid, {"symbol": "OLD", "side": "BUY", "qty": 10, "price": 100,
+                                 "ts": "2026-11-17T18:00:00Z"}, reason="existing order")["trade_id"]
+    autotrade.upsert_plan(pid, "OLD", auto=True, sell_levels=[120])
+    autotrade.upsert_plan(pid, "NEW", auto=True, buy_levels=[95])
+    autotrade.upsert_plan(pid, "ALERT", auto=False, buy_levels=[95])
+    before = {t["id"]: t for t in _trades(pid)}
+    first = autotrade.backdate(pid, 10, mode="additive", now=now, history_fn=lambda _: bars)
+    assert (first["buys"], first["sells"], first["plans_created"]) == (1, 0, [])
+    assert [e["symbol"] for e in first["events"]] == ["NEW"]
+    assert {t["id"]: t for t in _trades(pid)}[tid] == before[tid]
+    new = next(p for p in autotrade.get_plans(pid) if p["symbol"] == "NEW")
+    edited = autotrade.upsert_plan(pid, "NEW", notes="revised", buy_levels=[{"price": 95, "fraction": 1}])
+    assert edited["buy_levels"] == new["buy_levels"]
+    assert autotrade.backdate(pid, 10, mode="additive", now=now, history_fn=lambda _: bars)["buys"] == 0
+    assert len(_trades(pid)) == 2
+
+
+def test_backdater_update_retries_incomplete_scan_and_excludes_today(pid):
+    now = datetime(2026, 11, 19, 20, tzinfo=timezone.utc)
+    autotrade.upsert_plan(pid, "OLD", auto=True, buy_levels=[60])
+    clean = pd.DataFrame([{"open": 100, "high": 110, "low": 80}], index=["2026-11-18"])
+    assert autotrade.backdate(pid, 10, now=now, history_fn=lambda _: clean)["buys"] == 0
+    assert autotrade.settings(pid)["backdater_checkpoint"] == "2026-11-19"
+    autotrade.upsert_plan(pid, "NEW", auto=True, buy_levels=[95])
+    now += timedelta(days=1)
+    failed = autotrade.backdate(pid, 10, mode="update", now=now, history_fn=no_history)
+    assert failed["start"] == "2026-11-19" and failed["through_exclusive"] == "2026-11-20"
+    assert autotrade.settings(pid)["backdater_checkpoint"] == "2026-11-19"
+    bars = pd.DataFrame([{"open": 100, "high": 110, "low": low} for low in [80, 85, 70]],
+                        index=["2026-11-18", "2026-11-19", "2026-11-20"])
+    updated = autotrade.backdate(pid, 10, mode="update", now=now, history_fn=lambda _: bars)
+    assert [(e["symbol"], e["day"]) for e in updated["events"]] == [("NEW", "2026-11-19")]
+    assert autotrade.settings(pid)["backdater_checkpoint"] == "2026-11-20"
+    assert autotrade.backdate(pid, 10, mode="update", now=now, history_fn=lambda _: bars)["events"] == []

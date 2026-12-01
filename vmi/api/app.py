@@ -15,6 +15,7 @@ import re
 from contextlib import asynccontextmanager
 from datetime import date
 from io import StringIO
+from typing import Literal
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
@@ -1107,16 +1108,16 @@ def pf_plan_delete(pid: int, symbol: str):
 
 
 @pr.post("/{pid}/plans/from-watchlist/{wid}")
-def pf_plans_from_watchlist(pid: int, wid: int, overwrite: bool = False):
+def pf_plans_from_watchlist(pid: int, wid: int, overwrite: bool = False, auto_supports: bool = False):
     from vmi.paper import autotrade
-    return autotrade.plans_from_watchlist(pid, wid, overwrite)
+    return autotrade.plans_from_watchlist(pid, wid, overwrite, auto_supports=auto_supports)
 
 
 @pr.post("/{pid}/plans/run")
-def pf_plans_run(pid: int, backdate_days: int | None = None):
+def pf_plans_run(pid: int, backdate_days: int | None = None, mode: Literal["full", "additive", "update"] = "full"):
     from vmi.paper import autotrade
-    if backdate_days:
-        return autotrade.backdate(pid, backdate_days)
+    if backdate_days is not None or mode != "full":
+        return autotrade.backdate(pid, 30 if backdate_days is None else backdate_days, mode=mode)
     return autotrade.run(pid)
 
 

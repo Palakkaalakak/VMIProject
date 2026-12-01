@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mountDrawings } from '../../static/js/chart_drawings.js';
 
 const node = () => Object.assign(new EventTarget(), { dataset: {}, setAttribute() {} });
-const buttons = ['cursor', 'trend', 'level', 'undo', 'redo', 'delete', 'clear'].map((draw) => Object.assign(node(), { dataset: { draw } }));
+const buttons = ['cursor', 'trend', 'level', 'ray', 'vertical', 'box', 'fib', 'measure', 'undo', 'redo', 'delete', 'clear'].map((draw) => Object.assign(node(), { dataset: { draw } }));
 const button = (id) => buttons.find((b) => b.dataset.draw === id);
 const clickTool = (id) => button(id).dispatchEvent(new Event('click'));
 const container = Object.assign(node(), { querySelectorAll: () => buttons });
@@ -66,4 +66,15 @@ clickTool('redo'); assert.equal(saved().length, 0);
 click(60, 100); assert.equal(snapshot, times[0]);
 tools.setData(series, times, 'another chart');
 assert.equal(button('undo').disabled, true, 'undo cannot cross drawing contexts');
+for (const kind of ['ray', 'vertical', 'box', 'fib', 'measure']) {
+  clickTool(kind); click(74, 50);
+  if (kind !== 'vertical') click(114, 100);
+}
+assert.deepEqual(JSON.parse(store.get('another chart')).map(({ kind }) => kind), ['ray', 'vertical', 'box', 'fib', 'measure']);
+assert.equal(renderedLines().length, 34, 'ray, marker, two boxes, and seven Fibonacci levels render');
+clickTool('undo'); assert.equal(renderedLines().length, 26);
+clickTool('redo'); assert.equal(renderedLines().length, 34);
+tools.setData(series, times, 'other');
+tools.setData(series, times, 'another chart');
+assert.equal(renderedLines().length, 34, 'new shapes survive storage round-trip');
 tools.destroy(); assert.equal(primitive, null);
