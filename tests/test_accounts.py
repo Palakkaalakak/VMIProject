@@ -163,14 +163,18 @@ def test_signup_isolation_admin_challenge_and_session_revocation(tmp_path, monke
     assert bob.get("/api/portfolios").status_code == 401
 
 
-def test_private_backup_and_shared_cache_round_trip(tmp_path, monkeypatch, remote_repo):
+@pytest.mark.parametrize("repo_visibility", ["private", "public"])
+def test_encrypted_backup_and_shared_cache_round_trip(tmp_path, monkeypatch, remote_repo, repo_visibility):
     from vmi.data import cache
     from vmi.api import accounts as auth
 
     files, visibility = remote_repo
+    visibility[0] = repo_visibility
     setup = setup_body()
     a = Accounts(Settings(data_dir=tmp_path / "a"))
     client = local_client(a, monkeypatch)
+    check = client.post("/api/auth/setup/check", json={"token": setup["token"]})
+    assert check.status_code == 200 and check.json() == {"admin_exists": False}
     assert client.post("/api/auth/setup/admin", json=setup).status_code == 201
     credentials = {"username": "alice", "password": "member-secret"}
     assert client.post("/api/auth/register", json=credentials).status_code == 201
@@ -200,11 +204,6 @@ def test_private_backup_and_shared_cache_round_trip(tmp_path, monkeypatch, remot
     b.sync()
     assert other.get("/api/portfolios").status_code == 401
     assert other.post("/api/auth/login", json=credentials).status_code == 401
-
-    visibility[0] = "public"
-    b.github._verified = 0
-    with pytest.raises(RuntimeError, match="private"):
-        b.github.files("accounts")
 
 
 def test_first_setup_is_global_and_race_safe(tmp_path, monkeypatch, remote_repo):

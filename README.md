@@ -37,8 +37,8 @@ refreshing the same session does not require another sign-in. Accounts own their
 alerts and saved scans. In **Portfolio history**, select **Equity** and **Free cash** together (or other metrics).
 
 **First installation:** open VMI on localhost. The setup screen links to GitHub, where you can create a fine-grained
-access token for the private `Palakkaalakak/VMIProject` repository with **Contents: Read and write**. Paste it into VMI
-and click **Check repository**. The first completed setup sets the two passwords for the shared `admin` user, signs it
+access token for `Palakkaalakak/VMIProject` with **Contents: Read and write**. The repository can be public or private.
+Paste the token into VMI and click **Check repository**. The first completed setup sets the two passwords for the shared `admin` user, signs it
 in, and offers to copy any legacy local database. Save the generated team recovery key privately; it stays off GitHub.
 The app does not require `.env` changes, commands or hardcoded login passwords.
 
@@ -52,7 +52,8 @@ GitHub access; established sessions can continue locally during a temporary outa
 Administrator authentication requires both configured passwords. The Admin tab can open and copy workspaces, reset member
 passwords, or disable accounts. Administrators can also correct starting cash and approve negative cash during ledger replay. Encrypted backups and the shared fundamentals cache sync periodically
 and can be triggered from **Admin → Sync now**. Keep one writer per workspace; conflicting backup updates are reported
-rather than overwritten. Only share market data your provider agreement permits.
+rather than overwritten. If the repository is public, anyone can see the unencrypted fundamentals cache and the filenames
+of encrypted backups, which can include VMI usernames. Only share market data your provider agreement permits.
 
 ## Features (status)
 

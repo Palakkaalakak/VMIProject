@@ -32,7 +32,7 @@ class GitHubError(RuntimeError):
 class GitHub:
     def __init__(self, token: str, repo: str):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
-            raise ValueError("A private GitHub repository in owner/name form is required")
+            raise ValueError("A GitHub repository in owner/name form is required")
         self.client = httpx.Client(base_url=f"https://api.github.com/repos/{repo}", timeout=12,
                                    headers={"Authorization": f"Bearer {token}",
                                             "X-GitHub-Api-Version": "2022-11-28"})
@@ -59,8 +59,8 @@ class GitHub:
             if time.monotonic() >= self._verified:
                 info = self.client.get(str(self.client.base_url).rstrip("/"))
                 self._check_token_response(info, repository_lookup=True)
-                if not info.is_success or info.json().get("visibility") != "private":
-                    raise GitHubError(403, "VMI requires access to the private VMIProject repository.")
+                if not info.is_success:
+                    raise GitHubError(403, "VMI could not verify access to the VMIProject repository.")
                 self._verified = time.monotonic() + 60
             response = self.client.request(method, f"contents/{PREFIX}/{path}", **kwargs)
         except httpx.RequestError as exc:

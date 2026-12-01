@@ -53,6 +53,11 @@ Related docs: `README.md` (overview, architecture, recipes), `docs/GROUND_RULES.
 
 ## Entries
 
+### 2026-12-01 — Support public GitHub repositories for VMI sign-in and sync
+
+- Removed the repository visibility requirement from `vmi/github_sync.py`, keeping GitHub token/API error handling, VMI credentials, and backup encryption unchanged. Updated `README.md` to explain which synced data is visible in a public repository.
+- `tests/test_accounts.py` runs setup, registration, sign-in, encrypted backup restore, cache sync, and access revocation against both public and private mock repositories. Offline suite: 337 passed. Live sign-in was not tested.
+
 ### 2026-12-01 — Chart tools, guided Plans, and additive recovery
 
 - **What / why:** Expanded the shared chart rail with rays, vertical markers, zones, Fibonacci retracements and measurements; added an Indicators picker with RSI, MACD and Donchian without replacing the existing moving averages or stochastic. Split manual sizing from automatic paper execution and added an explicit watchlist-support creator, so sizing a manual order does not opt the user into unattended fills.
