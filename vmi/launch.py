@@ -51,9 +51,10 @@ def ensure_deps(root: Path = ROOT, run=subprocess.call) -> bool:
 
 
 # ------------------------------------------------------------------------------------------------- server
-def health(port: int, timeout: float = 1.5) -> dict | None:
+def health(port: int, timeout: float = 1.5, *, legacy: bool = True) -> dict | None:
     """The running app's readiness answer, or None when nothing (or something else) answers."""
-    for path in ("ready", "health"):  # /health recognizes older VMI versions during upgrade.
+    # /health recognizes old VMI versions, but requires sign-in on current versions.
+    for path in (("ready", "health") if legacy else ("ready",)):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/{path}", timeout=timeout) as r:
                 if r.status == 200:
@@ -93,7 +94,7 @@ def stop_listener(port: int, kill=None) -> bool:
 def wait_until_up(port: int, proc, secs: float = WAIT_SECS, sleep=time.sleep) -> bool:
     deadline = time.monotonic() + secs
     while time.monotonic() < deadline:
-        if is_up(port):
+        if health(port, legacy=False) is not None:
             return True
         if proc.poll() is not None:
             return False

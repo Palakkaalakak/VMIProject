@@ -20,7 +20,7 @@ from cryptography.fernet import Fernet
 
 from vmi.account_setup import ADMIN_ENTRY, REPOSITORY, Connection, protect, unprotect, write_atomic
 from vmi.config import Settings
-from vmi.github_sync import FundamentalSync, GitHub, WriteConflict, pack
+from vmi.github_sync import FundamentalSync, GitHub, GitHubError, WriteConflict, pack
 
 log = logging.getLogger(__name__)
 ADMIN = "admin"
@@ -369,10 +369,15 @@ class Accounts:
         if not self.github or not self.sync_lock.acquire(blocking=False):
             return
         errors = []
+        github_errors = []
         try:
             # Pull the shared market cache even if an account has a backup conflict.
             try:
                 self.fundamentals.sync()
+            except GitHubError as exc:
+                if exc.status_code == 401:
+                    raise  # Both syncs use the same rejected token.
+                github_errors.append(str(exc))
             except Exception as exc:
                 log.warning("Fundamentals sync failed: %s", type(exc).__name__)
                 errors.append("Fundamentals sync failed")
@@ -393,15 +398,25 @@ class Accounts:
                                     continue
                                 self._save_member(name, record, identity, sha)
                         self._sync_account(name, remote)
+                except GitHubError as exc:
+                    if exc.status_code == 401:
+                        raise
+                    github_errors.append(str(exc))
                 except Exception as exc:
                     log.warning("Account backup failed for %s: %s", name, type(exc).__name__)
                     errors.append(f"Backup failed for {name}")
+        except GitHubError as exc:
+            github_errors.append(str(exc))
         except Exception as exc:
             log.warning("GitHub sync failed: %s", type(exc).__name__)
             errors.append("GitHub sync unavailable")
         finally:
-            self.sync_error = "; ".join(errors) or None
-            if not errors:
+            github_errors = list(dict.fromkeys(github_errors))
+            status = "; ".join(github_errors + errors) or None
+            if github_errors and status != self.sync_error:
+                log.warning("GitHub sync: %s", "; ".join(github_errors))
+            self.sync_error = status
+            if not status:
                 self.last_sync = time.time()
             self.sync_lock.release()
 

@@ -35,6 +35,8 @@ def remote_repo(monkeypatch):
                 return httpx.Response(403, headers={"x-ratelimit-remaining": "0"})
             if token == "test_outage":
                 return httpx.Response(503)
+            if token == "test_timeout":
+                raise httpx.ReadTimeout("Fake network error for test_timeout", request=req)
             return httpx.Response(200, json={"visibility": visibility[0]})
         if token == "test_expired_after_lookup":
             return httpx.Response(401)
@@ -85,12 +87,13 @@ def local_client(manager, monkeypatch):
 
 
 @pytest.mark.parametrize(("token", "status", "message"), [
-    ("test_invalid", 409, "ERROR: GitHub token invalid"),
-    ("test_expired_after_lookup", 409, "ERROR: GitHub token invalid"),
-    ("test_no_repo_access", 409, "GitHub repository access denied"),
-    ("test_metadata_only", 409, "Contents: Read and write"),
-    ("test_rate_limited", 409, "GitHub is rate-limiting requests"),
-    ("test_outage", 409, "GitHub is temporarily unavailable"),
+    ("test_invalid", 401, "ERROR: GitHub token invalid or expired"),
+    ("test_expired_after_lookup", 401, "ERROR: GitHub token invalid or expired"),
+    ("test_no_repo_access", 403, "GitHub repository access denied"),
+    ("test_metadata_only", 403, "Contents: Read and write"),
+    ("test_rate_limited", 429, "GitHub is rate-limiting requests"),
+    ("test_outage", 503, "GitHub is temporarily unavailable"),
+    ("test_timeout", 503, "Could not reach GitHub"),
     ("Bearer test_token", 422, "ERROR: Invalid GitHub token format"),
     ('"test_token"', 422, "ERROR: Invalid GitHub token format"),
 ])
@@ -102,6 +105,29 @@ def test_setup_reports_token_errors_without_echoing_token(tmp_path, monkeypatch,
     assert message in response.json()["detail"]
     assert "test_" not in response.json()["detail"]
     assert not manager.connection_file.exists()
+
+
+def test_sync_reports_rejected_token_once_and_recovers_after_reconnect(tmp_path, monkeypatch, remote_repo, caplog):
+    manager = Accounts(Settings(data_dir=tmp_path))
+    client = local_client(manager, monkeypatch)
+    setup = setup_body()
+    assert client.post("/api/auth/setup/admin", json=setup).status_code == 201
+    manager.github.client.headers["Authorization"] = "Bearer test_expired_after_lookup"
+
+    manager.sync()
+    manager.sync()
+    assert manager.sync_error.startswith("ERROR: GitHub token invalid or expired")
+    assert caplog.text.count("ERROR: GitHub token invalid or expired") == 1
+    assert "test_expired_after_lookup" not in caplog.text
+    assert "Fundamentals sync failed" not in caplog.text
+    assert client.get("/api/auth/me").status_code == 200
+    assert client.get("/api/auth/members").json()["detail"] == manager.sync_error
+
+    assert client.post("/api/auth/setup/join", json={
+        "token": "github_pat_test_replacement", "recovery_key": setup["recovery_key"],
+    }).status_code == 200
+    manager.sync()
+    assert manager.sync_error is None and manager.last_sync
 
 
 def test_signup_isolation_admin_challenge_and_session_revocation(tmp_path, monkeypatch, remote_repo):

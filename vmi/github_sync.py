@@ -21,6 +21,14 @@ class WriteConflict(RuntimeError):
     pass
 
 
+class GitHubError(RuntimeError):
+    """A GitHub failure with a user-safe message (never an upstream body or token)."""
+
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class GitHub:
     def __init__(self, token: str, repo: str):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
@@ -34,15 +42,17 @@ class GitHub:
     def _check_token_response(response, *, repository_lookup=False):
         status = response.status_code
         if status == 401:
-            raise RuntimeError("ERROR: GitHub token invalid. It may be mistyped, expired, or revoked. Paste a valid token and try again.")
+            raise GitHubError(401, "ERROR: GitHub token invalid or expired. It may be mistyped or revoked. "
+                                   "Paste a valid token in GitHub setup or Reconnect GitHub.")
         if status == 429 or (status == 403 and (
             response.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in response.headers
         )):
-            raise RuntimeError("GitHub is rate-limiting requests. Wait a minute and try again.")
+            raise GitHubError(429, "GitHub is rate-limiting requests. Wait and try again.")
         if status == 403 or (repository_lookup and status == 404):
-            raise RuntimeError("GitHub repository access denied. Check that the token includes Palakkaalakak/VMIProject with Contents: Read and write.")
+            raise GitHubError(403, "GitHub repository access denied. Check that the token includes "
+                                   "Palakkaalakak/VMIProject with Contents: Read and write.")
         if status >= 500:
-            raise RuntimeError("GitHub is temporarily unavailable. Try again later.")
+            raise GitHubError(503, "GitHub is temporarily unavailable. Try again later.")
 
     def _request(self, method, path, **kwargs):
         try:
@@ -50,11 +60,11 @@ class GitHub:
                 info = self.client.get(str(self.client.base_url).rstrip("/"))
                 self._check_token_response(info, repository_lookup=True)
                 if not info.is_success or info.json().get("visibility") != "private":
-                    raise RuntimeError("Enter a GitHub token with access to the private VMIProject repository.")
+                    raise GitHubError(403, "VMI requires access to the private VMIProject repository.")
                 self._verified = time.monotonic() + 60
             response = self.client.request(method, f"contents/{PREFIX}/{path}", **kwargs)
         except httpx.RequestError as exc:
-            raise RuntimeError("Could not reach GitHub. Try again when connected.") from exc
+            raise GitHubError(503, "Could not reach GitHub. Check your connection and try again.") from exc
         self._check_token_response(response)
         if not response.is_success and response.status_code not in (404, 409, 422):
             raise RuntimeError(f"GitHub {method} failed ({response.status_code}); local data was retained")

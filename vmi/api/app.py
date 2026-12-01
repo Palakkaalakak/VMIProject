@@ -32,6 +32,7 @@ from vmi.api.jsonsafe import SafeJSONResponse, SafeRoute, clean
 from vmi.config import ROOT, get_settings
 from vmi.data import ib_fundamentals, market
 from vmi.data.ib import gateway
+from vmi.github_sync import GitHubError
 from vmi.rules import RULES
 from vmi.workspaces import workspace
 
@@ -115,6 +116,11 @@ async def validation_error(request, exc):
 @app.exception_handler(ValueError)
 async def value_error(_, exc: ValueError):
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(GitHubError)
+async def github_error(_, exc: GitHubError):
+    return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
 
 
 @app.exception_handler(RuntimeError)

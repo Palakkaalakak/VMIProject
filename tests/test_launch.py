@@ -55,6 +55,29 @@ def test_nothing_listening_is_not_up_and_wait_gives_up_when_the_server_dies():
     assert not launch.wait_until_up(1, Dead(), secs=2, sleep=lambda s: None)
 
 
+def test_fresh_start_only_polls_public_readiness(monkeypatch):
+    from io import BytesIO
+    from urllib.error import URLError
+
+    calls = []
+
+    def urlopen(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            raise URLError("not listening yet")
+        response = BytesIO(b'{"ok": true}')
+        response.status = 200
+        return response
+
+    class Running:
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(launch.urllib.request, "urlopen", urlopen)
+    assert launch.wait_until_up(8000, Running(), secs=2, sleep=lambda _: None)
+    assert calls == ["http://127.0.0.1:8000/api/ready"] * 2
+
+
 def test_old_copy_on_the_port_is_stopped_before_starting(monkeypatch):
     """The 'Update VMI.bat then still the old screen' bug: an old server kept the port and the launcher just opened it."""
     from vmi import version as ver
