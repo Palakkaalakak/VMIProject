@@ -51,10 +51,11 @@ export async function render(root, params = {}) {
       }
     }
   });
-    setupWatchlistScan(root, params).catch((e) => { $("[data-results]", root).textContent = e.message; });
+  setupWatchlistScan(root, params).catch((e) => { $("[data-results]", root).textContent = e.message; });
   if (params.symbol && params.portfolio_id) {
     const contract = params.expiry && params.strategy && params.strike
       ? { expiry: params.expiry, strategy: params.strategy, strike: params.strike } : {};
+    if (params.watchlist_id) contract.watchlist_id = params.watchlist_id;
     if (contract.strategy) $("#opt-right", root).value = contract.strategy === "CSP" ? "P" : "C";
     loadSuggestions(root, params.symbol, Number(params.portfolio_id), contract).catch((e) => toast(e.message, "error"));
     loadExpirations(root, params.symbol).then(() => {
@@ -202,7 +203,7 @@ function portfolioChoices(selected) {
 }
 
 function showOpportunities(box, result, pid, review) {
-  box.innerHTML = `<p>${result.picks.length} qualifying contracts · ${result.scanned} tickers checked.</p>`;
+  box.innerHTML = `<p>${result.watchlist_id ? "Selected watchlist" : ""}${result.watchlist_id ? " · " : ""}${result.picks.length} qualifying contracts · ${result.scanned} tickers checked.</p>`;
   box.appendChild(table([
     { key: "symbol", label: "Ticker" }, { key: "strategy", label: "Setup" },
     { key: "expiry", label: "Expiry", render: (r) => fmt.expiry(r.expiry) },
@@ -215,7 +216,8 @@ function showOpportunities(box, result, pid, review) {
     { key: "actions", label: "", render: (r) => review
       ? '<button class="small secondary" data-action="sell">Review paper sell</button>'
       : `<a href="#/options/${encodeURIComponent(r.symbol)}?${esc(new URLSearchParams({ portfolio_id: pid,
-        expiry: r.expiry, strategy: r.strategy, strike: r.strike }).toString())}">Review contract</a>` },
+        expiry: r.expiry, strategy: r.strategy, strike: r.strike,
+        ...(result.watchlist_id ? { watchlist_id: result.watchlist_id } : {}) }).toString())}">Review contract</a>` },
   ], result.picks, { empty: "No qualifying setups", actions: { sell: (r, b) => order(r, "SELL", b, pid) } }));
   const skipped = Object.entries(result.skips);
   if (skipped.length) box.insertAdjacentHTML("beforeend", `<details><summary>Why tickers were skipped (${skipped.length})</summary><ul>${
@@ -303,8 +305,8 @@ function order(r, side, btn, pid) {
   const m = modal("Confirm paper order", `<form class="grid">
     <p>${esc(side)} ${esc(r.symbol)} ${fmt.expiry(r.expiry)} ${fmt.money(r.strike)} ${r.right === "P" ? "put" : "call"}.
     Fill simulated from a usable quote. No order is sent to IBKR.</p>
-    <label>Portfolio <select name="portfolio">${portfolioChoices(pid)}</select></label>
-    <label>Contracts <input name="count" type="number" min="1" step="1" value="1" required></label>
+    <label>Portfolio <select name="portfolio" ${pid ? "disabled" : ""}>${portfolioChoices(pid)}</select></label>
+    <label>Contracts <input name="count" type="number" min="1" step="1" ${pid ? `max="${r.max_contracts}"` : ""} value="1" required></label>
     <button class="primary">Place paper order</button>
     <p role="status" class="neg"></p></form>`);
   const form = $("form", m.el), status = $("[role=status]", m.el), submit = $("button.primary", form);

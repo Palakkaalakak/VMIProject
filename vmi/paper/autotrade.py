@@ -606,7 +606,7 @@ def _future_deposits(pid: int):
     for stamp, amount in rows:
         stamps.append(stamp)
         totals.append(totals[-1] + amount)
-    return lambda cutoff: totals[-1] - totals[bisect_right(stamps, cutoff)]
+    return lambda cutoff: totals[-1] - totals[bisect_right(stamps, ledger._ts(cutoff))]
 
 
 def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: datetime, out: dict, *, mode: str) -> bool:

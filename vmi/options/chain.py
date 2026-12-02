@@ -16,12 +16,13 @@ import math
 import threading
 import time
 from collections import OrderedDict
-from datetime import date, datetime
+from datetime import datetime
 
 from vmi.config import get_settings
 from vmi.data.cache import get_cache
 from vmi.data.ib import gateway
 from vmi.data.models import OptionQuote
+from vmi.data.market_hours import ET
 
 log = logging.getLogger("vmi.options")
 _lock = threading.Lock()
@@ -79,7 +80,7 @@ def bs_greeks(spot: float, strike: float, t_years: float, iv: float, right: str,
 
 def _years_to(expiry: str) -> float:
     d = datetime.strptime(expiry, "%Y%m%d").date()
-    return max((d - date.today()).days, 0) / 365 + 1 / 365
+    return max((d - datetime.now(ET).date()).days, 0) / 365 + 1 / 365
 
 
 # ------------------------------------------------------------------------------------- expirations
@@ -155,11 +156,11 @@ def chain(symbol: str, expiry: str | None = None, width: float = 0.30, *,
             cached = _results.get(key)
         if cached and time.monotonic() - cached[0] < get_settings().ttl_option_chain:
             return {**cached[1], "ms": int((time.monotonic() - t0) * 1000)}
-        exps = expirations(symbol)
+        exps = [] if expiry and scope else expirations(symbol)
         if not exps and not expiry:
             raise ValueError(f"no listed options for {symbol}")
         expiry = expiry or next((e for e in exps if _years_to(e) * 365 >= 26), exps[0])
-        dte = max((datetime.strptime(expiry, "%Y%m%d").date() - date.today()).days, 0)
+        dte = max((datetime.strptime(expiry, "%Y%m%d").date() - datetime.now(ET).date()).days, 0)
         spot = spot or market.last_price(symbol) or 0.0
         result = _load_chain(symbol, expiry, width, scope, spot)
         result.update(expirations=exps, dte=dte, ms=int((time.monotonic() - t0) * 1000))

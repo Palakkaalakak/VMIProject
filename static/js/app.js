@@ -33,7 +33,7 @@ function parse() {
   const params = arg && ROUTES[route].param ? { [ROUTES[route].param]: decodeURIComponent(arg) } : {};
   if (route === "options") {
     const search = new URLSearchParams(query);
-    for (const key of ["portfolio_id", "expiry", "strategy", "strike"]) {
+    for (const key of ["portfolio_id", "watchlist_id", "expiry", "strategy", "strike"]) {
       if (search.has(key)) params[key] = search.get(key);
     }
   }
@@ -103,7 +103,13 @@ function showOpportunity(a) {
     api.markSeen([a.id]).catch(() => {});
   };
   $("button", dialog).onclick = finish;
-  $("a", dialog).onclick = finish;
+  $("a", dialog).onclick = (event) => {
+    event.preventDefault();
+    const href = optionAlertHref(a);
+    finish();
+    if (location.hash === href) navigate();
+    else location.hash = href;
+  };
   dialog.addEventListener("cancel", (e) => { e.preventDefault(); finish(); });
   document.body.appendChild(dialog);
   dialog.showModal();

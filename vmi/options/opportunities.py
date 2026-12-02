@@ -63,12 +63,16 @@ def screen(snapshot: dict, ctx: dict, kinds: set[str]) -> list[dict]:
     return picks
 
 
+def _validate(db, pid, wid):
+    if not db.get(store.Portfolio, pid):
+        raise ValueError("Portfolio not found")
+    if wid is not None and not db.get(store.Watchlist, wid):
+        raise ValueError("Watchlist not found")
+
+
 def _scope(pid, wid, symbol=None):
     with store.session() as db:
-        if not db.get(store.Portfolio, pid):
-            raise ValueError("Portfolio not found")
-        if wid is not None and not db.get(store.Watchlist, wid):
-            raise ValueError("Watchlist not found")
+        _validate(db, pid, wid)
         q = (select(store.WatchItem, store.Watchlist.name).join(store.Watchlist)
              .where(store.WatchItem.stage != "review").order_by(store.WatchItem.watchlist_id))
         if wid is not None:
@@ -186,12 +190,15 @@ def scan(pid: int, wid: int | None = None, *, symbol=None, contract=None) -> dic
     return {"picks": sorted(picks, key=lambda p: -p["monthly_yield"]), "skips": skips, "scanned": len(items)}
 
 
-def _publish(pid, picks):
+def _publish(pid, picks, wid=None):
     now = datetime.now(ET)
     if session_now(now) != REGULAR:
         return
     day_start = datetime.combine(now.date(), clock.min, ET).astimezone(timezone.utc)
     with _LOCK, store.session() as db:
+        cfg = autotrade.settings(pid)
+        if not cfg["option_alerts"] or cfg["option_alert_watchlist_id"] != wid:
+            return
         existing = {(a.symbol, a.payload.get("strategy")) for a in db.scalars(
             select(store.Alert).where(store.Alert.kind == _KIND, store.Alert.ts >= day_start))
             if a.payload and a.payload.get("portfolio_id") == pid}
@@ -204,6 +211,8 @@ def _publish(pid, picks):
             existing.add(key)
             payload = {k: row[k] for k in ("strategy", "expiry", "strike")}
             payload["portfolio_id"] = pid
+            if wid is not None:
+                payload["watchlist_id"] = wid
             db.add(store.Alert(symbol=row["symbol"], kind=_KIND, price=row["spot"], payload=payload,
                                message=f"{row['strategy']} ${row['strike']:g}, expiry {row['expiry']} · {row['monthly_yield']:.1%} per 30 days at the bid. Review before placing a paper order."))
         db.commit()
@@ -217,7 +226,8 @@ def status(pid):
 
 
 def start(pid, wid, *, monitored=False):
-    _scope(pid, wid)
+    with store.session() as db:
+        _validate(db, pid, wid)
     key = workspace.get(), pid
     with _LOCK:
         old = _JOBS.get(key, {})
@@ -234,9 +244,8 @@ def start(pid, wid, *, monitored=False):
     def work():
         try:
             result = scan(pid, wid)
-            cfg = autotrade.settings(pid)
-            if cfg["option_alerts"] and cfg["option_alert_watchlist_id"] == wid:
-                _publish(pid, result["picks"])
+            if result["picks"]:
+                _publish(pid, result["picks"], wid)
             result["state"] = "done"
         except Exception as exc:
             result = {"state": "error", "error": str(exc)[:300]}
@@ -251,18 +260,21 @@ def start(pid, wid, *, monitored=False):
 
 
 def set_alerts(pid, enabled, wid):
-    _scope(pid, wid if enabled else None)
-    autotrade.update_settings(pid, {"option_alerts": enabled, "option_alert_watchlist_id": wid})
+    with _LOCK:
+        with store.session() as db:
+            _validate(db, pid, wid if enabled else None)
+        autotrade.update_settings(pid, {"option_alerts": enabled, "option_alert_watchlist_id": wid})
     return status(pid)
 
 
 def schedule():
     if session_now() != REGULAR:
         return
-    for p in engine.list_portfolios():
-        cfg = p.get("settings") or {}
-        if cfg.get("option_alerts"):
-            try:
-                start(p["id"], cfg.get("option_alert_watchlist_id"), monitored=True)
-            except ValueError:
-                continue  # deleted list or full worker queue; don't silently widen the scope
+    with store.session() as db:
+        enabled = [(pid, cfg.get("option_alert_watchlist_id")) for pid, cfg in db.execute(
+            select(store.Portfolio.id, store.Portfolio.settings)) if cfg and cfg.get("option_alerts")]
+    for pid, wid in enabled:
+        try:
+            start(pid, wid, monitored=True)
+        except ValueError:
+            continue  # deleted list or full worker queue; don't silently widen the scope

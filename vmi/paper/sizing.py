@@ -44,10 +44,10 @@ def _shares(value: float, price: float, rules: PortfolioRules) -> float:
 
 def plan(equity: float, price: float, current_value: float = 0.0, target_positions: int | None = None,
          multiplier: float = 1.0, tranches: int | None = None, cash: float | None = None,
-         rules: PortfolioRules = RULES.portfolio) -> SizePlan:
+         rules: PortfolioRules = RULES.portfolio, *, full_allocation: float | None = None) -> SizePlan:
     n = max(rules.min_stocks, min(rules.max_stocks, target_positions or rules.default_target_stocks))
     t = tranches or rules.tranches
-    full = equity / n * multiplier
+    full = equity / n * multiplier if full_allocation is None else full_allocation
     tranche = full / t
     remaining = max(0.0, full - current_value)
     next_val = min(tranche, remaining)

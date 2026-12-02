@@ -79,7 +79,33 @@ of encrypted backups, which can include VMI usernames. Only share market data yo
 scanner run benchmark; judgement-only calibration cases (BKNG and UNH growth input, NKE/LVMUY on P/S), see
 `docs/CALIBRATION.md`; companies with a short history. Progress and reasoning for every change: `Log.md`.
 
+## Paper portfolio contributions
+
+In **Portfolios → Record cash deposit**, enter the USD amount, effective date/time and optional note. Contributions
+increase available cash and equity-based sizing room from that time onward; manual dollar allocations and fixed plan
+overrides do not change. Headline return is investment gain or loss divided by total paid-in capital. Daily period return
+and drawdown adjust for deposits as beginning-of-day flows; exact as-of snapshots use the actual deposit timestamp.
+Cash deposits are separate from trades and listed separately in the ledger export.
+
 ## Options scanner
+
+In **Options → Options opportunities · paper portfolio**, pick a portfolio and one watchlist or **All watchlists**.
+The scan checks saved put entry levels near spot against free cash and assignment allocation, and screens covered calls
+on slower-growth holdings with uncommitted shares. It uses 30–45 DTE, bid-based premium, spread and delta checks, plus
+rule-based approximations for price action. Review the chart, earnings and assignment risk yourself. To receive alerts,
+check **Monitor during US market hours** and click **Save alert scope**. Recent opportunities show a blocking alert with
+**Review in Options**. Neither scanning nor opening an alert places an order.
+
+The complete original options-course attachment is archived at `docs/OPTIONS_MASTER_DOCUMENT.md.fernet`. This public
+repository contains only authenticated ciphertext; keep the owner-provided key private. In a local Python environment
+with `cryptography` installed, set `OPTIONS_ARCHIVE_KEY_FILE` to your private key file and `OPTIONS_ARCHIVE_OUTPUT` to a private output path outside the repository, then run:
+
+```bash
+python -c 'import os, sys; from pathlib import Path; from cryptography.fernet import Fernet; sys.stdout.buffer.write(Fernet(Path(os.environ["OPTIONS_ARCHIVE_KEY_FILE"]).read_bytes().strip()).decrypt(Path("docs/OPTIONS_MASTER_DOCUMENT.md.fernet").read_bytes()))' > "$OPTIONS_ARCHIVE_OUTPUT"
+```
+
+Keep the decrypted file outside version control. Its SHA-256 is
+`a529ff9cfcdf6151929fcef234e993fbfbebf68e071af56003b0a05e74608d00` (1,706,357 bytes).
 
 In **Options → Options scanner · editable presets**, enter a ticker and choose **Cash-secured puts** or **Covered calls**. Select a preset, then edit its values before running the scan. Blank numeric filters are off; **Reset filters to preset** restores the selected defaults. For example, change the maximum spot distance above the buy target from `10` to `20` to screen up to 20% above that price. That setting is separate from how far the option's strike is out of the money. Buy targets and intrinsic values can come from a watchlist or be entered directly.
 

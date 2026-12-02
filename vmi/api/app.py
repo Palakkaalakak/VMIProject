@@ -1421,7 +1421,8 @@ def opt_watchlist_alerts(pid: int, req: WatchlistOptionAlerts):
 
 
 @orr.get("/{symbol}/review")
-def opt_review(symbol: str, portfolio_id: int = Query(gt=0), expiry: str | None = Query(None, pattern=r"^\d{8}$"),
+def opt_review(symbol: str, portfolio_id: int = Query(gt=0), watchlist_id: int | None = Query(None, gt=0),
+               expiry: str | None = Query(None, pattern=r"^\d{8}$"),
                strategy: Literal["CSP", "CC"] | None = None,
                strike: float | None = Query(None, gt=0, lt=1e7)):
     symbol = symbol.upper()
@@ -1437,7 +1438,7 @@ def opt_review(symbol: str, portfolio_id: int = Query(gt=0), expiry: str | None 
             raise HTTPException(422, "Enter a valid contract expiry.") from exc
         contract = {"expiry": expiry, "strategy": strategy, "strike": strike}
     try:
-        return opportunities.scan(portfolio_id, symbol=symbol, contract=contract)
+        return opportunities.scan(portfolio_id, watchlist_id, symbol=symbol, contract=contract)
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
 

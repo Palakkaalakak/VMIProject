@@ -82,9 +82,12 @@ def test_expired_option_leaves_a_closing_row(pid, monkeypatch):
     from vmi.data import market
     from vmi.options import chain
 
-    monkeypatch.setattr(chain, "option_quote", lambda s, e, k, r: OptionQuote(s, e, k, r, bid=1.9, ask=2.1))
     monkeypatch.setattr(market, "last_price", lambda s: 120.0)
-    engine.trade_option(pid, "AAA", "20200117", 100, "P", "SELL", 1)   # already expired, OTM at 120
+    with pytest.raises(engine.TradeError, match="expired"):
+        engine.trade_option(pid, "AAA", "20200117", 100, "P", "SELL", 1)
+    ledger.add_trade(pid, {"symbol": "AAA", "sec_type": "OPT", "side": "SELL", "qty": 1, "price": 2,
+                           "expiry": "20200117", "strike": 100, "right": "P", "ts": "2020-01-15T16:00:00Z"},
+                     reason="historical fill")
     engine.settle_expired(pid)
     kinds = [t["kind"] for t in engine.trades(pid)]
     assert "expiry" in kinds
@@ -176,3 +179,67 @@ def test_option_capture_replays_corrected_legs_without_changing_manual_what_if(p
     assert book.get(sid)["inputs"]["legs"] == []
     assert book.recompute(sid)["result"]["net_entry_cost"] == 0
     assert len(book.get(manual)["inputs"]["legs"]) == 2
+
+
+def test_deposit_is_effective_dated_but_not_profit(pid):
+    from datetime import date
+
+    from vmi.paper import autotrade, journal
+
+    at = datetime.fromisoformat("2026-01-06T15:00:00+00:00")
+    ledger.add_deposit(pid, 10_000, at, "Savings")
+    cutoff = autotrade._future_deposits(pid)
+    assert cutoff(at - timedelta(seconds=1)) == 10_000
+    assert cutoff(at) == 0
+    assert journal.snapshot(pid, "2026-01-06T14:59:00Z")["cash"] == 10_000
+    assert journal.snapshot(pid, "2026-01-06T15:00:00Z")["cash"] == 20_000
+    before = engine.summary(pid, quotes=False)
+    assert before["total_return"] == before["investment_pnl"] == 0
+    assert before["capital_contributed"] == 20_000
+    assert ledger.ledger(pid) == [] and ledger.verify(pid)["ok"]
+    history = journal.history(pid, start=date(2026, 1, 5), end=date(2026, 1, 7), include_performance=True)
+    assert history["period_return"] == 0 and history["range_trades"] == 0
+    opt = {"symbol": "AAA", "sec_type": "OPT", "qty": 1, "expiry": "20260220", "strike": 80, "right": "P"}
+    ledger.add_trade(pid, {**opt, "side": "SELL", "price": 3, "ts": "2026-01-07T15:00:00Z", "fees": 1}, reason="open")
+    ledger.add_trade(pid, {**opt, "side": "BUY", "price": 1, "ts": "2026-01-08T15:00:00Z", "fees": 1}, reason="close")
+    after = engine.summary(pid, quotes=False)
+    assert after["investment_pnl"] == pytest.approx(198) and after["total_return"] == pytest.approx(198 / 20_000)
+    assert len(journal.export(pid)["cash_deposits"]) == 1
+
+
+def test_deposit_reopens_only_equity_sized_allocation(pid):
+    from vmi.paper import autotrade
+
+    autotrade.update_settings(pid, {"target_positions": 10})
+    qty = 10
+    lvl = {"fraction": .25}
+
+    def room():
+        equity = engine.summary(pid, quotes=False)["equity"]
+        return autotrade._buy_amount(pid, None, lvl, 100, equity, autotrade.settings(pid), qty)[0]
+
+    assert room() == 0
+    ledger.add_deposit(pid, 10_000)
+    assert room() == 500
+    autotrade.update_settings(pid, {"sizing_mode": "manual", "manual_allocation": 1000})
+    assert room() == 0
+    assert engine.size_for(pid, "AAA", price=100)["full_allocation"] == 1000
+    engine.delete_portfolio(pid)
+    with store.session() as db:
+        assert not db.query(store.CashDeposit).count()
+
+
+def test_live_fills_preserve_cash_and_share_collateral(pid, fake_options, monkeypatch):
+    from vmi.options import book
+
+    monkeypatch.setattr(book, "snapshot_portfolio", lambda *a, **kw: None)
+    engine.trade_option(pid, "AAA", "20991219", 80, "P", "SELL", 1)
+    with pytest.raises(engine.TradeError, match="free cash"):
+        engine.trade_stock(pid, "BBB", "BUY", 25, quote=q(100))
+    engine.trade_option(pid, "AAA", "20991219", 80, "P", "BUY", 1)
+    engine.trade_stock(pid, "AAA", "BUY", 100, quote=q(50))
+    engine.trade_option(pid, "AAA", "20991219", 80, "C", "SELL", 1)
+    with pytest.raises(engine.TradeError, match="shares are reserved"):
+        engine.trade_stock(pid, "AAA", "SELL", 1, quote=q(55))
+    engine.trade_option(pid, "AAA", "20991219", 80, "C", "BUY", 1)
+    assert engine.trade_stock(pid, "AAA", "SELL", 1, quote=q(55))["position"]["qty"] == 99

@@ -61,6 +61,7 @@ def delete_portfolio(pid: int) -> None:
     with store.session() as s:
         p = s.get(store.Portfolio, pid)
         if p:
+            s.execute(delete(store.CashDeposit).where(store.CashDeposit.portfolio_id == pid))
             s.delete(p)
             for t in s.scalars(select(store.PositionTag).where(store.PositionTag.portfolio_id == pid)):
                 s.delete(t)
@@ -144,8 +145,17 @@ def _apply(s, p: store.Portfolio, key: str, symbol: str, sec_type: str, side: st
         s.add(pos)
     if sec_type == "STK" and side == "SELL" and qty > pos.qty + 1e-9:
         raise TradeError(f"cannot sell {qty} — only {pos.qty} held (no shorting stocks)")
-    if side == "BUY" and p.cash + cash_delta < -1e-6:
-        raise TradeError(f"insufficient cash: need ${-cash_delta:,.2f}, have ${p.cash:,.2f}")
+    if sec_type == "STK" and side == "SELL":
+        reserved_shares = -sum(x.qty * 100 for x in p.positions if x.sec_type == "OPT" and x.symbol == symbol
+                               and x.right == "C" and x.qty < 0)
+        if pos.qty - qty < reserved_shares - 1e-9:
+            raise TradeError(f"{reserved_shares:g} shares are reserved by open covered calls")
+    if side == "BUY":
+        collateral = reserved_cash(p)
+        if sec_type == "OPT" and pos.right == "P" and pos.qty < 0:
+            collateral -= min(qty, -pos.qty) * pos.strike * 100
+        if p.cash + cash_delta < collateral - 1e-6:
+            raise TradeError(f"insufficient free cash: need ${-cash_delta:,.2f}, have ${p.cash - collateral:,.2f} after reserving put collateral")
     if sec_type == "OPT" and side == "SELL" and pos.qty - qty < 0:   # opening/adding a short option
         _check_short_option_cover(s, p, pos, symbol, qty - max(pos.qty, 0), extra or {})
     j = journal or {}
@@ -241,6 +251,16 @@ def trade_option(pid: int, symbol: str, expiry: str, strike: float, right: str, 
                  note: str = "", *, fees: float = 0.0, journal: dict | None = None) -> dict:
     from vmi.options.chain import option_quote
 
+    try:
+        expiration = datetime.strptime(expiry, "%Y%m%d").date()
+        if expiration.strftime("%Y%m%d") != expiry:
+            raise ValueError
+    except ValueError as exc:
+        raise TradeError("use a valid option expiry in YYYYMMDD format") from exc
+    if expiration < datetime.now(market_hours.ET).date():
+        raise TradeError("cannot trade an expired option")
+    if right.upper() not in {"P", "C"} or side.upper() not in {"BUY", "SELL"} or not isfinite(strike) or strike <= 0 or contracts <= 0:
+        raise TradeError("enter a valid option side, strike, right and contract count")
     oq = option_quote(symbol, expiry, strike, right)
     if oq is None:
         raise TradeError("no option quote available")
@@ -478,6 +498,8 @@ def trades(pid: int, limit: int = 200) -> list[dict]:
 def size_for(pid: int, symbol: str, multiplier: float = 1.0, price: float | None = None,
              as_of: str | None = None) -> dict:
     """Auto order sizing per VMI rules, using historical balances for a backdated order."""
+    from vmi.paper import autotrade
+
     if as_of:
         from vmi.paper import journal
 
@@ -489,8 +511,18 @@ def size_for(pid: int, symbol: str, multiplier: float = 1.0, price: float | None
         summ = summary(pid)
         price = price or market.last_price(symbol) or 0       # an explicit price (the admin order form) beats the live quote
     cur = sum(r["market_value"] for r in summ["positions"] if r["symbol"] == symbol.upper() and r["sec_type"] == "STK")
+    cfg = autotrade.settings(pid)
+    with store.session() as s:
+        t = store.TranchePlan
+        plan = s.scalar(select(t).where(t.portfolio_id == pid, t.symbol == symbol.upper(), t.status.in_(("active", "done"))))
+    fixed = None
+    if plan is not None and plan.allocation:
+        multiplier = plan.multiplier or 1.0
+        fixed = plan.allocation * multiplier
+    elif cfg["sizing_mode"] == "manual" and cfg["manual_allocation"]:
+        fixed = float(cfg["manual_allocation"]) * multiplier
     return sizing.plan(summ["equity"], price, cur, summ["target_positions"], multiplier,
-                       tranches=stated_tranches(pid, symbol), cash=summ["free_cash"]).to_dict()
+                       tranches=stated_tranches(pid, symbol), cash=summ["free_cash"], full_allocation=fixed).to_dict()
 
 
 def stated_tranches(pid: int, symbol: str) -> int | None:
