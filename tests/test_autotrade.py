@@ -458,6 +458,86 @@ def test_additive_backdater_appends_buys_and_leaves_existing_rows_and_sells(pid)
     assert len(_trades(pid)) == 2
 
 
+@pytest.mark.parametrize("mode", ["additive", "update"])
+@pytest.mark.parametrize("held", [40, 50])
+def test_recovery_sizes_against_current_mark_not_historical_price(pid, mode, held):
+    now = datetime(2026, 11, 20, 20, tzinfo=timezone.utc)
+    ledger.add_trade(pid, {"symbol": "AAA", "side": "BUY", "qty": held, "price": 110,
+                           "ts": "2026-11-19T18:00:00Z"}, reason="later buy")
+    autotrade.upsert_plan(pid, "AAA", auto=True, allocation=10_000, multiplier=.5,
+                          buy_levels=[{"price": 50, "fraction": .25}])
+    bars = pd.DataFrame([{"open": 55, "high": 60, "low": 48}], index=["2026-11-18"])
+    result = autotrade.backdate(pid, 10, mode=mode, now=now, history_fn=lambda _: bars)
+    fills = [t for t in _trades(pid) if t["source"] == "auto-backfill"]
+    if held == 50:
+        assert result["buys"] == 0 and not fills
+        assert "current allocation" in result["reasons"]["AAA"][0]
+    else:
+        assert result["buys"] == 1
+        assert fills[0]["qty"] == pytest.approx(10)
+        assert (held + fills[0]["qty"]) * 100 <= 5_000
+        assert fills[0]["qty"] * fills[0]["price"] <= 1_250
+
+
+@pytest.mark.parametrize("create_plan_first", [True, False])
+def test_recovery_matches_repeated_buys_to_one_support_and_leaves_other_levels_open(pid, create_plan_first):
+    now = datetime(2026, 11, 20, 20, tzinfo=timezone.utc)
+    if create_plan_first:
+        autotrade.upsert_plan(pid, "AAA", auto=True, allocation=2_000, buy_levels=[95, 85])
+    for day in (16, 17):
+        ledger.add_trade(pid, {"symbol": "AAA", "side": "BUY", "qty": 5, "price": 85,
+                               "ts": f"2026-11-{day}T18:00:00Z"}, reason="partial order")
+    autotrade.upsert_plan(pid, "AAA", auto=True, allocation=2_000, buy_levels=[95, 85])
+    bars = pd.DataFrame([{"open": 100, "high": 105, "low": 94}], index=["2026-11-18"])
+    result = autotrade.backdate(pid, 10, mode="additive", now=now, history_fn=lambda _: bars)
+    assert result["buys"] == 1
+    high, low = autotrade.get_plans(pid)[0]["buy_levels"]
+    assert high["trade_id"] == result["events"][0]["trade_id"]
+    assert low["trade_id"] != high["trade_id"] and low["fill_price"] == 85
+
+
+def test_recovery_does_not_reopen_an_exited_position(pid):
+    now = datetime(2026, 11, 20, 20, tzinfo=timezone.utc)
+    for side, day, price in [("BUY", 16, 95), ("SELL", 19, 110)]:
+        ledger.add_trade(pid, {"symbol": "AAA", "side": side, "qty": 10, "price": price,
+                               "ts": f"2026-11-{day}T18:00:00Z"}, reason="prior position")
+    autotrade.upsert_plan(pid, "AAA", auto=True, buy_levels=[95])
+    bars = pd.DataFrame([{"open": 100, "high": 105, "low": 94}], index=["2026-11-18"])
+    before = _trades(pid)
+    result = autotrade.backdate(pid, 10, mode="additive", now=now, history_fn=lambda _: bars)
+    assert result["buys"] == 0 and _trades(pid) == before
+    assert "position was closed" in result["reasons"]["AAA"][0]
+
+
+def test_recovery_does_not_spend_reserved_cash_or_settle_options(pid, monkeypatch):
+    now = datetime(2026, 11, 20, 20, tzinfo=timezone.utc)
+    ledger.add_trade(pid, {"symbol": "PUT", "sec_type": "OPT", "right": "P", "strike": 960,
+                           "expiry": "20261218", "side": "SELL", "qty": 1, "price": 1,
+                           "ts": "2026-11-19T18:00:00Z"}, reason="cash secured put")
+    autotrade.upsert_plan(pid, "AAA", auto=True, allocation=5_000, buy_levels=[95])
+    monkeypatch.setattr(engine, "settle_expired", lambda _: pytest.fail("recovery must not settle options"))
+    monkeypatch.setattr(engine, "_mark", lambda *args: 100)
+    bars = pd.DataFrame([{"open": 100, "high": 105, "low": 94}], index=["2026-11-18"])
+    result = autotrade.backdate(pid, 10, mode="additive", now=now, history_fn=lambda _: bars)
+    assert result["buys"] == 0 and len(_trades(pid)) == 1
+    assert "insufficient free cash" in result["reasons"]["AAA"][0]
+
+
+def test_recovery_respects_existing_schedule_and_execution_price_iv(pid):
+    now = datetime(2026, 11, 20, 20, tzinfo=timezone.utc)
+    plan = autotrade.upsert_plan(pid, "AAA", auto=True, intrinsic_value=95.01, buy_levels=[95])
+    with store.session() as s:
+        row = s.get(store.TranchePlan, plan["id"])
+        row.buy_levels = [{**row.buy_levels[0], "status": "scheduled", "fill_after": "2026-11-19"}]
+        s.commit()
+    bars = pd.DataFrame([{"open": 94, "high": 100, "low": 93}, {"open": 100, "high": 103, "low": 94}],
+                        index=["2026-11-18", "2026-11-19"])
+    result = autotrade.backdate(pid, 10, mode="additive", now=now, history_fn=lambda _: bars)
+    assert result["buys"] == 0 and not _trades(pid)
+    assert "scheduled for" in result["reasons"]["AAA"][0]
+    assert "not below IV" in result["reasons"]["AAA"][1]
+
+
 def test_backdater_update_retries_incomplete_scan_and_excludes_today(pid):
     now = datetime(2026, 11, 19, 20, tzinfo=timezone.utc)
     autotrade.upsert_plan(pid, "OLD", auto=True, buy_levels=[60])
