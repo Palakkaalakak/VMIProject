@@ -88,25 +88,35 @@ def expirations(symbol: str) -> list[str]:
 
 
 # ------------------------------------------------------------------------------------- chain
-def _from_ib(symbol: str, expiry: str, spot: float, width: float) -> list[OptionQuote]:
+def _from_ib(symbol: str, expiry: str, spot: float, width: float,
+             scope: tuple[float, float, str] | None = None) -> list[OptionQuote]:
     gw = gateway()
     params = gw.option_params(symbol)
-    strikes = [k for k in params.get("strikes", []) if spot * (1 - width) <= k <= spot * (1 + width)]
-    if len(strikes) > 40:  # keep IB line usage bounded: the 40 strikes closest to spot
-        strikes = sorted(sorted(strikes, key=lambda k: abs(k - spot))[:40])
-    return gw.option_chain(symbol, expiry, strikes)
+    low, high, right = scope or (spot * (1 - width), spot * (1 + width), None)
+    strikes = sorted(k for k in params.get("strikes", []) if low <= k <= high)
+    limit = 80 if scope else 40  # one right for a scan, both for the ordinary chain
+    if len(strikes) > limit:
+        if scope:  # sample the requested window, not just the strikes closest to spot
+            strikes = [strikes[round(i * (len(strikes) - 1) / (limit - 1))] for i in range(limit)]
+        else:
+            strikes = sorted(sorted(strikes, key=lambda k: abs(k - spot))[:limit])
+    return gw.option_chain(symbol, expiry, strikes, rights=(right,)) if scope else gw.option_chain(symbol, expiry, strikes)
 
 
-def _from_yahoo(symbol: str, expiry: str, spot: float, width: float) -> list[OptionQuote]:
+def _from_yahoo(symbol: str, expiry: str, spot: float, width: float,
+                scope: tuple[float, float, str] | None = None) -> list[OptionQuote]:
     import yfinance as yf
 
     exp_dash = f"{expiry[:4]}-{expiry[4:6]}-{expiry[6:]}"
     ch = yf.Ticker(_yf(symbol)).option_chain(exp_dash)
     out = []
+    low, high, wanted_right = scope or (spot * (1 - width), spot * (1 + width), None)
     for df, right in ((ch.calls, "C"), (ch.puts, "P")):
+        if wanted_right and right != wanted_right:
+            continue
         for _, r in df.iterrows():
             k = float(r["strike"])
-            if not (spot * (1 - width) <= k <= spot * (1 + width)):
+            if not (low <= k <= high):
                 continue
 
             def num(col):
@@ -118,7 +128,8 @@ def _from_yahoo(symbol: str, expiry: str, spot: float, width: float) -> list[Opt
     return out
 
 
-def chain(symbol: str, expiry: str | None = None, width: float = 0.30) -> dict:
+def chain(symbol: str, expiry: str | None = None, width: float = 0.30, *,
+          scope: tuple[float, float, str] | None = None) -> dict:
     """Full chain snapshot for one expiry: {symbol, expiry, spot, source, rows:[...], expirations, ms}."""
     from vmi.data import market
 
@@ -133,21 +144,22 @@ def chain(symbol: str, expiry: str | None = None, width: float = 0.30) -> dict:
     gw = gateway()
     if gw.connected:
         try:
-            rows, source = _from_ib(symbol, expiry, spot, width), "ib"
+            rows, source = _from_ib(symbol, expiry, spot, width, scope), "ib"
         except Exception as exc:
             log.info("IB chain failed %s %s: %s — falling back to Yahoo", symbol, expiry, exc)
     if not rows:
         try:
-            rows, source = _from_yahoo(symbol, expiry, spot, width), "yahoo"
+            rows, source = _from_yahoo(symbol, expiry, spot, width, scope), "yahoo"
         except Exception as exc:
             log.warning("Yahoo chain failed %s %s: %s", symbol, expiry, exc)
-    merged = _merge(symbol, expiry, rows, spot)
+    merged = _merge(symbol, expiry, rows, spot, scope)
     return {"symbol": symbol, "expiry": expiry, "spot": spot, "source": source or "cache",
             "expirations": exps, "dte": max((datetime.strptime(expiry, "%Y%m%d").date() - date.today()).days, 0),
             "rows": merged, "ms": int((time.time() - t0) * 1000)}
 
 
-def _merge(symbol: str, expiry: str, rows: list[OptionQuote], spot: float) -> list[dict]:
+def _merge(symbol: str, expiry: str, rows: list[OptionQuote], spot: float,
+           scope: tuple[float, float, str] | None = None) -> list[dict]:
     """Last-good merge + derived fields (mid, greeks fallback, yields for CSP/CC)."""
     key = _ck(symbol, expiry)
     t = _years_to(expiry)
@@ -167,11 +179,12 @@ def _merge(symbol: str, expiry: str, rows: list[OptionQuote], spot: float) -> li
             d.setdefault("stale", False)
             d["ts"] = time.time()
             snap[ck] = d
-        for ck, d in snap.items():      # contracts missing from this refresh stay visible, marked stale
+        out = []
+        for ck, d in snap.items():
+            if scope and not (scope[0] <= d["strike"] <= scope[1] and d["right"] == scope[2]):
+                continue  # a narrow scan must not invalidate unrelated cached contracts
             if ck not in fresh:
                 d["stale"] = True
-        out = []
-        for d in snap.values():
             bid, ask, last = d.get("bid"), d.get("ask"), d.get("last")
             d["mid"] = (bid + ask) / 2 if bid is not None and ask and ask >= bid and ask > 0 else last
             if d.get("delta") is None and d.get("iv"):

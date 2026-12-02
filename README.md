@@ -79,6 +79,16 @@ of encrypted backups, which can include VMI usernames. Only share market data yo
 scanner run benchmark; judgement-only calibration cases (BKNG and UNH growth input, NKE/LVMUY on P/S), see
 `docs/CALIBRATION.md`; companies with a short history. Progress and reasoning for every change: `Log.md`.
 
+## Options scanner
+
+In **Options → Options scanner · editable presets**, enter a ticker and choose **Cash-secured puts** or **Covered calls**. Select a preset, then edit its values before running the scan. Blank numeric filters are off; **Reset filters to preset** restores the selected defaults. For example, change the maximum spot distance above the buy target from `10` to `20` to screen up to 20% above that price. That setting is separate from how far the option's strike is out of the money. Buy targets and intrinsic values can come from a watchlist or be entered directly.
+
+- **Extremely Constrained:** 3% minimum 30-day premium yield, 5% put buy-target window, and mandatory 52-week IV rank (40 for puts, 50 for calls). It also borrows the updated course stock scanner's $50 price, $30bn market cap, and one million average daily share volume minimums.
+- **Balanced:** 2% minimum 30-day premium yield, 30–45 DTE, and a 10% put buy-target window; no minimum IV rank.
+- **Flexible:** 1% minimum 30-day premium yield, 14–60 DTE, wider deltas, and no required buy target, valuation or IV rank.
+
+The first two presets use strategy-specific entry thresholds from the [Options Master Document](https://github.com/Palakkaalakak/paper-desk/blob/main/OPTIONS_MASTER_DOCUMENT.md). The strict preset deliberately makes the course's preferred, normally optional IV condition a gate. Scan results cover one ticker and one expiration at a time. If IB 52-week implied-volatility history is unavailable, enter the underlying's IV rank or clear that filter; contract IV is not a substitute. Verify chart setup, underlying quality, earnings, and cash/ownership independently.
+
 ## Data sources (fundamentals)
 
 TWS API 10.47 removed `reqFundamentalData`, and current TWS builds refuse it locally (error 10358) unless your login
