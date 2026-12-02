@@ -81,10 +81,10 @@ def build(pid: int, start: date | None, end: date | None, benchmark: str | None 
     change = "rose" if delta > 0 else "fell" if delta < 0 else "was unchanged"
     movement = f"{change} by {_money(abs(delta))}" if delta else change
     kpis = [("Ending equity", _money(last["equity"])), ("Change in equity", _money(delta)),
-            ("Period return", _pct(report["period_return"])), ("Maximum drawdown", _pct(report["max_drawdown"]))]
+            ("External deposits", _money(report["range_deposits"])), ("Period return", _pct(report["period_return"])), ("Maximum drawdown", _pct(report["max_drawdown"]))]
     cards = ''.join(f'<div class="kpi">{label}<strong>{value}</strong></div>' for label, value in kpis)
     equity = [("Account equity", "#155b80", [p["equity"] for p in points])]
-    returns = [("Portfolio return", "#155b80", [p["equity"] / opening - 1 if opening > 0 else None for p in points])]
+    returns = [("Portfolio return", "#155b80", [p["period_return"] for p in points])]
     bm = report["benchmark"]
     benchmark_text = ""
     if bm:

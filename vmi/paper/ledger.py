@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from math import isfinite
 from typing import Any, Iterable
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from vmi import store
 
@@ -86,7 +86,7 @@ def _ts(v: Any) -> str:
 
 
 def _order(rows: Iterable[dict]) -> list[dict]:
-    return sorted(rows, key=lambda r: (_ts(r.get("ts")), r.get("id") or 10**12))
+    return sorted(rows, key=lambda r: (_ts(r.get("ts")), "deposit" not in r, r.get("id") or 10**12))
 
 
 class Replay:
@@ -99,9 +99,14 @@ class Replay:
         self.errors: list[str] = []
         self.allow_negative_cash = allow_negative_cash
         self.fees = 0.0
+        self.deposits = 0.0
         self.trade_count = 0
 
     def apply(self, r: dict) -> None:
+        if "deposit" in r:
+            self.cash += r["deposit"]
+            self.deposits += r["deposit"]
+            return
         ts = _ts(r.get("ts"))
         key, side, qty, price = r["key"], r["side"].upper(), float(r["qty"]), float(r["price"])
         mult = int(r.get("multiplier") or (100 if r.get("sec_type") == "OPT" else 1))
@@ -153,7 +158,37 @@ def _replay_rows(s, pid: int) -> list[dict]:
     # Candidate validation only needs accounting fields, not journal context or notes.
     t = store.Trade
     q = select(t.id, t.ts, t.key, t.symbol, t.sec_type, t.side, t.qty, t.price, t.multiplier, t.fees, t.kind)
-    return [dict(row) for row in s.execute(q.where(t.portfolio_id == pid)).mappings()]
+    return [dict(row) for row in s.execute(q.where(t.portfolio_id == pid)).mappings()] + _deposit_entries(s, pid)
+
+
+def deposits(pid: int) -> list[dict]:
+    with store.session() as s:
+        _portfolio(s, pid)
+        d = store.CashDeposit
+        return [store.to_dict(x) for x in s.scalars(select(d).where(d.portfolio_id == pid).order_by(d.ts, d.id))]
+
+
+def _deposit_entries(s, pid: int) -> list[dict]:
+    d = store.CashDeposit
+    return [{"id": ident, "ts": ts, "deposit": amount, "sec_type": "CASH"} for ident, ts, amount in
+            s.execute(select(d.id, d.ts, d.amount).where(d.portfolio_id == pid))]
+
+
+def add_deposit(pid: int, amount: float, ts: datetime | None = None, note: str = "") -> dict:
+    amount = round(amount, 2)
+    now = datetime.now(timezone.utc)
+    at = ts or now
+    if not isfinite(amount) or not .01 <= amount <= 1e12:
+        raise LedgerError("Enter a positive deposit of at least $0.01")
+    if at.tzinfo is None or at > now:
+        raise LedgerError("Use a timezone-aware time no later than now")
+    with store.session() as s:
+        _portfolio(s, pid)
+        row = store.CashDeposit(portfolio_id=pid, amount=amount, ts=at.astimezone(timezone.utc), note=note.strip())
+        s.add(row)
+        s.execute(update(store.Portfolio).where(store.Portfolio.id == pid).values(cash=store.Portfolio.cash + amount))
+        s.commit()
+        return store.to_dict(row)
 
 
 def _row(t: store.Trade) -> dict:
@@ -176,7 +211,7 @@ def verify(pid: int) -> dict:
     """Stored state vs replay. `ok` is False when positions or cash drifted (e.g. edited outside the ledger)."""
     with store.session() as s:
         p = _portfolio(s, pid)
-        rep = replay(p.starting_cash, _rows(s, pid))
+        rep = replay(p.starting_cash, _replay_rows(s, pid))
         diffs = []
         stored = {x.key: x for x in p.positions}
         for k in sorted(set(stored) | set(rep["positions"])):
@@ -233,7 +268,7 @@ def rebuild(pid: int, reason: str = "rebuild") -> dict:
     with store.session() as s:
         p = _portfolio(s, pid)
         before = verify(pid)
-        rep = replay(p.starting_cash, _rows(s, pid))
+        rep = replay(p.starting_cash, _replay_rows(s, pid))
         _apply_replay(s, p, rep)
         s.add(store.TradeAudit(portfolio_id=pid, action="rebuild", reason=reason,
                                before={"cash": before["cash_stored"], "diffs": before["position_diffs"]},
@@ -353,7 +388,7 @@ def update_trade(trade_id: int, changes: dict, reason: str, allow_negative_cash:
         p = _portfolio(s, t.portfolio_id)
         before = _row(t)
         d = _normalise(changes, before)
-        others = [r for r in _rows(s, p.id) if r["id"] != trade_id]
+        others = [r for r in _replay_rows(s, p.id) if "deposit" in r or r["id"] != trade_id]
         _dry_run(s, p, others + [{**d, "id": trade_id}], allow_negative_cash)
         _apply_row(t, d)
         t.edited = True
@@ -373,7 +408,7 @@ def delete_trade(trade_id: int, reason: str, allow_negative_cash: bool = False) 
         if not t:
             raise LedgerError("trade not found")
         p = _portfolio(s, t.portfolio_id)
-        _dry_run(s, p, [r for r in _rows(s, p.id) if r["id"] != trade_id], allow_negative_cash)
+        _dry_run(s, p, [r for r in _replay_rows(s, p.id) if "deposit" in r or r["id"] != trade_id], allow_negative_cash)
         s.add(store.TradeAudit(portfolio_id=p.id, trade_id=trade_id, action="delete", reason=reason, before=_row(t),
                                after=None))
         _reconcile_links(s, p.id, t.id, None)
@@ -387,12 +422,14 @@ def ledger(pid: int) -> list[dict]:
     """Every trade with its running position and cash after it (oldest first)."""
     with store.session() as s:
         p = _portfolio(s, pid)
-        rows = _order(_rows(s, pid))
+        rows = _order(_rows(s, pid) + _deposit_entries(s, pid))
         start = p.starting_cash
     out = []
     state = Replay(start)
     for r in rows:
         state.apply(r)
+        if "deposit" in r:
+            continue
         st = state.positions[r["key"]]
         out.append({**r, "position_after": st.qty, "avg_cost_after": st.avg_cost,
                     "realized_after": st.realized_pnl, "cash_after": state.cash})

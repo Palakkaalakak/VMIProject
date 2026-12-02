@@ -13,7 +13,7 @@ import json
 import logging
 import re
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime
 from io import StringIO
 from typing import Literal
 from urllib.parse import urlencode
@@ -844,6 +844,24 @@ def pf_starting_cash(pid: int, body: StartingCash, request: Request):
     from vmi.paper import ledger
     auth.require_admin(request)
     return ledger.correct_starting_cash(pid, body.amount, body.reason, body.allow_negative_cash)
+
+
+class DepositIn(BaseModel):
+    amount: float = Field(gt=0, le=1e12)
+    ts: datetime | None = None
+    note: str = Field(default="", max_length=500)
+
+
+@pr.get("/{pid}/deposits")
+def list_deposits(pid: int):
+    from vmi.paper import ledger
+    return ledger.deposits(pid)
+
+
+@pr.post("/{pid}/deposits", status_code=201)
+def record_deposit(pid: int, body: DepositIn):
+    from vmi.paper import ledger
+    return ledger.add_deposit(pid, body.amount, body.ts, body.note)
 
 
 @pr.get("/{pid}/ledger")
