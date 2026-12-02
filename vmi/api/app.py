@@ -33,6 +33,7 @@ from vmi.config import ROOT, get_settings
 from vmi.data import ib_fundamentals, market
 from vmi.data.ib import gateway
 from vmi.github_sync import GitHubError
+from vmi.options import scanner as option_scanner
 from vmi.rules import RULES
 from vmi.workspaces import workspace
 
@@ -1366,6 +1367,40 @@ def alerts_check():
 
 # ======================================================================================== options
 orr = APIRouter(prefix="/api/options", tags=["options"], route_class=SafeRoute)
+
+
+@orr.get("/presets")
+def opt_presets():
+    return option_scanner.catalog()
+
+
+@orr.post("/{symbol}/scan")
+def opt_scan(symbol: str, req: option_scanner.ScanRequest):
+    from vmi.watchlist import service
+
+    if not re.fullmatch(r"[A-Z0-9][A-Z0-9.\-]{0,14}", symbol.upper()):
+        raise HTTPException(422, "Enter a valid ticker symbol.")
+    try:
+        filters = option_scanner.effective_filters(req)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    item = {}
+    if req.intrinsic_value is None or (req.strategy == "CSP" and req.buy_target is None):
+        lists = service.list_all()
+        if req.watchlist_id is not None:
+            lists = [w for w in lists if w["id"] == req.watchlist_id]
+            if not lists:
+                raise HTTPException(404, "Watchlist not found in this workspace.")
+        for w in lists:
+            item = next((it for it in service.get(w["id"])["items"] if it["symbol"] == symbol.upper()), {})
+            if item:
+                break
+    try:
+        return option_scanner.scan(symbol.upper(), req, filters, buy_levels=item.get("supports") or [],
+                                   watchlist_iv=item.get("intrinsic_value"))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @orr.get("/{symbol}/expirations")

@@ -156,4 +156,6 @@ export const api = {
   expirations: (s) => request("GET", `/api/options/${s}/expirations`),
   chain: (s, expiry, width) => request("GET", `/api/options/${s}/chain${qs({ expiry, width })}`),
   suggest: (s, strategy, expiry, watchlist_id) => request("GET", `/api/options/${s}/suggest${qs({ strategy, expiry, watchlist_id })}`),
+  optionScanPresets: () => request("GET", "/api/options/presets"),
+  scanOptions: (s, body) => request("POST", `/api/options/${encodeURIComponent(s)}/scan`, body),
 };

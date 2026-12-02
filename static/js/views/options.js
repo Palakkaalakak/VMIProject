@@ -19,15 +19,115 @@ export async function render(root, params = {}) {
       </form>
       <p class="small muted">VMI rules: sell cash-secured puts at strikes on your buy levels / below IV on stocks you want to own; covered calls only above your cost and IV-relevant resistance.</p>
     </section>
+    <details id="opt-scan-panel" class="card">
+      <summary>Options scanner · editable presets</summary>
+      <div id="opt-scan-controls" class="muted"></div>
+      <div id="opt-scan-results" aria-live="polite"></div>
+    </details>
     <section id="opt-suggestions"></section>
     <section class="card"><div id="opt-chain" class="muted">Enter a ticker.</div></section>`;
   const form = $("#opt-form", root);
   const sym = () => $("#opt-symbol", root).value.trim().toUpperCase();
   form.addEventListener("submit", (e) => { e.preventDefault(); run(e.submitter, () => loadChain(root, sym())); });
-  $("#opt-symbol", root).addEventListener("change", () => loadExpirations(root, sym()));
+  $("#opt-symbol", root).addEventListener("change", () => {
+    $("#opt-exp", root).value = "";
+    loadExpirations(root, sym());
+  });
   $("#opt-right", root).addEventListener("change", () => root._chain && drawChain(root, root._chain));
   $("#opt-suggest", root).addEventListener("click", (e) => run(e.target, () => loadSuggestions(root, sym())));
+  const panel = $("#opt-scan-panel", root);
+  panel.addEventListener("toggle", async () => {
+    if (panel.open && !panel.dataset.ready) {
+      panel.dataset.ready = "loading";
+      try { await setupScanner(root, sym); panel.dataset.ready = "yes"; }
+      catch (e) {
+        delete panel.dataset.ready;
+        $("#opt-scan-controls", root).textContent = `Could not load presets: ${e.message}. Close and reopen to retry.`;
+      }
+    }
+  });
   if (params.symbol) { await loadExpirations(root, params.symbol); loadChain(root, params.symbol.toUpperCase()); }
+}
+
+async function setupScanner(root, symbol) {
+  const controls = $("#opt-scan-controls", root);
+  controls.innerHTML = loading("Loading scanner presets…");
+  const [catalog, watchlists] = await Promise.all([api.optionScanPresets(), api.watchlists().catch(() => [])]);
+  controls.innerHTML = `<form id="opt-scan-form">
+    <div class="inline">
+      <label>Strategy <select name="strategy"><option value="CSP">Cash-secured puts</option><option value="CC">Covered calls</option></select></label>
+      <label>Preset <select name="preset">${Object.entries(catalog.presets).map(([key, p]) =>
+        `<option value="${esc(key)}" ${key === "balanced" ? "selected" : ""}>${esc(p.label)}</option>`).join("")}</select></label>
+      <button type="button" name="reset" class="secondary">Reset filters to preset</button>
+      <button class="primary">Scan ticker</button>
+    </div>
+    <p class="small" id="opt-scan-desc"></p>
+    <div class="inline">
+      <label>Expiry <select name="expiry_mode"><option value="auto">Auto: one expiry near 37 DTE</option><option value="selected">Use chain expiry above</option></select></label>
+      <label>Watchlist <select name="watchlist_id"><option value="">First matching watchlist</option>${watchlists.map((w) =>
+        `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join("")}</select></label>
+      <label id="opt-buy-target">Buy target ($) <input name="buy_target" type="number" min="0" step="any" placeholder="Watchlist"></label>
+      <label>Intrinsic value ($) <input name="intrinsic_value" type="number" min="0" step="any" placeholder="Watchlist"></label>
+      <label>IV rank override <input name="iv_rank" type="number" min="0" max="100" step="any" placeholder="IB history"></label>
+    </div>
+    <p class="small">Edit any filter below. Clear a numeric field to turn that filter off. IV rank is based on the underlying’s 52-week implied-volatility range, not a contract’s IV.</p>
+    <div class="inline" id="opt-scan-fields"></div>
+    <p class="small">Screens quoted contracts only. Check the chart setup, company quality, earnings, cash or shares and call cost basis separately. Results are not orders.</p>
+  </form>`;
+  const form = $("#opt-scan-form", root);
+  const input = (key) => form.elements.namedItem(key);
+  const putOnly = (key) => ["max_target_distance", "limit_strike_to_target"].includes(key);
+  const fields = () => catalog.fields.filter((f) => input("strategy").value === "CSP" || !putOnly(f.key));
+  function populate() {
+    const preset = catalog.presets[input("preset").value];
+    const values = preset.filters[input("strategy").value];
+    $("#opt-scan-desc", root).textContent = preset.description;
+    $("#opt-buy-target", root).hidden = input("strategy").value !== "CSP";
+    $("#opt-scan-fields", root).innerHTML = fields().map(({ key, label, boolean }) => `<label>${esc(label)} <input
+      name="${esc(key)}" ${boolean ? `type="checkbox" ${values[key] ? "checked" : ""}` :
+        `type="number" min="0" step="${key.endsWith("_dte") ? "1" : "any"}" value="${esc(values[key] ?? "")}" placeholder="Off"`}></label>`).join("");
+  }
+  input("strategy").addEventListener("change", populate);
+  input("preset").addEventListener("change", populate);
+  input("reset").addEventListener("click", populate);
+  populate();
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const ticker = symbol();
+    if (!ticker) return toast("Enter a ticker above", "error");
+    const box = $("#opt-scan-results", root);
+    const number = (key) => input(key).value === "" ? null : input(key).valueAsNumber || Number(input(key).value);
+    const expiry = input("expiry_mode").value === "selected" ? $("#opt-exp", root).value : null;
+    if (expiry === "") return toast("Choose a chain expiration above or use Auto", "error");
+    const body = {
+      strategy: input("strategy").value, preset: input("preset").value, expiry,
+      watchlist_id: input("watchlist_id").value ? Number(input("watchlist_id").value) : null,
+      buy_target: input("strategy").value === "CSP" ? number("buy_target") : null,
+      intrinsic_value: number("intrinsic_value"), iv_rank: number("iv_rank"),
+      filters: Object.fromEntries(fields().map(({ key, boolean }) => [key, boolean ? input(key).checked : number(key)])),
+    };
+    run(event.submitter, async () => {
+      box.innerHTML = loading(`Scanning ${ticker}…`);
+      try { drawScan(box, await api.scanOptions(ticker, body)); }
+      catch (e) { box.textContent = e.message; }
+    });
+  });
+}
+
+function drawScan(box, scan) {
+  box.innerHTML = `<h3>${esc(scan.symbol)} · ${esc(scan.strategy)}${scan.expiry ? ` · ${fmt.expiry(scan.expiry)} (${scan.dte} DTE)` : ""}</h3>
+    <p class="small">${scan.picks.length} matches / ${scan.checked} contracts checked${scan.source ? ` · ${esc(scan.source)}` : ""}
+    ${scan.iv_rank != null ? ` · underlying IV rank ${fmt.num(scan.iv_rank, 1)}` : ""}
+    ${scan.target_distance_pct != null ? ` · ${fmt.num(scan.target_distance_pct, 1)}% above buy target` : ""}</p>
+    ${scan.notes.map((note) => `<p class="note">${esc(note)}</p>`).join("")}`;
+  if (!scan.picks.length) return;
+  const cols = chainCols();
+  cols.splice(cols.findIndex((c) => c.key === "annualized_pct"), 0,
+    { key: "monthly_yield", label: "30-day yield", cls: "num", render: (r) => fmt.pct(r.monthly_yield, 2) });
+  box.appendChild(table(cols, scan.picks, {
+    initialSort: { key: "monthly_yield", desc: true },
+    actions: { sell: (r, b) => order(r, "SELL", b), buy: (r, b) => order(r, "BUY", b) },
+  }));
 }
 
 async function loadExpirations(root, symbol) {

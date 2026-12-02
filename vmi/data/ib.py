@@ -243,6 +243,16 @@ class IBGateway:
                      "close": b.close, "volume": b.volume} for b in bars]
         return self.call(run, timeout=60)
 
+    def implied_vol_history(self, symbol: str) -> list[float]:
+        """Daily underlying implied-volatility closes (not historical realized volatility)."""
+        async def run():
+            c = await self._stock(symbol)
+            bars = await self.ib.reqHistoricalDataAsync(c, endDateTime="", durationStr="1 Y",
+                                                        barSizeSetting="1 day", whatToShow="OPTION_IMPLIED_VOLATILITY",
+                                                        useRTH=True, formatDate=1, timeout=12)
+            return [bar.close for bar in bars]
+        return self.call(run, timeout=20)
+
     def after_hours(self, symbol: str, now: datetime | None = None, timeout: float = 12.0) -> tuple[float, str] | None:
         """(price, date) of the last after-hours trade (16:00-20:00 New York) of the previous trading day, or None."""
         async def run():
