@@ -1,6 +1,6 @@
 // Paper portfolios: summaries, positions (marked to market), trade log, create / reset / delete.
 import { api } from "../api.js";
-import { $, esc, fmt, loading, run, table, toast, signClass, answerMarkdown, renameDialog } from "../ui.js";
+import { $, esc, fmt, loading, run, table, toast, signClass, answerMarkdown, renameDialog, modal } from "../ui.js";
 import { refreshPortfolios, state } from "../state.js";
 import { pieChart, bindChartTips } from "../charts.js";
 import { mountHistoryChart, stockChartColor } from "../chart_view.js";
@@ -43,7 +43,7 @@ function paintBadge(tabs, p) {
   const value = p.unrealized_return;
   badge.className = value == null ? "muted" : signClass(value);
   badge.textContent = value == null ? "—" : `${p.unpriced_positions ? "~" : ""}${fmt.pct(value, 2)}`;
-  badge.title = "Unrealised P&L ÷ starting cash (excludes realised gains and losses)" +
+  badge.title = "Unrealised P&L ÷ contributed capital (excludes realised gains and losses)" +
     (p.unpriced_positions ? ` · ${p.unpriced_positions} open position(s) missing prices` : value == null ? " · unavailable" : "");
 }
 
@@ -76,7 +76,9 @@ async function detail(box, id) {
         <div class="kpi"><span>CSP collateral</span><b>${fmt.money(p.reserved_cash)}</b></div>
         <div class="kpi"><span>Unrealised</span><b class="${signClass(p.unrealized_pnl)}">${fmt.money(p.unrealized_pnl)}</b></div>
         <div class="kpi"><span>Realised</span><b class="${signClass(p.realized_pnl)}">${fmt.money(p.realized_pnl)}</b></div>
-        <div class="kpi"><span>Total return</span><b class="${signClass(p.total_return)}">${fmt.pct(p.total_return)}</b></div>
+        <div class="kpi"><span>External deposits</span><b>${fmt.money(p.external_deposits)}</b></div>
+        <div class="kpi"><span>Investment P&amp;L</span><b>${fmt.money(p.investment_pnl)}</b></div>
+        <div class="kpi"><span>Return on paid-in capital</span><b class="${signClass(p.total_return)}">${fmt.pct(p.total_return)}</b></div>
         <div class="kpi"><span>Full allocation</span><b>${fmt.money(p.full_allocation, 0)}</b><small>${p.target_positions} positions · ${esc(p.style)}</small></div>
       </div>
       <div class="inline">
@@ -85,6 +87,7 @@ async function detail(box, id) {
         <a class="button" href="#/review/${id}">Review &amp; what-ifs</a> <a class="button" href="#/optionbook/${id}">Option book</a>
         <button type="button" id="pf-history-jump" class="secondary">History &amp; charts</button>
         <button type="button" id="pf-pre" class="secondary" title="Value the portfolio as if the market opened at the current pre-market prices. Needs IBKR connected.">View with pre-market levels</button>
+        <button type="button" id="pf-deposit" class="secondary">Record cash deposit</button>
         <button type="button" id="pf-rename" class="secondary">Rename portfolio</button>
         <button id="pf-reset" class="secondary">Reset</button>
         <button id="pf-delete" class="danger">Delete</button>
@@ -118,6 +121,7 @@ async function detail(box, id) {
     } catch (err) { out.innerHTML = `<p class="small neg">${esc(err.message)}</p>`; }
     btn.disabled = false;
   });
+  $("#pf-deposit", box).onclick = () => depositDialog(id, () => detail(box, id));
   $("#pf-rename", box).onclick = () => renameDialog("portfolio", p.name, (name) => api.renamePortfolio(id, name), ({ name }) => {
     p.name = name;
     const tab = $(`[data-pf-name="${id}"]`, box.parentElement);
@@ -126,10 +130,31 @@ async function detail(box, id) {
     if (cached) cached.name = name;
     toast("Portfolio renamed", "ok");
   });
-  $("#pf-reset", box).addEventListener("click", (e) => confirm(`Reset ${p.name} to ${fmt.money(p.starting_cash, 0)}? All positions and trades are deleted.`) &&
+  $("#pf-reset", box).addEventListener("click", (e) => confirm(`Reset ${p.name} to ${fmt.money(p.starting_cash, 0)}? All positions, trades and deposits are deleted.`) &&
     run(e.target, async () => { await api.resetPortfolio(id); detail(box, id); }));
   $("#pf-delete", box).addEventListener("click", (e) => confirm(`Delete ${p.name}?`) &&
     run(e.target, async () => { await api.deletePortfolio(id); location.hash = "#/portfolios"; }));
+}
+
+function depositDialog(id, refresh) {
+  const m = modal("Record external cash deposit", `<form class="grid">
+    <p>Add paper cash and increase equity-based allocations without counting it as profit.</p>
+    <label>USD <input name="amount" type="number" min="0.01" max="1000000000000" step="0.01" required></label>
+    <label>Effective date and time (local; blank = now) <input name="ts" type="datetime-local"></label>
+    <label>Note <input name="note" maxlength="500" placeholder="Annual savings contribution"></label>
+    <button class="primary">Record deposit</button><p data-history class="muted"></p></form>`);
+  const form = $("form", m.el);
+  api.deposits(id).then((rows) => { $("[data-history]", form).textContent = rows.slice(-5).reverse().map((r) =>
+    `${r.ts.slice(0, 10)}: ${fmt.money(r.amount)}${r.note ? ` · ${r.note}` : ""}`).join(" / ") || "No previous deposits."; })
+    .catch(() => { $("[data-history]", form).textContent = "Could not load previous deposits."; });
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    run(e.submitter, async () => {
+      const { amount, ts, note } = form.elements;
+      await api.depositCash(id, {amount: amount.valueAsNumber, ts: ts.value ? new Date(ts.value).toISOString() : null, note: note.value});
+      m.close(); toast("Deposit recorded", "ok"); await refresh();
+    });
+  };
 }
 
 const HISTORY_METRICS = {
@@ -139,7 +164,7 @@ const HISTORY_METRICS = {
   free_cash: ["Free cash", "Cash after subtracting cash-secured put collateral."],
   realized_pnl: ["Realised P&L", "Profit or loss already locked in by closing trades."],
   unrealized_pnl: ["Unrealised P&L", "Paper profit or loss on open positions at the historical mark."],
-  total_return: ["Total return", "Equity change as a percentage of the portfolio’s own starting cash."],
+  total_return: ["Total return", "Investment gain or loss divided by paid-in capital. Deposits are not earnings."],
   drawdown: ["Drawdown", "How far equity is below its highest point in this date range. Zero means a peak."],
 };
 const historyKpi = (label, value) => `<div class="kpi"><span>${label}</span><b>${value}</b></div>`;
@@ -258,7 +283,7 @@ function historyCard(box, portfolio) {
       const relative = rel && key === "equity", pct = percent(key), format = pct ? pct2 : fmt.money;
       const series = (points, base, label, dashed) => ({ name: `${comparison ? `${label} · ` : ""}${HISTORY_METRICS[key][0]}`,
         data: points.flatMap((p) => (relative && (!comparable || p.day < common)) || !Number.isFinite(p[key]) ? [] :
-          [{ time: p.day, value: relative ? p.equity / base.equity - 1 : key === "drawdown" ? -p[key] : p[key] }]),
+          [{ time: p.day, value: relative ? (1 + p.period_return) / (1 + base.period_return) - 1 : key === "drawdown" ? -p[key] : p[key] }]),
         estimates: new Map(points.map((p) => [p.day, p.estimated_positions])), format,
         minMove: pct ? 0.0001 : 0.01, priceScaleId: pct && mixed ? "left" : "right",
         color: key === "equity" && !dashed ? "#60a5fa" : stockChartColor(Object.keys(HISTORY_METRICS).indexOf(key) + (dashed ? 0 : 1)),
@@ -495,7 +520,7 @@ function holdingsPerformance(box, id, name, selectDay) {
     const div = report.opening_equity;
     $("#ph-units-help", box).textContent = dollar
       ? "Actual account equity versus investing the entire opening balance in the benchmark, with fractional shares. Price changes only; no dividends or fees."
-      : contributions ? "Stock lines show their contributions through price changes, trades and fees. The portfolio line shows its total change in equity."
+      : contributions ? "Stock lines show their contributions through price changes, trades and fees. The portfolio line shows its investment gain or loss, excluding deposits."
       : "The portfolio line is its account return. Stock and benchmark lines show price changes, not your trade returns or dividends.";
     benchmark.disabled = contributions;
     $("#ph-stock-menu", box).hidden = dollar;
@@ -503,7 +528,7 @@ function holdingsPerformance(box, id, name, selectDay) {
     const visible = report.stocks.filter((s) => selected.has(s.symbol));
     const points = report.points;
     const chartData = (values) => values.flatMap((value, i) => Number.isFinite(value) ? [{ time: points[i].day, value }] : []);
-    const entries = [{ name, lineWidth: 3, data: chartData(points.map((p) => dollar ? p.equity : contributions ? p.equity - div : div > 0 ? p.equity / div - 1 : null)) }];
+    const entries = [{ name, lineWidth: 3, data: chartData(points.map((p) => dollar ? p.equity : contributions ? p.equity - div - (p.external_deposits - (points[0].external_deposits - points[0].deposits_today)) : p.period_return)) }];
     if (!dollar) for (const stock of visible) {
       const index = report.stocks.indexOf(stock);
       entries.push({ name: stock.symbol, color: stockChartColor(index), lineStyle: 0,

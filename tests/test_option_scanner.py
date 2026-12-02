@@ -128,3 +128,97 @@ def test_scoped_refresh_preserves_other_chain_rows(monkeypatch):
     chain._merge("TEST", exp, [put, call], 100)
     assert chain._merge("TEST", exp, [put], 100, (80, 100, "P"))[0]["right"] == "P"
     assert chain._snapshots[f"TEST:{exp}"]["110C"]["stale"] is False
+
+
+def test_opportunity_screen_rejects_deep_stale_illiquid_and_unfunded_quotes():
+    from vmi.options import opportunities
+
+    ctx = dict(spot=100, targets=[94], put_room=9_400, shares=100, index=False, call_floor=104, watchlists=["Core"])
+    put = dict(right="P", strike=94, bid=2.45, ask=2.5, delta=-.27, signal_fresh=True)
+    call = dict(right="C", strike=105, bid=2.6, ask=2.65, delta=.40, signal_fresh=True)
+    rows = [put, call, {**put, "strike": 80}, {**put, "strike": 93, "signal_fresh": False},
+            {**put, "strike": 92, "ask": 4}, {**put, "strike": 91.5, "delta": -.45},
+            {**put, "strike": 93, "bid": 2.2, "ask": 2.3}]
+    snap = {"dte": 37, "rows": rows}
+    assert [(r["strategy"], r["strike"], r["max_contracts"]) for r in opportunities.screen(snap, ctx, {"CSP", "CC"})] == [
+        ("CSP", 94, 1), ("CC", 105, 1)]
+    assert not opportunities.screen(snap, {**ctx, "put_room": 9000, "shares": 99}, {"CSP", "CC"})
+    assert not opportunities.screen({**snap, "dte": 29}, ctx, {"CSP", "CC"})
+
+
+def test_opportunity_scan_scope_review_and_alert_without_order(temp_db, monkeypatch):
+    import time
+
+    import pandas as pd
+
+    from vmi.api.app import app
+    from vmi.options import opportunities
+    from vmi.paper import engine
+
+    monkeypatch.setattr(opportunities, "_JOBS", {})
+    monkeypatch.setattr(opportunities, "session_now", lambda *_: opportunities.REGULAR)
+    monkeypatch.setattr(market, "last_price", lambda _: 100.)
+    monkeypatch.setattr(market, "history", lambda *a, **kw: pd.DataFrame({"close": [104.] * 20}))
+    monkeypatch.setattr(opportunities, "compact_cached", lambda _: {"great_business": True, "moat_reviewed": True, "growth": .08})
+    exp = expiry(37)
+    monkeypatch.setattr(chain, "expirations", lambda _: [exp])
+    monkeypatch.setattr(chain, "chain", lambda sym, *a, **kw: {"dte": 37, "source": "test", "rows": [dict(
+        symbol=sym, expiry=exp, right="P", strike=94., bid=2.5, ask=2.55, delta=-.27, signal_fresh=True, ts=time.time())]})
+    pid = engine.create_portfolio("Options", cash=100_000, target_positions=10)["id"]
+    core, other = (service.create(name)["id"] for name in ("Core", "Other"))
+    for wid, sym in [(core, "AAA"), (other, "AAA"), (other, "BBB")]:
+        service.upsert_item(wid, sym, supports=[94], intrinsic_value=110)
+    service.upsert_item(other, "CCC", supports=[94], stage="review")
+    client = TestClient(app)
+    url = f"/api/options/watchlist-scan/{pid}"
+    assert client.post(url, json={"watchlist_id": 999}).status_code == 404
+    assert client.put(url + "/alerts", json={"watchlist_id": core, "enabled": True}).status_code == 200
+
+    def completed(wid):
+        assert client.post(url, json={"watchlist_id": wid}).status_code == 202
+        for _ in range(200):
+            result = client.get(url).json()
+            if result["state"] != "running":
+                assert result["state"] == "done", result
+                return result
+            time.sleep(.01)
+        pytest.fail("Options scan did not finish")
+
+    for _ in range(2):
+        assert [p["symbol"] for p in completed(core)["picks"]] == ["AAA"]
+    rows = completed(None)["picks"]
+    assert [r["symbol"] for r in rows] == ["AAA", "BBB"]
+    assert rows[0]["watchlists"] == ["Core", "Other"]
+    alert, = service.alerts()
+    params = alert["payload"]
+    assert alert["kind"] == "option_opportunity" and params == {
+        "portfolio_id": pid, "watchlist_id": core, "expiry": exp, "strike": 94., "strategy": "CSP"}
+    result = client.get("/api/options/AAA/review", params=params)
+    assert result.status_code == 200 and result.json()["picks"][0]["strike"] == 94.
+    assert engine.trades(pid) == []
+
+
+def test_scoped_chain_reuses_book_then_rejects_stale_fallback(monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(chain, "_snapshots", {})
+    monkeypatch.setattr(chain, "_results", OrderedDict())
+    monkeypatch.setattr(chain, "gateway", lambda: SimpleNamespace(connected=True))
+    monkeypatch.setattr(market, "last_price", lambda _: 100.)
+    ex = expiry(37)
+    calls = []
+    monkeypatch.setattr(chain, "_from_ib", lambda *a: [OptionQuote("TEST", ex, 94, "P", last=2.5)])
+
+    def yahoo(sym, exp, spot, width, scope):
+        calls.append(scope)
+        return [OptionQuote(sym, exp, 94, "P", bid=2.4, ask=2.5, iv=.3)] if len(calls) == 1 else []
+
+    monkeypatch.setattr(chain, "_from_yahoo", yahoo)
+    for _ in range(2):
+        assert chain.chain("TEST", ex, scope=(94, 94, "P"))["rows"][0]["signal_fresh"]
+    assert calls == [(94, 94, "P")]
+    chain._results.clear()
+    chain._snapshots[f"TEST:{ex}"]["94P"]["ts"] = 0
+    assert chain.option_quote("TEST", ex, 94, "P") is None
+    display = chain._merge("TEST", ex, [], 100, (94, 94, "P"))[0]
+    assert display["bid"] == 2.4 and display["stale"] and not display["signal_fresh"]

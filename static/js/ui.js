@@ -172,3 +172,8 @@ export function answerMarkdown(text) {
   }
   return out.join("");
 }
+
+// Shared by the blocking notification and the historical Alerts tab.
+export function optionAlertHref(alert) {
+  return `#/options/${encodeURIComponent(alert.symbol)}?${new URLSearchParams(alert.payload || {})}`;
+}

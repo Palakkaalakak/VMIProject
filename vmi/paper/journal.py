@@ -244,10 +244,12 @@ def _valuation(state: ledger.Replay, starting_cash: float, cutoff: datetime, clo
             positions.append({**asdict(p), "price": px, "price_day": price_day, "price_source": src,
                               "market_value": value, "unrealized_pnl": pnl})
     equity = state.cash + mv
+    contributed = starting_cash + state.deposits
     out = {"day": label, "as_of": cutoff.isoformat(), "equity": equity, "cash": state.cash,
            "free_cash": state.cash - reserved, "reserved_cash": reserved, "market_value": mv, "gross_exposure": gross,
            "unrealized_pnl": unreal, "realized_pnl": sum(p.realized_pnl for p in state.positions.values()),
-           "total_return": equity / starting_cash - 1 if starting_cash else None, "fees": state.fees,
+           "total_return": (equity - contributed) / contributed if contributed else None, "fees": state.fees,
+           "external_deposits": state.deposits, "capital_contributed": contributed, "investment_pnl": equity - contributed,
            "trade_count": state.trade_count, "n_positions": count, "n_stocks": stocks, "estimated_positions": estimates}
     if include_positions:
         for p in positions:
@@ -292,12 +294,14 @@ def history(pid: int, start: date | None = None, end: date | None = None, *, his
     exposure_days = 0
     flows: dict[str, float] = defaultdict(float)
     stock_pnl = {sym: [] for sym in sorted(symbols)} if include_performance else {}
-    peak, points = opening, []
+    previous, nav, peak, range_deposits, points = opening, 1.0, 1.0, 0.0, []
     for n in range((end - start).days + 1):
         at = min(cutoff, _end_of_day(start + timedelta(days=n)))
+        day_deposits = 0.0
         while i < len(rows) and rows[i][0].timestamp() <= at.timestamp():
             row = rows[i][1]
             state.apply(row)
+            day_deposits += row.get("deposit", 0.0)
             if include_performance and row["sec_type"] == "STK" and row["side"] in ("BUY", "SELL") and row["qty"] > 0:
                 flows[row["symbol"]] += ledger.cash_delta(row["side"], row["qty"], row["price"], row["multiplier"] or 1,
                                                           row["fees"] or 0.0)
@@ -314,18 +318,23 @@ def history(pid: int, start: date | None = None, end: date | None = None, *, his
             exposure_days += 1
             for sym, value in (values or {}).items():
                 exposure[sym] += value / equity
-        peak = max(peak, equity)
-        point["drawdown"] = 1 - equity / peak if peak > 0 else 0.0
+        # Daily marks assume contributions enter at the beginning of their day for return measurement.
+        if (base := previous + day_deposits) > 0:
+            nav *= equity / base
+        range_deposits += day_deposits
+        previous = equity
+        peak = max(peak, nav)
+        point.update(drawdown=1 - nav / peak, period_return=nav - 1, deposits_today=day_deposits)
         points.append(point)
-    period_return = points[-1]["equity"] / opening - 1 if opening else None
+    period_return = points[-1]["period_return"] if opening > 0 or range_deposits > 0 else None
     report = {"source": HISTORY_SOURCE, "timezone": "America/New_York", "first_day": str(first), "points": points,
-              "period_return": period_return, "max_drawdown": max(p["drawdown"] for p in points),
+              "period_return": period_return, "range_deposits": range_deposits, "max_drawdown": max(p["drawdown"] for p in points),
               "estimated_days": sum(p["estimated_positions"] > 0 for p in points)}
     if include_performance:
         report["portfolio_name"] = port["name"]
         report["opening_equity"] = opening
-        report["range_trades"] = sum(dt.date() >= start for dt, _ in rows)
-        report["range_fees"] = sum((r["fees"] or 0.0) for dt, r in rows if dt.date() >= start)
+        report["range_trades"] = sum(dt.date() >= start and "deposit" not in r for dt, r in rows)
+        report["range_fees"] = sum((r.get("fees") or 0.0) for dt, r in rows if dt.date() >= start)
         report["stocks"] = [{"symbol": sym, "pnl": series, **_price_path(closes[sym], opening_day, points)}
                             for sym, series in stock_pnl.items()]
         report["benchmark"] = None
@@ -351,7 +360,7 @@ def history(pid: int, start: date | None = None, end: date | None = None, *, his
             "stock_pnl": sum(row["pnl"][-1] for row in report["stocks"]),
             "equity_change": points[-1]["equity"] - opening,
         }
-        report["attribution"]["non_stock_and_other_residual"] = report["attribution"]["equity_change"] - report["attribution"]["stock_pnl"]
+        report["attribution"]["non_stock_and_other_residual"] = report["attribution"]["equity_change"] - range_deposits - report["attribution"]["stock_pnl"]
     return report
 
 
@@ -403,7 +412,7 @@ def export(pid: int, *, include_history: bool = False, start: date | None = None
         snaps = [store.to_dict(x) for x in s.scalars(select(store.OptionSnapshot).where(
             store.OptionSnapshot.portfolio_id == pid))]
         port = store.to_dict(p)
-    out = {"exported_at": time.time(), "portfolio": port, "ledger": ledger.ledger(pid), "audit": ledger.audit(pid, 10_000),
+    out = {"exported_at": time.time(), "portfolio": port, "ledger": ledger.ledger(pid), "cash_deposits": ledger.deposits(pid), "audit": ledger.audit(pid, 10_000),
            "verify": ledger.verify(pid), "daily_marks": marks(pid), "tranche_plans": plans, "option_snapshots": snaps}
     if include_history:
         out["history"] = history(pid, start, end, include_positions=True)

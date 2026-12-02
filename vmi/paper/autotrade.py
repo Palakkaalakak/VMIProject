@@ -41,7 +41,7 @@ DEFAULTS: dict[str, Any] = {"sizing_mode": None, "watchlist_id": None, "manual_a
                             "tranches": RULES.portfolio.tranches, "dynamic_tranches": RULES.portfolio.dynamic_tranches, "auto_trade": False, "market_hours_only": True,
                             "backfill": True, "fill_tolerance": 0.0, "alert_tolerance": RULES.technical.near_level_pct,
                             "max_backfill_days": 120,
-                            "tranche_cooldown_days": 3}
+                            "tranche_cooldown_days": 3, "option_alerts": False, "option_alert_watchlist_id": None}
 SIZING_MODES = ("watchlist", "target", "manual")
 OPEN = ("pending", "alerted", "scheduled")
 _HISTORY_WORKERS = 8     # bound concurrent requests to IB / Yahoo
@@ -600,6 +600,15 @@ def _save_levels(st: dict, event: dict) -> None:
         s.commit()
 
 
+def _future_deposits(pid: int):
+    rows = sorted((ledger._ts(d["ts"]), d["amount"]) for d in ledger.deposits(pid))
+    stamps, totals = [], [0.0]
+    for stamp, amount in rows:
+        stamps.append(stamp)
+        totals.append(totals[-1] + amount)
+    return lambda cutoff: totals[-1] - totals[bisect_right(stamps, ledger._ts(cutoff))]
+
+
 def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: datetime, out: dict, *, mode: str) -> bool:
     cfg = settings(pid)
     wid = cfg.get("watchlist_id")
@@ -615,6 +624,7 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
     holdings = _BackdateHoldings(pid)
     recovery = mode != "full"
     now_ts = ledger._ts(now)
+    future_deposits = _future_deposits(pid)
     states: list[dict] = []
     with store.session() as s:
         plans = [p for p in s.scalars(_runnable_plans().where(store.TranchePlan.portfolio_id == pid)
@@ -655,7 +665,7 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
                 plan.status = "active"
             states.append({"id": plan.id, "plan": plan, "sym": plan.symbol, "buys": buys,
                            "cooldown": _BuyCooldown(buys, trades_by_symbol[plan.symbol], cfg["tranche_cooldown_days"]),
-                           "sells": [dict(l) for l in sells], "bars": {}, "fills": 0, "alloc": None})
+                           "sells": [dict(l) for l in sells], "bars": {}, "fills": 0, "allocations": {}})
         s.commit()
 
     # Only market-data reads run in the pool. Consuming results in plan order keeps the replay deterministic.
@@ -743,20 +753,23 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
             ref = min(float(bar.open), lvl["price"])
             iv = plan.intrinsic_value
             try:
-                execution, current, sizing_price = None, None, ref
+                execution = _backfill_execution(sym, "BUY", day, float(bar.open), lvl["price"])
+                when = ledger._ts(execution[1])
+                current, sizing_price = None, ref
                 held = holdings.at(sym, end_of_day)
                 if recovery:
-                    execution = _backfill_execution(sym, "BUY", day, float(bar.open), lvl["price"])
-                    sizing_price, when = execution[0].price, ledger._ts(execution[1])
+                    sizing_price = execution[0].price
                     held = max(held, holdings.at(sym, when))
                     current = holdings.at(sym, now_ts), st["mark"] or sizing_price
                 if plan.require_below_iv and iv and sizing_price >= iv:
                     _reason(out, sym, f"level {lvl['price']:.2f}: not below IV {iv:.2f}")
                     continue
-                if st["alloc"] is None:
-                    st["alloc"] = full_allocation(pid, equity, plan, cfg)
-                amount, alloc, why = _buy_amount(pid, plan, lvl, sizing_price, equity, cfg, held,
-                                                 alloc=st["alloc"], current=current)
+                later = future_deposits(when)
+                sizing_equity = max(0.0, equity - later)
+                if later not in st["allocations"]:
+                    st["allocations"][later] = full_allocation(pid, sizing_equity, plan, cfg)
+                amount, alloc, why = _buy_amount(pid, plan, lvl, sizing_price, sizing_equity, cfg, held,
+                                                 alloc=st["allocations"][later], current=current)
                 if why:
                     _reason(out, sym, f"level {lvl['price']:.2f}: {why}")
                     continue
@@ -909,6 +922,7 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
         start = max(last.astimezone(ET).date(), (now - timedelta(days=cfg["max_backfill_days"])).astimezone(ET).date())
         today = now.astimezone(ET).date()
         if cfg["backfill"] and start < today:
+            future_deposits = _future_deposits(pid)
             try:
                 bars = history_fn(sym)
             except Exception:
@@ -934,7 +948,9 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
                                 done(lvl, "alerted", note=msg)
                             continue
                         held = _held(pid, sym, datetime.combine(day, dtime(23, 59), ET))
-                        amount, alloc, why = _buy_amount(pid, plan, lvl, fill_ref, equity, cfg, held)
+                        execution = _backfill_execution(sym, "BUY", day, float(bar["open"]), lvl["price"])
+                        historical_equity = max(0.0, equity - future_deposits(ledger._ts(execution[1])))
+                        amount, alloc, why = _buy_amount(pid, plan, lvl, fill_ref, historical_equity, cfg, held)
                         if why:
                             skipped(lvl, why, fill_ref)
                             continue

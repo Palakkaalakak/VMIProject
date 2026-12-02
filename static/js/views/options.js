@@ -1,7 +1,7 @@
 // Options: chain (calls/puts around spot) with greeks + yields, VMI covered-call / cash-secured-put suggestions,
 // paper orders. Rows never disappear: the backend merges with the last good snapshot (stale rows are flagged).
 import { api } from "../api.js";
-import { $, esc, fmt, loading, run, table, toast } from "../ui.js";
+import { $, esc, fmt, loading, modal, run, table, toast } from "../ui.js";
 import { state, refreshPortfolios } from "../state.js";
 
 export async function render(root, params = {}) {
@@ -14,10 +14,15 @@ export async function render(root, params = {}) {
         <select id="opt-right"><option value="P">Puts (CSP)</option><option value="C">Calls (CC)</option><option value="">Both</option></select>
         <label>Strike window <select id="opt-width"><option value="0.15">±15%</option><option value="0.3" selected>±30%</option><option value="0.5">±50%</option></select></label>
         <button class="primary">Load chain</button>
-        <button type="button" id="opt-suggest" class="secondary">VMI suggestions</button>
+        <button type="button" id="opt-suggest" class="secondary">Review this ticker</button>
         <a class="button" href="#/optionbook">Option book (saved payoff graphs)</a>
       </form>
       <p class="small muted">VMI rules: sell cash-secured puts at strikes on your buy levels / below IV on stocks you want to own; covered calls only above your cost and IV-relevant resistance.</p>
+    </section>
+    <section class="card" id="opt-watchlists">
+      <h3>Options opportunities · paper portfolio</h3>
+      <p class="muted">Review liquid contracts at planned stock entry prices or on slower-growing holdings with shares available. A scan or alert never places an order.</p>
+      <div data-controls></div><div data-results aria-live="polite"></div>
     </section>
     <details id="opt-scan-panel" class="card">
       <summary>Options scanner · editable presets</summary>
@@ -46,7 +51,19 @@ export async function render(root, params = {}) {
       }
     }
   });
-  if (params.symbol) { await loadExpirations(root, params.symbol); loadChain(root, params.symbol.toUpperCase()); }
+  setupWatchlistScan(root, params).catch((e) => { $("[data-results]", root).textContent = e.message; });
+  if (params.symbol && params.portfolio_id) {
+    const contract = params.expiry && params.strategy && params.strike
+      ? { expiry: params.expiry, strategy: params.strategy, strike: params.strike } : {};
+    if (params.watchlist_id) contract.watchlist_id = params.watchlist_id;
+    if (contract.strategy) $("#opt-right", root).value = contract.strategy === "CSP" ? "P" : "C";
+    loadSuggestions(root, params.symbol, Number(params.portfolio_id), contract).catch((e) => toast(e.message, "error"));
+    loadExpirations(root, params.symbol).then(() => {
+      if (contract.expiry) $("#opt-exp", root).value = contract.expiry;
+    });
+  } else if (params.symbol) {
+    loadChain(root, params.symbol.toUpperCase()).catch((e) => toast(e.message, "error"));
+  }
 }
 
 async function setupScanner(root, symbol) {
@@ -181,32 +198,128 @@ const chainCols = () => [
   { key: "_a", label: "", render: () => `<button class="small primary" data-action="sell">Sell</button> <button class="small secondary" data-action="buy">Buy</button>` },
 ];
 
-async function loadSuggestions(root, symbol) {
-  if (!symbol) return toast("Enter a ticker", "error");
-  const box = $("#opt-suggestions", root);
-  box.innerHTML = `<div class="card">${loading("Finding VMI-aligned strikes…")}</div>`;
-  const exp = $("#opt-exp", root).value || null;
-  const [csp, cc] = await Promise.all([api.suggest(symbol, "CSP", exp), api.suggest(symbol, "CC", exp)]);
-  box.innerHTML = "";
-  for (const s of [csp, cc]) {
-    const card = document.createElement("div");
-    card.className = "card";
-    card.innerHTML = `<h3>${s.strategy === "CSP" ? "Cash-secured puts" : "Covered calls"} — ${fmt.expiry(s.expiry)} (${s.dte} DTE)</h3>
-      ${(s.notes || []).map((n) => `<p class="note">${esc(n)}</p>`).join("")}`;
-    card.appendChild(table(chainCols(), s.picks || [], { empty: "No suitable strikes", actions: { sell: (r, b) => order(r, "SELL", b), buy: (r, b) => order(r, "BUY", b) } }));
-    box.appendChild(card);
-  }
+function portfolioChoices(selected) {
+  return state.portfolios.map((p) => `<option value="${p.id}" ${p.id === selected ? "selected" : ""}>${esc(p.name)}</option>`).join("");
 }
 
-function order(r, side, btn) {
-  const pf = state.portfolios[0];
-  if (!pf) return toast("Create a portfolio first", "error");
-  const choice = prompt(`${side} ${r.symbol} ${fmt.expiry(r.expiry)} ${r.strike}${r.right}\nPortfolio id (${state.portfolios.map((p) => `${p.id}=${p.name}`).join(", ")})\nthen contracts, e.g. "${pf.id} 1"`, `${pf.id} 1`);
-  if (!choice) return;
-  const [pid, n] = choice.trim().split(/\s+/).map(Number);
-  run(btn, async () => {
-    const res = await api.optionOrder(pid, { symbol: r.symbol, expiry: r.expiry, strike: r.strike, right: r.right, side, contracts: n || 1 });
-    toast(`Filled ${side} ${n || 1}× ${r.strike}${r.right} @ ${fmt.money(res.trade.price, 2)} (${res.fill.liquidity})` +
-      (res.snapshot_id ? " · payoff snapshot saved (Option book)" : ""), "ok");
+function showOpportunities(box, result, pid, review) {
+  box.innerHTML = `<p>${result.watchlist_id ? "Selected watchlist" : ""}${result.watchlist_id ? " · " : ""}${result.picks.length} qualifying contracts · ${result.scanned} tickers checked.</p>`;
+  box.appendChild(table([
+    { key: "symbol", label: "Ticker" }, { key: "strategy", label: "Setup" },
+    { key: "expiry", label: "Expiry", render: (r) => fmt.expiry(r.expiry) },
+    { key: "dte", label: "DTE" }, { key: "strike", label: "Strike", render: (r) => fmt.money(r.strike) },
+    { key: "target_level", label: "Buy target", render: (r) => fmt.money(r.target_level) },
+    { key: "delta", label: "Delta", render: (r) => fmt.num(r.delta, 2) },
+    { key: "bid", label: "Bid", render: (r) => fmt.money(r.bid, 2) },
+    { key: "monthly_yield", label: "30-day bid yield", render: (r) => fmt.pct(r.monthly_yield, 2) },
+    { key: "max_contracts", label: "Capacity per row" },
+    { key: "actions", label: "", render: (r) => review
+      ? '<button class="small secondary" data-action="sell">Review paper sell</button>'
+      : `<a href="#/options/${encodeURIComponent(r.symbol)}?${esc(new URLSearchParams({ portfolio_id: pid,
+        expiry: r.expiry, strategy: r.strategy, strike: r.strike,
+        ...(result.watchlist_id ? { watchlist_id: result.watchlist_id } : {}) }).toString())}">Review contract</a>` },
+  ], result.picks, { empty: "No qualifying setups", actions: { sell: (r, b) => order(r, "SELL", b, pid) } }));
+  const skipped = Object.entries(result.skips);
+  if (skipped.length) box.insertAdjacentHTML("beforeend", `<details><summary>Why tickers were skipped (${skipped.length})</summary><ul>${
+    skipped.map(([sym, reason]) => `<li>${esc(sym)}: ${esc(reason)}</li>`).join("")}</ul></details>`);
+}
+
+async function setupWatchlistScan(root, params) {
+  const controls = $("[data-controls]", root), box = $("[data-results]", root);
+  if (!state.portfolios.length) { controls.textContent = "Create a paper portfolio first."; return; }
+  const lists = await api.watchlists();
+  controls.innerHTML = `<form class="inline"><label>Portfolio <select name="portfolio">${portfolioChoices(Number(params.portfolio_id))}</select></label>
+    <label>Watchlist <select name="watchlist"><option value="">All watchlists</option>${lists.map((w) =>
+      `<option value="${w.id}">${esc(w.name)}</option>`).join("")}</select></label>
+    <button class="primary">Scan watchlist(s)</button>
+    <button type="button" class="secondary" data-monitor>Save alert scope</button>
+    <label><input type="checkbox" name="monitor" disabled> Monitor during US market hours</label>
+    <span data-monitor-status class="small muted" role="status"></span></form>`;
+  const form = $("form", controls);
+  const [portfolio, watchlist, monitor] = ["portfolio", "watchlist", "monitor"].map((name) => form.elements.namedItem(name));
+  const pid = () => Number(portfolio.value), wid = () => Number(watchlist.value) || null;
+  const hint = $("[data-monitor-status]", form), alertButton = $("[data-monitor]", form);
+  let generation = 0;
+  const alive = (id) => root.isConnected && id === generation;
+  async function follow(job, id, selected) {
+    while (alive(id) && job.state === "running") {
+      box.textContent = "Scan is running in the background…";
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (!alive(id)) return;
+      job = await api.watchlistOptionStatus(selected);
+    }
+    if (!alive(id)) return;
+    if (job.state === "done") showOpportunities(box, job, selected, false);
+    else box.textContent = job.error || "Run a scan to see results.";
+  }
+  async function refresh() {
+    const id = ++generation, selected = pid();
+    monitor.disabled = alertButton.disabled = true;
+    box.textContent = "Loading scanner status…";
+    try {
+      const job = await api.watchlistOptionStatus(selected);
+      if (!alive(id)) return;
+      monitor.checked = job.alerts_enabled;
+      watchlist.value = job.alert_watchlist_id ?? "";
+      hint.textContent = job.alerts_enabled && watchlist.selectedIndex === -1
+        ? "Saved watchlist was deleted; choose a new scope or turn alerts off." : "";
+      monitor.disabled = alertButton.disabled = false;
+      await follow(job, id, selected);
+    } catch (e) { if (alive(id)) box.textContent = e.message; }
+  }
+  portfolio.onchange = refresh;
+  alertButton.onclick = (e) => run(e.target, async () => {
+    if (watchlist.selectedIndex === -1 && monitor.checked) throw new Error("Select an alert scope first.");
+    const selected = pid();
+    await api.watchlistOptionAlerts(selected, monitor.checked, wid());
+    if (selected === pid()) hint.textContent = monitor.checked ? "Monitoring scope saved." : "Monitoring is off.";
   });
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    if (watchlist.selectedIndex === -1) return toast("Select a watchlist scope first.", "error");
+    const id = ++generation, selected = pid();
+    run(e.submitter, async () => {
+      try { const job = await api.watchlistOptionScan(selected, wid()); await follow(job, id, selected); }
+      catch (error) { if (alive(id)) box.textContent = error.message; }
+    });
+  };
+  await refresh();
+}
+
+async function loadSuggestions(root, symbol, pid = Number($("[name=portfolio]", root)?.value), contract = {}) {
+  if (!symbol || !pid) return toast("Enter a ticker and select a paper portfolio", "error");
+  if (!state.portfolios.some((p) => p.id === pid)) return toast("This paper portfolio no longer exists", "error");
+  const box = $("#opt-suggestions", root);
+  box.className = "card";
+  box.innerHTML = loading("Checking current portfolio capacity and quotes…");
+  try {
+    const result = await api.optionReview(symbol.toUpperCase(), pid, contract);
+    showOpportunities(box, result, pid, true);
+    box.insertAdjacentHTML("afterbegin", `<h3>${esc(symbol.toUpperCase())} · Portfolio review</h3>
+      <p class="muted">Check the chart, earnings date, assignment price and available collateral before placing an order. Each row is evaluated independently.</p>`);
+  } catch (e) { box.textContent = e.message; }
+}
+
+function order(r, side, btn, pid) {
+  if (!state.portfolios.length) return toast("Create a portfolio first", "error");
+  const m = modal("Confirm paper order", `<form class="grid">
+    <p>${esc(side)} ${esc(r.symbol)} ${fmt.expiry(r.expiry)} ${fmt.money(r.strike)} ${r.right === "P" ? "put" : "call"}.
+    Fill simulated from a usable quote. No order is sent to IBKR.</p>
+    <label>Portfolio <select name="portfolio" ${pid ? "disabled" : ""}>${portfolioChoices(pid)}</select></label>
+    <label>Contracts <input name="count" type="number" min="1" step="1" ${pid ? `max="${r.max_contracts}"` : ""} value="1" required></label>
+    <button class="primary">Place paper order</button>
+    <p role="status" class="neg"></p></form>`);
+  const form = $("form", m.el), status = $("[role=status]", m.el), submit = $("button.primary", form);
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    submit.disabled = true;
+    const n = form.elements.namedItem("count").valueAsNumber;
+    try {
+      const res = await api.optionOrder(Number(form.elements.namedItem("portfolio").value),
+        { symbol: r.symbol, expiry: r.expiry, strike: r.strike, right: r.right, side, contracts: n });
+      m.close();
+      toast(`Paper fill: ${side} ${n}× ${r.strike}${r.right} @ ${fmt.money(res.trade.price, 2)}`, "ok");
+    } catch (error) { status.textContent = error.message; }
+    finally { submit.disabled = false; }
+  };
 }

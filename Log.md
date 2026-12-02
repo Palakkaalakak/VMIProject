@@ -53,6 +53,13 @@ Related docs: `README.md` (overview, architecture, recipes), `docs/GROUND_RULES.
 
 ## Entries
 
+### 2026-12-02 — Paper cash contributions and watchlist options review
+
+- **Cash ledger:** Added effective-dated external contributions, cash-inclusive replay and exports, and flow-adjusted performance. Contributions expand equity-based sizing without inflating investment P&L; manual and plan-fixed dollars are unchanged, and later cash cannot fund an earlier recovery buy. Changes span `vmi/paper/`, `vmi/store.py`, the portfolio API and UI.
+- **Options:** Added workspace-scoped background scans for one or all watchlists and opt-in US-hours monitoring. The portfolio-aware screen checks entry targets, conservative bid yield, business/growth, price action, and uncommitted cash or shares. Preserved editable ticker presets. Blocking alerts and historical alert links open an exact-contract review, not an order. Scoped quote caching and one-contract refresh preserve stale display rows without using stale books for fills. Live paper fills protect reserved cash/shares and reject expired contracts.
+- **Archive:** Committed the original course as authenticated ciphertext only; the privately supplied key decrypted to the original recorded byte count and SHA-256. README includes recovery instructions.
+- **Verification:** 365 offline test cases passed (including five Node scripts), plus edited ES module syntax and `git diff --check`. New regressions cover contribution timing and returns, option gains, fixed sizing, collateral, scoped options scanning/review and alert deduplication. No live provider latency benchmark was run. The Chromium smoke test could not start because the sandbox lacks `libatk-1.0.so.0`.
+
 ### 2026-12-02 — Independent tranche cooldown, tidy names, and admin signup controls
 
 - **Paper trading:** Replaced cross-tranche gap staggering and permanent buy-level completion with a configurable weekday cooldown per support, using actual ledger fills. Applies to live, offline and explicit recovery and plan-matched one-click buys. Sizing still uses remaining allocation; removed the flat $25 minimum and round shares down. No change to one-shot sell levels. Added pause/resume without deleting a plan or silently catching up the paused interval on resume.

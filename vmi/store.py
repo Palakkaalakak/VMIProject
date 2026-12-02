@@ -92,6 +92,15 @@ class Trade(Base):
     portfolio: Mapped[Portfolio] = relationship(back_populates="trades")
 
 
+class CashDeposit(Base):
+    __tablename__ = "cash_deposits"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    portfolio_id: Mapped[int] = mapped_column(ForeignKey("portfolios.id"), index=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    amount: Mapped[float] = mapped_column(Float)
+    note: Mapped[str] = mapped_column(String(500), default="")
+
+
 class TradeAudit(Base):
     """Every admin change to the ledger, with the full before/after row, so nothing is ever silently rewritten."""
     __tablename__ = "trade_audit"
@@ -228,6 +237,7 @@ class Alert(Base):
     kind: Mapped[str] = mapped_column(String(30))       # buy_level | below_iv | parabolic | exit_rule
     message: Mapped[str] = mapped_column(Text)
     price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
     seen: Mapped[bool] = mapped_column(Boolean, default=False)
 
 

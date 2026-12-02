@@ -13,7 +13,7 @@ import json
 import logging
 import re
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime
 from io import StringIO
 from typing import Literal
 from urllib.parse import urlencode
@@ -33,7 +33,7 @@ from vmi.config import ROOT, get_settings
 from vmi.data import ib_fundamentals, market
 from vmi.data.ib import gateway
 from vmi.github_sync import GitHubError
-from vmi.options import scanner as option_scanner
+from vmi.options import opportunities, scanner as option_scanner
 from vmi.rules import RULES
 from vmi.workspaces import workspace
 
@@ -59,7 +59,8 @@ async def _watch_loop(accounts: Accounts):
     from vmi.watchlist import service as wl
 
     jobs = (("watchlist check", wl.check_all), ("tranche plans", autotrade.run),
-            ("daily marks", journal.record_all_if_due), ("option snapshots", _daily_option_snapshots))
+            ("daily marks", journal.record_all_if_due), ("option snapshots", _daily_option_snapshots),
+            ("options monitoring", opportunities.schedule))
     while True:
         for member in accounts.names():
             if not accounts.db(member).exists() or not (accounts.record(member) or {}).get("enabled"):
@@ -846,6 +847,24 @@ def pf_starting_cash(pid: int, body: StartingCash, request: Request):
     return ledger.correct_starting_cash(pid, body.amount, body.reason, body.allow_negative_cash)
 
 
+class DepositIn(BaseModel):
+    amount: float = Field(gt=0, le=1e12)
+    ts: datetime | None = None
+    note: str = Field(default="", max_length=500)
+
+
+@pr.get("/{pid}/deposits")
+def list_deposits(pid: int):
+    from vmi.paper import ledger
+    return ledger.deposits(pid)
+
+
+@pr.post("/{pid}/deposits", status_code=201)
+def record_deposit(pid: int, body: DepositIn):
+    from vmi.paper import ledger
+    return ledger.add_deposit(pid, body.amount, body.ts, body.note)
+
+
 @pr.get("/{pid}/ledger")
 def pf_ledger(pid: int):
     from vmi.paper import ledger
@@ -1367,6 +1386,61 @@ def alerts_check():
 
 # ======================================================================================== options
 orr = APIRouter(prefix="/api/options", tags=["options"], route_class=SafeRoute)
+
+
+class WatchlistOptionScan(BaseModel):
+    watchlist_id: int | None = Field(default=None, gt=0)
+
+
+class WatchlistOptionAlerts(WatchlistOptionScan):
+    enabled: bool
+
+
+@orr.post("/watchlist-scan/{pid}", status_code=202)
+def opt_watchlist_scan(pid: int, req: WatchlistOptionScan):
+    try:
+        return opportunities.start(pid, req.watchlist_id)
+    except ValueError as exc:
+        raise HTTPException(404 if "not found" in str(exc).lower() else 409, str(exc)) from exc
+
+
+@orr.get("/watchlist-scan/{pid}")
+def opt_watchlist_status(pid: int):
+    try:
+        return opportunities.status(pid)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@orr.put("/watchlist-scan/{pid}/alerts")
+def opt_watchlist_alerts(pid: int, req: WatchlistOptionAlerts):
+    try:
+        return opportunities.set_alerts(pid, req.enabled, req.watchlist_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@orr.get("/{symbol}/review")
+def opt_review(symbol: str, portfolio_id: int = Query(gt=0), watchlist_id: int | None = Query(None, gt=0),
+               expiry: str | None = Query(None, pattern=r"^\d{8}$"),
+               strategy: Literal["CSP", "CC"] | None = None,
+               strike: float | None = Query(None, gt=0, lt=1e7)):
+    symbol = symbol.upper()
+    if not re.fullmatch(r"[A-Z0-9][A-Z0-9.\-]{0,14}", symbol):
+        raise HTTPException(422, "Enter a valid ticker symbol.")
+    contract = None
+    if any(v is not None for v in (expiry, strategy, strike)):
+        if not all(v is not None for v in (expiry, strategy, strike)):
+            raise HTTPException(422, "Expiry, strategy and strike are required together.")
+        try:
+            datetime.strptime(expiry, "%Y%m%d")
+        except ValueError as exc:
+            raise HTTPException(422, "Enter a valid contract expiry.") from exc
+        contract = {"expiry": expiry, "strategy": strategy, "strike": strike}
+    try:
+        return opportunities.scan(portfolio_id, watchlist_id, symbol=symbol, contract=contract)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @orr.get("/presets")

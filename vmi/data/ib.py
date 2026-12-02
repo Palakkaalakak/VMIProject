@@ -265,7 +265,8 @@ class IBGateway:
         async def run():
             c = await self._stock(symbol)
             params = await self.ib.reqSecDefOptParamsAsync(c.symbol, "", c.secType, c.conId)
-            smart = [p for p in params if p.exchange == "SMART"] or params
+            standard = [p for p in params if p.multiplier == "100"]
+            smart = [p for p in standard if p.exchange == "SMART"] or standard
             if not smart:
                 return {"expirations": [], "strikes": [], "trading_class": "", "multiplier": "100"}
             # choose the trading class with the most expirations (standard monthly+weekly)
@@ -281,17 +282,17 @@ class IBGateway:
 
             und = await self._stock(symbol)
             ut = self._subscribe(und)
-            contracts = [Option(und.symbol, expiry, k, r, "SMART", currency="USD")
+            contracts = [Option(und.symbol, expiry, k, r, "SMART", multiplier="100", currency="USD")
                          for k in strikes for r in rights]
             qualified = []
             # qualify in batches (pacing-friendly)
             for i in range(0, len(contracts), 50):
                 q = await self.ib.qualifyContractsAsync(*contracts[i:i + 50])
-                qualified.extend([x for x in q if x and getattr(x, "conId", 0)])
+                qualified.extend([x for x in q if x and getattr(x, "conId", 0) and x.multiplier == "100"])
             tickers = [self._subscribe(c, "100,101,106") for c in qualified]
             end = time.time() + wait
             while time.time() < end:
-                ready = sum(1 for t in tickers if _clean(t.bid) is not None or _clean(t.last) is not None)
+                ready = sum(1 for t in tickers if (_clean(t.bid) or 0) > 0 and (_clean(t.ask) or 0) > 0)
                 if tickers and ready >= 0.9 * len(tickers):
                     break
                 await asyncio.sleep(0.2)

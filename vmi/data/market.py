@@ -31,7 +31,7 @@ def history(symbol: str, period: str = "10y", interval: str = "1d", *, force: bo
         gw = gateway()
         if gw.connected and interval == "1d":
             try:
-                dur = {"10y": "10 Y", "5y": "5 Y", "2y": "2 Y", "1y": "1 Y"}.get(period, "10 Y")
+                dur = {"10y": "10 Y", "5y": "5 Y", "2y": "2 Y", "1y": "1 Y", "3mo": "3 M"}.get(period, "10 Y")
                 rows = gw.history(symbol, dur, "1 day")
                 if rows:
                     return rows
