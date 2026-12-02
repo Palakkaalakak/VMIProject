@@ -657,6 +657,10 @@ def touches_stats():
 pr = APIRouter(prefix="/api/portfolios", tags=["paper trading"], route_class=SafeRoute)
 
 
+class RenameIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
 class PortfolioIn(BaseModel):
     name: str
     style: str = "balanced"
@@ -720,6 +724,14 @@ def get_portfolio(pid: int):
     return engine.summary(pid)
 
 
+@pr.patch("/{pid}")
+def rename_portfolio(pid: int, body: RenameIn):
+    row = store.rename_owned(store.Portfolio, pid, body.name)
+    if row is None:
+        raise HTTPException(404, "Portfolio not found")
+    return row
+
+
 @pr.delete("/{pid}")
 def delete_portfolio(pid: int):
     from vmi.paper import engine
@@ -748,14 +760,12 @@ def portfolio_trades(pid: int):
 @pr.post("/{pid}/orders/stock")
 def stock_order(pid: int, body: StockOrder):
     from vmi.paper import engine
-    qty, dollars = body.qty, body.dollars
+    journal = {"tags": body.tags, "thesis": body.thesis, "source": "manual", "entry_type": body.entry_type}
     if body.tranche and body.side.upper() == "BUY":
-        plan = engine.size_for(pid, body.symbol, body.multiplier)
-        if plan["remaining_value"] <= 0:
-            raise ValueError(plan["warning"] or "full allocation reached")
-        dollars, qty = min(plan["tranche_value"], plan["remaining_value"]), None
-    return engine.trade_stock(pid, body.symbol, body.side, qty, dollars, body.note, fees=body.fees,
-                              journal={"tags": body.tags, "thesis": body.thesis, "source": "manual", "entry_type": body.entry_type})
+        from vmi.paper import autotrade
+        return autotrade.buy_manual_tranche(pid, body.symbol, body.multiplier, body.note, body.fees, journal)
+    return engine.trade_stock(pid, body.symbol, body.side, body.qty, body.dollars, body.note,
+                              fees=body.fees, journal=journal)
 
 
 @pr.post("/{pid}/orders/option")
@@ -1235,6 +1245,14 @@ def wl_create(body: WatchlistIn):
 def wl_get(wid: int):
     from vmi.watchlist import service
     return service.get(wid)
+
+
+@wr.patch("/{wid}")
+def rename_watchlist(wid: int, body: RenameIn):
+    row = store.rename_owned(store.Watchlist, wid, body.name)
+    if row is None:
+        raise HTTPException(404, "Watchlist not found")
+    return row
 
 
 @wr.delete("/{wid}")

@@ -1,7 +1,7 @@
 // Watchlists: tracked tickers with intrinsic value + support (buy) levels, distance to next level,
 // import (Adam's TICKER|s1,s2|IV format, CSV with header, TradingView lists), auto-fill from the analysis.
 import { api } from "../api.js";
-import { $, esc, fmt, badge, loading, modal, run, table, toast, signClass } from "../ui.js";
+import { $, esc, fmt, badge, loading, modal, run, table, toast, signClass, renameDialog } from "../ui.js";
 import { METRIC_COLS, loadCols, saveCols, metricColumns, legendHtml } from "./watchlist_cols.js";
 
 export async function render(root, params = {}) {
@@ -10,7 +10,7 @@ export async function render(root, params = {}) {
   const sel = params.id ? +params.id : lists[0]?.id;
   root.innerHTML = `
     <section class="card">
-      <div class="tabs">${lists.map((w) => `<a class="tab ${w.id === sel ? "active" : ""}" href="#/watchlists/${w.id}">${esc(w.name)} <span class="muted">${w.count}</span>${w.review_count ? ` <span class="badge" title="stocks in the review queue">${w.review_count} to review</span>` : ""}</a>`).join("")}
+      <div class="tabs">${lists.map((w) => `<a class="tab ${w.id === sel ? "active" : ""}" href="#/watchlists/${w.id}"><span data-wl-name="${w.id}">${esc(w.name)}</span> <span class="muted">${w.count}</span>${w.review_count ? ` <span class="badge" title="stocks in the review queue">${w.review_count} to review</span>` : ""}</a>`).join("")}
         <button id="wl-new" class="secondary">+ New</button></div>
     </section>
     <div id="wl-detail">${sel ? "" : `<div class="card muted">Create a watchlist to start tracking stocks.</div>`}</div>`;
@@ -40,6 +40,7 @@ async function detail(box, id) {
         <button type="button" id="wl-scan" class="secondary">Run VMI scan on list</button>
         <button type="button" id="wl-stats" class="secondary">Watchlist stats</button>
         <button type="button" id="wl-cols" class="secondary" title="Choose extra metric columns for this list">Columns</button>
+        <button type="button" id="wl-rename" class="secondary">Rename list</button>
         <button type="button" id="wl-del" class="danger">Delete list</button>
       </form>
     </section>
@@ -118,6 +119,12 @@ async function detail(box, id) {
   });
   $("#wl-check", box).addEventListener("click", (e) => run(e.target, async () => { const r = await api.checkAlerts(); toast(`Checked — ${Array.isArray(r) ? r.length : 0} new alert(s)`, "ok"); refresh(); }));
   $("#wl-scan", box).addEventListener("click", (e) => run(e.target, async () => { await api.scanWatchlist(id); location.hash = "#/scanner"; }));
+  $("#wl-rename", box).onclick = () => renameDialog("watchlist", w.name, (name) => api.renameWatchlist(id, name), ({ name }) => {
+    w.name = name;
+    const tab = $(`[data-wl-name="${id}"]`, box.parentElement);
+    if (tab) tab.textContent = name;
+    toast("Watchlist renamed", "ok");
+  });
   $("#wl-del", box).addEventListener("click", (e) => confirm(`Delete ${w.name}?`) && run(e.target, async () => { await api.deleteWatchlist(id); location.hash = "#/watchlists"; }));
 }
 

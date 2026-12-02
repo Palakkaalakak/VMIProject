@@ -1,6 +1,6 @@
 // Paper portfolios: summaries, positions (marked to market), trade log, create / reset / delete.
 import { api } from "../api.js";
-import { $, esc, fmt, loading, run, table, toast, signClass, answerMarkdown } from "../ui.js";
+import { $, esc, fmt, loading, run, table, toast, signClass, answerMarkdown, renameDialog } from "../ui.js";
 import { refreshPortfolios, state } from "../state.js";
 import { pieChart, bindChartTips } from "../charts.js";
 import { mountHistoryChart, stockChartColor } from "../chart_view.js";
@@ -15,7 +15,7 @@ export async function render(root, params = {}) {
   root.innerHTML = `
     <section class="card">
       <div class="tabs" id="pf-tabs">${state.portfolios.map((p) => `
-        <a href="#/portfolios/${p.id}" class="tab ${p.id === sel ? "active" : ""}">${esc(p.name)}
+        <a href="#/portfolios/${p.id}" class="tab ${p.id === sel ? "active" : ""}"><span data-pf-name="${p.id}">${esc(p.name)}</span>
           <span data-pf-badge="${p.id}" title="Loading unrealised return">…</span></a>`).join("")}
         <button id="pf-new" class="secondary">+ New</button></div>
     </section>
@@ -85,6 +85,7 @@ async function detail(box, id) {
         <a class="button" href="#/review/${id}">Review &amp; what-ifs</a> <a class="button" href="#/optionbook/${id}">Option book</a>
         <button type="button" id="pf-history-jump" class="secondary">History &amp; charts</button>
         <button type="button" id="pf-pre" class="secondary" title="Value the portfolio as if the market opened at the current pre-market prices. Needs IBKR connected.">View with pre-market levels</button>
+        <button type="button" id="pf-rename" class="secondary">Rename portfolio</button>
         <button id="pf-reset" class="secondary">Reset</button>
         <button id="pf-delete" class="danger">Delete</button>
       </div>
@@ -116,6 +117,14 @@ async function detail(box, id) {
         <table class="compact"><thead><tr><th>Position</th><th>Qty</th><th>Previous close</th><th>Extended price</th><th>Source</th><th>Move</th><th>Value</th><th>Value change</th><th>Weight</th></tr></thead><tbody>${v.positions.map((r) => `<tr><td>${esc(r.sec_type === "OPT" ? r.key : r.symbol)}</td><td class="num">${fmt.num(r.qty, 4)}</td><td class="num">${fmt.money(r.prev_close)}</td><td class="num">${r.pre_price ? fmt.money(r.pre_price) : "—"}</td><td class="small">${esc(r.source || (r.sec_type === "OPT" ? "current mark" : "neither"))}</td><td class="num ${signClass(r.move)}">${r.move == null ? "—" : fmt.pct(r.move, 2)}</td><td class="num">${fmt.money(r.value)}</td><td class="num ${signClass(r.value_change)}">${fmt.money(r.value_change)}</td><td class="num">${fmt.pct(r.weight)}</td></tr>`).join("")}</tbody></table>`;
     } catch (err) { out.innerHTML = `<p class="small neg">${esc(err.message)}</p>`; }
     btn.disabled = false;
+  });
+  $("#pf-rename", box).onclick = () => renameDialog("portfolio", p.name, (name) => api.renamePortfolio(id, name), ({ name }) => {
+    p.name = name;
+    const tab = $(`[data-pf-name="${id}"]`, box.parentElement);
+    if (tab) tab.textContent = name;
+    const cached = state.portfolios.find((row) => row.id === id);
+    if (cached) cached.name = name;
+    toast("Portfolio renamed", "ok");
   });
   $("#pf-reset", box).addEventListener("click", (e) => confirm(`Reset ${p.name} to ${fmt.money(p.starting_cash, 0)}? All positions and trades are deleted.`) &&
     run(e.target, async () => { await api.resetPortfolio(id); detail(box, id); }));

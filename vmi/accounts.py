@@ -24,6 +24,7 @@ from vmi.github_sync import FundamentalSync, GitHub, GitHubError, WriteConflict,
 
 log = logging.getLogger(__name__)
 ADMIN = "admin"
+SIGNUP_ENTRY = "setup/signup.fernet"
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{2,31}")
 SESSION_SECONDS = 12 * 3600
 
@@ -47,6 +48,10 @@ def secret_equal(first: str, second: str) -> bool:
 
 def verify_password(encoded: str, password: str) -> bool:
     return secret_equal(encoded, password_hash(password, encoded.split(":", 1)[0]))
+
+
+class RegistrationClosed(ValueError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -185,11 +190,35 @@ class Accounts:
         self._save(name, record)
         return record
 
+    def signup_enabled(self) -> bool:
+        with self.lock:
+            if not self.config.signup_enabled:
+                return False
+            if not self.connection:
+                return True
+            saved = self.connection.github.entry(SIGNUP_ENTRY)
+            if not saved:
+                return True
+            value = unprotect(self.connection.cipher, saved[0]).get("enabled")
+            if type(value) is not bool:
+                raise RuntimeError("The shared registration setting is invalid.")
+            return value
+
+    def set_signup_enabled(self, enabled: bool) -> bool:
+        with self.lock:
+            connection = self._require_connection()
+            saved = connection.github.entry(SIGNUP_ENTRY)
+            connection.github.write(SIGNUP_ENTRY, protect(connection.cipher, {"enabled": enabled}),
+                                    saved[1] if saved else None)
+            return enabled and self.config.signup_enabled
+
     def register(self, name: str, password: str):
         if name == ADMIN:
             raise ValueError("That username is reserved")
         self.validate_password(password)
         with self.lock:
+            if not self.signup_enabled():
+                raise RegistrationClosed("New account registration is closed.")
             existing, _ = self._identity(name)
             if existing:
                 raise ValueError("That username already exists")

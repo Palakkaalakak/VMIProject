@@ -15,6 +15,7 @@ from typing import Any
 
 from sqlalchemy import (JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint,
                         create_engine, select)
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 from vmi.config import get_settings
@@ -418,3 +419,20 @@ def to_dict(obj: Any) -> dict:
         v = getattr(obj, c.name)
         out[c.name] = v.isoformat() if isinstance(v, datetime) else v
     return out
+
+
+def rename_owned(model: type[Portfolio] | type[Watchlist], row_id: int, name: str) -> dict | None:
+    """Update a display name in the current workspace without changing its ID or relationships."""
+    name = name.strip()
+    if not 1 <= len(name) <= 80:
+        raise ValueError("Enter a name from 1 to 80 characters")
+    with session() as s:
+        row = s.get(model, row_id)
+        if row is None:
+            return None
+        row.name = name
+        try:
+            s.commit()
+        except IntegrityError as exc:
+            raise ValueError("That name is already in use") from exc
+        return to_dict(row)

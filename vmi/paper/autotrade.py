@@ -11,17 +11,11 @@ Per stock (store.TranchePlan): buy levels [{price, fraction}], sell levels [{pri
 value, require_below_iv, allocation override ($), category multiplier, auto override.
 
 run()  one pass over every active plan: backfill since the plan's last check (completed daily bars), then live prices.
-Each level fires once; every decision is written to the plan's history and raised as an alert.
-
-Gap rule (owner, 2026-11-11): when one price check finds SEVERAL unfilled buy levels already reached (a gap down through
-tranches 1-3), only the highest is filled now; the others are "scheduled" `gap_stagger_days` trading days apart, a buffer
-in case the price keeps falling (a lower level reached meanwhile fills on its own). When a scheduled tranche falls due it
-is released to the normal check: it fills if the price is still at/below its level and below IV, otherwise it waits.
-Alert-only plans follow the same schedule (only the alert, not the fill, is staggered).
+Buy levels can repeat while the allocation has room; only buys at the same level start its cooldown.
+Sell levels still fire once. Every fill is written to the plan history and raised as an alert.
 
 backdate()  the "Run backdater now" button: first creates / fills missing plans from the linked watchlist's supports, then
-walks ONE timeline over all plans, oldest day first: sells, then buys in the order the supports were hit. No gap
-staggering there. A rejected buy (cash, IV, ledger, minimum order) leaves the level open and is reported.
+walks ONE timeline over all plans, oldest day first: sells, then buys in the order the supports were hit. A rejected buy (cash, IV, ledger, minimum order) leaves the level open and is reported.
 """
 from __future__ import annotations
 
@@ -47,9 +41,8 @@ DEFAULTS: dict[str, Any] = {"sizing_mode": None, "watchlist_id": None, "manual_a
                             "tranches": RULES.portfolio.tranches, "dynamic_tranches": RULES.portfolio.dynamic_tranches, "auto_trade": False, "market_hours_only": True,
                             "backfill": True, "fill_tolerance": 0.0, "alert_tolerance": RULES.technical.near_level_pct,
                             "max_backfill_days": 120,
-                            "gap_stagger_days": 3}   # price through several unfilled levels: 1 now, the rest this many trading days apart (0 = all at once)
+                            "tranche_cooldown_days": 3}
 SIZING_MODES = ("watchlist", "target", "manual")
-MIN_ORDER = 25.0          # $: smaller remaining amounts are skipped, not bought
 OPEN = ("pending", "alerted", "scheduled")
 _HISTORY_WORKERS = 8     # bound concurrent requests to IB / Yahoo
 _LOCK = threading.RLock()  # the background minute loop and the manual run / backdater never overlap
@@ -65,7 +58,9 @@ def settings(pid: int) -> dict:
         p = s.get(store.Portfolio, pid)
         if not p:
             raise PlanError("portfolio not found")
-        out = {**DEFAULTS, **(p.settings or {}), "target_positions": p.target_positions or RULES.portfolio.default_target_stocks}
+        saved = p.settings or {}
+        out = {**DEFAULTS, **saved, "target_positions": p.target_positions or RULES.portfolio.default_target_stocks}
+        out["tranche_cooldown_days"] = saved.get("tranche_cooldown_days", saved.get("gap_stagger_days", 3))
     if not out["sizing_mode"]:
         out["sizing_mode"] = "watchlist" if out.get("watchlist_id") else "target"
     return out
@@ -74,6 +69,12 @@ def settings(pid: int) -> dict:
 def update_settings(pid: int, changes: dict) -> dict:
     changes = dict(changes)
     target = changes.pop("target_positions", None)
+    if "gap_stagger_days" in changes:  # older clients
+        changes.setdefault("tranche_cooldown_days", changes.pop("gap_stagger_days"))
+    if "tranche_cooldown_days" in changes:
+        days = changes["tranche_cooldown_days"]
+        if type(days) is not int or not 0 <= days <= 30:
+            raise PlanError("same-tranche cooldown must be a whole number from 0 to 30")
     if target is not None and (type(target) is not int or target <= 0):
         raise PlanError("target positions must be a positive whole number")
     bad = set(changes) - set(DEFAULTS)
@@ -193,6 +194,8 @@ def _write_plan(s, plan, pid: int, symbol: str, fields: dict) -> store.TranchePl
                     level.update({name: old[name] for name in ("status", "trade_id", "filled_at", "fill_price", "note", "fill_after") if name in old})
         setattr(plan, k, v)
     plan.updated_at = datetime.now(timezone.utc)
+    if before and before.get("status") == "paused" and plan.status == "active":
+        plan.last_checked = plan.updated_at  # do not automatically replay the paused interval
     _log(plan, "created" if new else "updated", changes=fields, before=before)
     return plan
 
@@ -263,7 +266,7 @@ def plans_from_watchlist(pid: int, wid: int, overwrite: bool = False, *, auto_su
 def match_manual_fill(pid: int, trade_id: int) -> str | None:
     """An order entered by hand (admin/manual) at a plan's level counts as that level's fill, so automation does not
     buy it a second time: match the nearest level at or above the fill price without spilling into other levels."""
-    with store.session() as s:
+    with _LOCK, store.session() as s:
         t = s.get(store.Trade, trade_id)
         if t is None or t.portfolio_id != pid or t.sec_type != "STK" or t.side != "BUY":
             return None
@@ -273,11 +276,11 @@ def match_manual_fill(pid: int, trade_id: int) -> str | None:
         if plan is None:
             return None
         levels = [dict(l) for l in plan.buy_levels or []]
-        cands = [(l["price"], i) for i, l in enumerate(levels) if l["price"] >= t.price * (1 - 1e-9)]
-        if not cands:
+        i = _buy_level_index(levels, t)
+        if i is None:
             return None
-        price, i = min(cands)
-        if levels[i]["status"] not in OPEN:
+        price = levels[i]["price"]
+        if levels[i].get("filled_at") and ledger._ts(t.ts) < ledger._ts(levels[i]["filled_at"]):
             return None
         levels[i].update(status="filled", trade_id=trade_id, filled_at=ledger._ts(t.ts), fill_price=t.price,
                          note=f"matched to {t.source} order #{trade_id}")
@@ -370,19 +373,25 @@ def _buy_amount(pid: int, plan, lvl: dict, px: float, equity: float, cfg: dict, 
     have = held_qty * px
     remaining = alloc["full"] - have
     amount = min(alloc["full"] * lvl["fraction"], remaining)
-    why = ""
-    if remaining <= MIN_ORDER:
-        why = f"full allocation reached (${have:,.0f} of ${alloc['full']:,.0f})"
-    elif current is not None:
+    if remaining <= 0:
+        return 0.0, alloc, f"full allocation reached (${have:,.0f} of ${alloc['full']:,.0f})"
+    if current is not None:
         qty, mark = current
         # Limit newly bought shares at today's mark, not at the cheaper historical price.
         current_have = qty * mark
+        if current_have >= alloc["full"]:
+            return 0.0, alloc, f"no room in current allocation (${current_have:,.0f} of ${alloc['full']:,.0f})"
         amount = min(amount, (alloc["full"] - current_have) / mark * px)
-        if amount < MIN_ORDER:
-            why = f"insufficient room in current allocation (${current_have:,.0f} of ${alloc['full']:,.0f})"
-    if not why and amount < MIN_ORDER:
-        why = f"order below ${MIN_ORDER:.0f}"
-    return amount, alloc, why
+    return amount, alloc, "" if amount > 0 else "tranche has no allocation"
+
+
+def _buy_quantity(amount: float, fill_price: float) -> float:
+    """Never round a fill up past the allocation; $25 is not a minimum for a paper tranche."""
+    if fill_price > 0:
+        qty = math.floor(amount / fill_price * 10_000) / 10_000
+        if qty > 0:
+            return qty
+    raise PlanError("Remaining allocation is too small for 0.0001 share")
 
 
 def _backfill_execution(symbol: str, side: str, day: date, open_px: float,
@@ -403,11 +412,7 @@ def _fill_backfill(pid: int, plan, idx: int, side: str, bar_day: date, open_px: 
     """Back-dated fill through the ledger at the level (or the open if it gapped through), plus normal slippage."""
     f, when, gap, debuff = execution or _backfill_execution(plan.symbol, side, bar_day, open_px, trigger)
     ref = f.mid
-    qty = amount_or_qty if is_qty else round(amount_or_qty / f.price, 4)
-    if recovery:
-        qty = math.floor(amount_or_qty / f.price * 10_000) / 10_000
-    if recovery and qty * f.price < MIN_ORDER:
-        raise ledger.LedgerError(f"order below ${MIN_ORDER:.0f} after rounding")
+    qty = amount_or_qty if is_qty else _buy_quantity(amount_or_qty, f.price)
     note = (f"auto-backfill: {'gapped through' if gap else 'touched'} {trigger:.2f} on {bar_day} while offline "
             f"(daily bar; intraday time unknown, {'open' if gap else 'level'} used, filled {debuff:.2f}/share worse for realism)")
     ctx = _plan_ctx(plan, idx, "buy" if side == "BUY" else "sell", alloc, "backfill",
@@ -444,12 +449,18 @@ def run(pid: int | None = None, *, quote_fn: Callable | None = None, history_fn:
     return events
 
 
+def _runnable_plans():
+    # Older versions marked buy plans done once each support filled. Their buy levels can repeat now.
+    return select(store.TranchePlan).where(store.TranchePlan.status.in_(("active", "done")))
+
+
 def _active_plans(pid: int | None) -> list[int]:
     with store.session() as s:
-        q = select(store.TranchePlan).where(store.TranchePlan.status == "active")
+        q = _runnable_plans()
         if pid is not None:
             q = q.where(store.TranchePlan.portfolio_id == pid)
-        return [p.id for p in s.scalars(q.order_by(store.TranchePlan.portfolio_id, store.TranchePlan.symbol))]
+        return [p.id for p in s.scalars(q.order_by(store.TranchePlan.portfolio_id, store.TranchePlan.symbol))
+                if p.status == "active" or p.buy_levels]
 
 
 # --------------------------------------------------------------------------------------------- backdater
@@ -511,79 +522,55 @@ def _reason(out: dict, sym: str, text: str) -> None:
         got.append(text)
 
 
-def _match_trades(plan: store.TranchePlan, trades: list[store.Trade], *, preserve_closed: bool = False) -> None:
-    """Buys already in the ledger (since the position was last flat) count as their level's fill."""
+def _match_trades(plan: store.TranchePlan, trades: list[store.Trade]) -> None:
+    """Show the most recent matching ledger buy on each level; status does not gate repeat buys."""
     levels = [dict(l) for l in plan.buy_levels or []]
-    trades = sorted(trades, key=lambda t: (ledger._ts(t.ts), t.id))
-    held, buys, tagged = 0.0, [], []
-    for t in trades:
-        held += t.qty if t.side == "BUY" else -t.qty
-        if t.side == "BUY" and (t.kind or "fill") == "fill":
-            buys.append(t)
-            if preserve_closed and ((t.context or {}).get("plan") or {}).get("plan_id") == plan.id:
-                tagged.append(t)
-        if held <= 1e-6:
-            buys = []
-    linked = {l.get("trade_id") for l in levels}
-    changed = False
-    for t in {t.id: t for t in tagged + buys}.values():
-        if t.id in linked:
+    matched = set()
+    for trade in sorted(trades, key=lambda t: (ledger._ts(t.ts), t.id), reverse=True):
+        if trade.side != "BUY" or (trade.kind or "fill") != "fill":
             continue
-        ref = None
-        try:                      # an automatic fill remembers the level it was for (its price includes slippage)
-            ctx = t.context["plan"]
-            ref = ctx["levels"][ctx["level"]]["price"] if ctx["side"] == "buy" else None
-        except (KeyError, IndexError, TypeError):
-            pass
-        cands = [(l["price"], i) for i, l in enumerate(levels) if (preserve_closed or l["status"] in OPEN) and (
-            abs(l["price"] - ref) <= ref * 0.005 if ref else l["price"] >= t.price * 0.99)]
-        if cands:
-            price, i = min(cands, key=lambda c: abs(c[0] - ref) if ref else c[0])
-            if levels[i]["status"] not in OPEN:
-                continue  # several buys at one support must not consume an unrelated level
-            levels[i].update(status="filled", trade_id=t.id, filled_at=ledger._ts(t.ts), fill_price=t.price,
-                             note=f"matched to {t.source} order #{t.id}")
-            _log(plan, "matched_order", trade_id=t.id, level=price)
-            changed = True
-    if changed:
+        i = _buy_level_index(levels, trade)
+        if i is None or i in matched:
+            continue
+        matched.add(i)
+        level = levels[i]
+        if level.get("trade_id") != trade.id:
+            level.update(status="filled", trade_id=trade.id, filled_at=ledger._ts(trade.ts), fill_price=trade.price,
+                         note=f"matched to {trade.source} order #{trade.id}")
+            level.pop("fill_after", None)
+    if levels != plan.buy_levels:
         plan.buy_levels = levels
 
 
 class _BackdateHoldings:
-    """Index ledger quantities and exits per symbol; the ledger still validates every proposed fill."""
+    """Index ledger quantities per symbol; the ledger still validates every proposed fill."""
 
     def __init__(self, pid: int):
         self.pid = pid
-        self._timelines: dict[str, tuple[list[str], list[float], list[str]]] = {}
+        self._timelines: dict[str, tuple[list[str], list[float]]] = {}
 
     def invalidate(self, symbol: str) -> None:
         self._timelines.pop(symbol, None)
 
-    def _timeline(self, symbol: str) -> tuple[list[str], list[float], list[str]]:
+    def _timeline(self, symbol: str) -> tuple[list[str], list[float]]:
         if symbol not in self._timelines:
             t = store.Trade
             with store.session() as s:
                 rows = [(ledger._ts(ts), tid, side, qty) for ts, tid, side, qty in s.execute(
                     select(t.ts, t.id, t.side, t.qty).where(t.portfolio_id == self.pid, t.key == symbol))]
-            dates, quantities, exits, qty = [], [0.0], [], 0.0
+            dates, quantities, qty = [], [0.0], 0.0
             for ts, _, side, size in sorted(rows):
                 side = side.upper()
                 if side in ("BUY", "SELL") and size > 0:
                     qty = round(qty + (size if side == "BUY" else -size), 6)
                     dates.append(ts)
-                    if quantities[-1] > ledger.EPS and qty <= ledger.EPS:
-                        exits.append(ts)
                     quantities.append(qty)
-            self._timelines[symbol] = dates, quantities, exits
+            self._timelines[symbol] = dates, quantities
         return self._timelines[symbol]
 
     def at(self, symbol: str, cutoff: str) -> float:
-        dates, quantities, _ = self._timeline(symbol)
+        dates, quantities = self._timeline(symbol)
         return quantities[bisect_right(dates, cutoff)]
-
-    def exited_since(self, symbol: str, cutoff: str, now: str) -> bool:
-        _, _, exits = self._timeline(symbol)
-        return bisect_right(exits, now) > bisect_right(exits, cutoff)
 
 
 def _backdate_bars(history_fn: Callable, symbol: str, start: date, today: date) -> tuple[dict, str | None]:
@@ -629,10 +616,9 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
     recovery = mode != "full"
     now_ts = ledger._ts(now)
     states: list[dict] = []
-    checked: dict[int, bool] = {}  # plan id → finished?
     with store.session() as s:
-        plans = list(s.scalars(select(store.TranchePlan).where(store.TranchePlan.portfolio_id == pid,
-                             store.TranchePlan.status == "active").order_by(store.TranchePlan.symbol)))
+        plans = [p for p in s.scalars(_runnable_plans().where(store.TranchePlan.portfolio_id == pid)
+                                     .order_by(store.TranchePlan.symbol)) if p.status == "active" or p.buy_levels]
         if mode != "full":
             plans = [p for p in plans if p.buy_levels and (cfg["auto_trade"] if p.auto is None else p.auto)]
         if not plans:
@@ -646,11 +632,10 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
             equity = _equity(pid)
             positions = {}
         # Match existing buys once, before deciding which symbols need a price history.
-        matchable = [p.symbol for p in plans if any(l["status"] in OPEN for l in p.buy_levels or [])]
+        matchable = [p.symbol for p in plans if p.buy_levels]
         trades_by_symbol: dict[str, list[store.Trade]] = defaultdict(list)
         if matchable:
-            for t in s.scalars(select(store.Trade).where(store.Trade.portfolio_id == pid,
-                               store.Trade.sec_type == "STK", store.Trade.symbol.in_(matchable))):
+            for t in s.scalars(_stock_trades(pid, matchable)):
                 trades_by_symbol[t.symbol].append(t)
         for plan in plans:
             out["plans_checked"] += 1
@@ -659,13 +644,17 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
                 _reason(out, plan.symbol, "plan has no levels (no supports in the watchlist, or none set)")
                 continue
             if plan.symbol in trades_by_symbol:
-                _match_trades(plan, trades_by_symbol[plan.symbol], preserve_closed=mode != "full")
+                _match_trades(plan, trades_by_symbol[plan.symbol])
                 buys = plan.buy_levels
-            if not any(l["status"] in OPEN for l in buys + (sells if mode == "full" else [])):
-                _reason(out, plan.symbol, "no open buy levels left (already filled or skipped)")
-                checked[plan.id] = bool(buys) and all(l["status"] in ("filled", "skipped") for l in buys + sells)
+            if not buys and (mode != "full" or not any(l["status"] in OPEN for l in sells)):
                 continue
-            states.append({"id": plan.id, "plan": plan, "sym": plan.symbol, "buys": [dict(l) for l in buys],
+            buys = [dict(l) for l in buys]
+            _clear_legacy_schedules(buys)
+            plan.buy_levels = buys
+            if buys and plan.status == "done":
+                plan.status = "active"
+            states.append({"id": plan.id, "plan": plan, "sym": plan.symbol, "buys": buys,
+                           "cooldown": _BuyCooldown(buys, trades_by_symbol[plan.symbol], cfg["tranche_cooldown_days"]),
                            "sells": [dict(l) for l in sells], "bars": {}, "fills": 0, "alloc": None})
         s.commit()
 
@@ -707,7 +696,8 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
             holdings.invalidate(sym)  # a trade may have committed before a later write failed
             raise
         holdings.invalidate(sym)
-        level.update(status="filled", trade_id=tid, filled_at=str(day), fill_price=ref)
+        if side == "SELL" or not level.get("filled_at") or str(level["filled_at"])[:10] <= str(day):
+            level.update(status="filled", trade_id=tid, filled_at=str(day), fill_price=ref)
         ev = {"symbol": sym, "event": f"backfill_{side.lower()}", "day": str(day), "trade_id": tid, "level": trigger, "px": ref}
         _save_levels(st, ev)
         st["fills"] += 1
@@ -738,16 +728,18 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
         hits = []   # daily bars cannot order intraday: gaps at the open first, then the smallest drop open -> level, then symbol
         for st, bar in today_states:
             for i, lvl in enumerate(st["buys"]):
-                if lvl["status"] not in OPEN or bar.low > lvl["price"]:
+                if bar.low > lvl["price"]:
                     continue
-                if recovery and lvl["status"] == "scheduled" and str(lvl.get("fill_after") or "") > str(day):
-                    _reason(out, st["sym"], f"level {lvl['price']:.2f}: scheduled for {lvl['fill_after']}")
+                if st["cooldown"].blocks(lvl["price"], day):
+                    _reason(out, st["sym"], f"level {lvl['price']:.2f}: same-tranche cooldown")
                     continue
                 op = float(bar.open)
                 gap = op <= lvl["price"]
                 hits.append(((not gap, 0.0 if gap else (op - lvl["price"]) / op, st["sym"], -lvl["price"]), st, bar, i, gap))
         for _, st, bar, i, gap in sorted(hits, key=lambda h: h[0]):
             lvl, plan, sym = st["buys"][i], st["plan"], st["sym"]
+            if st["cooldown"].blocks(lvl["price"], day):
+                continue
             ref = min(float(bar.open), lvl["price"])
             iv = plan.intrinsic_value
             try:
@@ -756,9 +748,6 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
                 if recovery:
                     execution = _backfill_execution(sym, "BUY", day, float(bar.open), lvl["price"])
                     sizing_price, when = execution[0].price, ledger._ts(execution[1])
-                    if holdings.exited_since(sym, when, now_ts):
-                        _reason(out, sym, f"level {lvl['price']:.2f}: position was closed after this touch")
-                        continue
                     held = max(held, holdings.at(sym, when))
                     current = holdings.at(sym, now_ts), st["mark"] or sizing_price
                 if plan.require_below_iv and iv and sizing_price >= iv:
@@ -772,8 +761,11 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
                     _reason(out, sym, f"level {lvl['price']:.2f}: {why}")
                     continue
                 fill(st, i, "BUY", day, bar, lvl["price"], amount, alloc, lvl, execution)
+                st["cooldown"].record(lvl["price"], day)
                 if gap and day == st["first_day"]:
                     out["filled_at_window_open"] += 1
+            except PlanError as exc:
+                _reason(out, sym, f"level {lvl['price']:.2f}: {exc}")
             except ledger.LedgerError as exc:
                 what = "no cash" if "cash goes negative" in str(exc) else f"ledger rejected: {exc}"[:200]
                 _reason(out, sym, f"level {lvl['price']:.2f}: {what}")
@@ -784,52 +776,108 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
         if not st["bars"]:
             continue
         if not st["fills"] and st["sym"] not in out["reasons"]:
-            open_buys = [l["price"] for l in st["buys"] if l["status"] in OPEN]
-            low = min(float(b.low) for b in st["bars"].values())
-            _reason(out, st["sym"], f"no open level touched (lowest price {low:.2f}, highest open level {max(open_buys):.2f})"
-                    if open_buys else "no open buy levels left (already filled or skipped)")
-        checked[st["id"]] = bool(st["buys"]) and all(l["status"] in ("filled", "skipped") for l in st["buys"] + st["sells"])
-    if checked and mode == "full":
+            levels = [l["price"] for l in st["buys"]]
+            if levels:
+                low = min(float(b.low) for b in st["bars"].values())
+                _reason(out, st["sym"], f"no buy level touched (lowest price {low:.2f}, highest level {max(levels):.2f})")
+    if states and mode == "full":
         with store.session() as s:
-            for plan in s.scalars(select(store.TranchePlan).where(store.TranchePlan.portfolio_id == pid,
-                                  store.TranchePlan.status == "active")):
-                if plan.id in checked:
-                    plan.last_checked = now
-                    if checked[plan.id]:
-                        plan.status = "done"
+            for st in states:
+                if st["bars"]:
+                    s.get(store.TranchePlan, st["id"]).last_checked = now
             s.commit()
 
     return complete
 
 
-def _stagger_days(day, n: int):
-    import numpy as np
-    return str(np.busday_offset(str(day), n, roll="forward"))
+def _buy_level_index(levels: list[dict], trade: store.Trade) -> int | None:
+    linked = next((i for i, lvl in enumerate(levels) if lvl.get("trade_id") == trade.id), None)
+    if linked is not None:
+        return linked
+    ctx = (trade.context or {}).get("plan") or {}
+    if ctx.get("side") == "buy":
+        try:
+            price = ctx["levels"][ctx["level"]]["price"]
+            return next((i for i, lvl in enumerate(levels) if lvl["price"] == price), None)
+        except (KeyError, IndexError, TypeError):
+            pass
+    return _nearest_buy_level(levels, (trade.mid or trade.price) * (1 - 1e-9))
 
 
-def _release_and_stagger(buys: list[dict], day, reached: Callable[[dict], bool], cfg: dict, auto: bool, sym: str,
-                         events: list[dict]) -> None:
-    """Gap rule. 1) scheduled tranches that fell due go back to pending; 2) of the pending levels reached right now keep
-    only the highest, schedule the rest `gap_stagger_days` trading days apart."""
-    n = int(cfg.get("gap_stagger_days") or 0)
-    if n <= 0:                      # alert-only plans are staggered too (owner 2026-11-25): one level alerts now, the rest on their dates
-        return
-    for l in buys:
-        if l["status"] == "scheduled" and str(l.get("fill_after") or "") <= str(day):
-            l.update(status="pending", note=f"{l.get('note', '')} released {day}".strip())
-    hit = sorted((i for i, l in enumerate(buys) if l["status"] in ("pending", "alerted") and reached(l)),
-                 key=lambda i: -buys[i]["price"])
-    if len(hit) < 2:
-        return
-    sched = []
-    for k, i in enumerate(hit[1:], start=1):
-        when = _stagger_days(day, n * k)
-        buys[i].update(status="scheduled", fill_after=when, note=f"gap through {len(hit)} levels on {day}: scheduled {when}")
-        sched.append((buys[i]["price"], when))
-    msg = (f"{sym} gapped through {len(hit)} unfilled tranches on {day}: tranche at {buys[hit[0]]['price']:g} now, then "
-           + ", ".join(f"{p:g} on {w}" for p, w in sched) + f" ({n} trading days apart, buffer in case it falls further).")
-    _alert(sym, "tranche_stagger", msg, buys[hit[0]]["price"])
-    events.append({"symbol": sym, "event": "gap_stagger", "day": str(day), "scheduled": sched})
+def _nearest_buy_level(levels: list[dict], price: float) -> int | None:
+    return min((i for i, lvl in enumerate(levels) if lvl["price"] >= price),
+               key=lambda i: levels[i]["price"], default=None)
+
+
+class _BuyCooldown:
+    def __init__(self, levels: list[dict], trades, days: int):
+        self.days = days
+        self.by_price: dict[float, set[date]] = defaultdict(set)
+        for trade in trades:
+            if trade.side == "BUY" and (trade.kind or "fill") == "fill":
+                idx = _buy_level_index(levels, trade)
+                if idx is not None:
+                    day = datetime.fromisoformat(ledger._ts(trade.ts)).astimezone(ET).date()
+                    self.record(levels[idx]["price"], day)
+
+    def record(self, price: float, day: date) -> None:
+        self.by_price[price].add(day)
+
+    def blocks(self, price: float, day: date) -> bool:
+        from numpy import busday_count
+
+        # Also protect later fills during recovery: inserting an order cannot violate their wait.
+        # Daily bars know only one touch per level/session, even with a zero-day cooldown.
+        return any(other == day or (abs((other - day).days) <= 2 * self.days + 2
+                                     and busday_count(min(other, day), max(other, day)) < self.days)
+                   for other in self.by_price[price])
+
+
+def _stock_trades(pid, symbols):
+    return select(store.Trade).where(store.Trade.portfolio_id == pid, store.Trade.sec_type == "STK",
+                                    store.Trade.symbol.in_(symbols))
+
+
+def _clear_legacy_schedules(levels: list[dict]) -> None:
+    for level in levels:
+        if level["status"] == "scheduled":
+            level.update(status="pending", note="")
+            level.pop("fill_after", None)
+
+
+def buy_manual_tranche(pid: int, symbol: str, multiplier: float, note: str, fees: float, journal: dict) -> dict:
+    """Size a one-click paper tranche; use the matching plan level's cooldown and allocation when defined."""
+    from vmi.paper import engine
+
+    sym = symbol.strip().upper()
+    with _LOCK:
+        now = datetime.now(timezone.utc)
+        q = engine._stock_quote(sym)
+        px = q.mid or q.last or q.close
+        with store.session() as s:
+            plan = s.scalar(_runnable_plans().where(store.TranchePlan.portfolio_id == pid, store.TranchePlan.symbol == sym))
+            levels = (plan.buy_levels or []) if plan else []
+            idx = _nearest_buy_level(levels, px)
+            if idx is not None:
+                cfg = settings(pid)
+                level = levels[idx]
+                cooldown = _BuyCooldown(levels, s.scalars(_stock_trades(pid, [sym])), cfg["tranche_cooldown_days"])
+                if cooldown.blocks(level["price"], now.astimezone(ET).date()):
+                    raise PlanError(f"Buy level ${level['price']:g} is on its same-tranche cooldown")
+                dollars, alloc, why = _buy_amount(pid, plan, level, px, _equity(pid), cfg, _held(pid, sym))
+                if why:
+                    raise PlanError(why)
+                journal = {**journal, "context": _plan_ctx(plan, idx, "buy", alloc, "manual tranche")}
+            else:
+                sizing = engine.size_for(pid, sym, multiplier, price=px)
+                if sizing["remaining_value"] <= 0:
+                    raise PlanError(sizing["warning"] or "full allocation reached")
+                dollars = min(sizing["tranche_value"], sizing["remaining_value"])
+        qty = _buy_quantity(dollars, fills.stock_fill("BUY", q).price)
+        result = engine.trade_stock(pid, sym, "BUY", qty=qty, note=note, quote=q, fees=fees, journal=journal, ts=now)
+        if idx is not None:
+            match_manual_fill(pid, result["trade"]["id"])
+        return result
 
 
 def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[dict]:
@@ -842,9 +890,18 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
         equity = _equity(pid)
         buys, sells = [dict(l) for l in plan.buy_levels or []], [dict(l) for l in plan.sell_levels or []]
         iv = plan.intrinsic_value
+        _clear_legacy_schedules(buys)
+        cooldown = _BuyCooldown(buys, s.scalars(_stock_trades(pid, [sym])) if buys else (), cfg["tranche_cooldown_days"])
+        if buys and plan.status == "done":
+            plan.status = "active"
 
         def done(lvl, status, **kw):
             lvl.update(status=status, **kw)
+
+        def skipped(lvl, why, px):
+            if lvl.get("note") != why:
+                _alert(sym, "tranche_skipped", f"{sym} buy level {lvl['price']:.2f}: {why}", px)
+                lvl.update(note=why)
 
         # ---- 1. backfill: completed regular-session daily bars since the last check
         last = plan.last_checked or plan.created_at or now
@@ -860,18 +917,17 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
                 bars = bars.copy()
                 bars.index = pd.to_datetime(bars.index).tz_localize(None).normalize()
                 bars = bars[(bars.index.date >= start) & (bars.index.date < today)]
-                for d, bar in bars.iterrows():
+                for d, bar in bars.sort_index().iterrows():
                     day = d.date()
-                    _release_and_stagger(buys, day, lambda l, b=bar: b["low"] <= l["price"], cfg, auto, sym, events)
                     for i, lvl in enumerate(buys):
-                        if lvl["status"] not in ("pending", "alerted") or bar["low"] > lvl["price"]:
+                        if bar["low"] > lvl["price"] or cooldown.blocks(lvl["price"], day):
                             continue
                         fill_ref = min(float(bar["open"]), lvl["price"])
                         if plan.require_below_iv and iv and fill_ref >= iv:
                             done(lvl, "skipped", note=f"{day}: touched but not below IV {iv:.2f}")
                             continue
                         if not auto:
-                            if lvl["status"] != "alerted":
+                            if lvl["status"] == "pending":
                                 msg = f"{sym} touched buy level {lvl['price']:.2f} on {day} while offline (alert only)."
                                 _alert(sym, "tranche_level", msg, fill_ref)
                                 events.append({"symbol": sym, "event": "backfill_alert", "day": str(day), "level": lvl["price"], "px": fill_ref})
@@ -880,15 +936,14 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
                         held = _held(pid, sym, datetime.combine(day, dtime(23, 59), ET))
                         amount, alloc, why = _buy_amount(pid, plan, lvl, fill_ref, equity, cfg, held)
                         if why:
-                            done(lvl, "skipped", note=f"{day}: {why}")
-                            _alert(sym, "tranche_skipped", f"{sym} level {lvl['price']:.2f} skipped: {why}", fill_ref)
+                            skipped(lvl, why, fill_ref)
                             continue
                         try:
                             tid = _fill_backfill(pid, plan, i, "BUY", day, float(bar["open"]), lvl["price"], amount, alloc, False)
-                        except ledger.LedgerError as exc:
-                            done(lvl, "skipped", note=f"{day}: {exc}")
-                            _alert(sym, "tranche_skipped", f"{sym} backfill skipped: {exc}", fill_ref)
+                        except (ledger.LedgerError, PlanError) as exc:
+                            skipped(lvl, str(exc), fill_ref)
                             continue
+                        cooldown.record(lvl["price"], day)
                         done(lvl, "filled", trade_id=tid, filled_at=str(day), fill_price=fill_ref)
                         _alert(sym, "tranche_filled", f"{sym} tranche {i + 1} back-filled at {fill_ref:.2f} on {day} "
                                                       f"(${amount:,.0f}; app was offline).", fill_ref)
@@ -919,10 +974,8 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
         except Exception:
             qt, px = None, None
         if px:
-            _release_and_stagger(buys, today, lambda l: px <= l["price"] * (1 + cfg["fill_tolerance"]), cfg, auto and session_ok,
-                                 sym, events)
             for i, lvl in enumerate(buys):
-                if lvl["status"] not in ("pending", "alerted"):
+                if cooldown.blocks(lvl["price"], today):
                     continue
                 if px > lvl["price"] * (1 + cfg["alert_tolerance"]):
                     continue
@@ -932,19 +985,18 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
                     held = _held(pid, sym)
                     amount, alloc, why = _buy_amount(pid, plan, lvl, px, equity, cfg, held)
                     if why:
-                        done(lvl, "skipped", note=why)
-                        _alert(sym, "tranche_skipped", f"{sym} level {lvl['price']:.2f} skipped: {why}", px)
+                        skipped(lvl, why, px)
                         continue
                     try:
-                        res = engine.trade_stock(pid, sym, "BUY", dollars=amount, quote=qt, journal={
+                        qty = _buy_quantity(amount, fills.stock_fill("BUY", qt).price)
+                        res = engine.trade_stock(pid, sym, "BUY", qty=qty, quote=qt, ts=now, journal={
                             "source": "auto", "tags": "auto-tranche", "entry_type": "on_touch",
                             "context": _plan_ctx(plan, i, "buy", alloc, "live price")})
                     except Exception as exc:
-                        done(lvl, "skipped", note=str(exc)[:200])
-                        _alert(sym, "tranche_skipped", f"{sym} auto-buy failed: {exc}", px)
+                        skipped(lvl, str(exc)[:200], px)
                         continue
                     done(lvl, "filled", trade_id=res["trade"]["id"], filled_at=now.isoformat(),
-                         fill_price=res["trade"]["price"])
+                         fill_price=res["trade"]["price"], note="")
                     _alert(sym, "tranche_filled", f"{sym} tranche {i + 1} auto-filled at {res['trade']['price']:.2f} "
                                                   f"(${amount:,.0f}; {alloc['basis']}).", px)
                     events.append({"symbol": sym, "event": "auto_buy", "trade_id": res["trade"]["id"]})
@@ -977,9 +1029,6 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
         plan = s.get(store.TranchePlan, plan_id)          # re-read: ledger/engine used their own sessions
         plan.buy_levels, plan.sell_levels = buys, sells
         plan.last_checked = now
-        if buys and all(l["status"] in ("filled", "skipped") for l in buys) and \
-                all(l["status"] in ("filled", "skipped") for l in sells):
-            plan.status = "done"
         if events:
             _log(plan, "run", events=events)
         s.commit()
