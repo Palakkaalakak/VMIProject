@@ -97,10 +97,30 @@ def test_auto_plan_fill_is_an_on_touch_entry(temp_db, monkeypatch):
 def test_api_flow(temp_db):
     from fastapi.testclient import TestClient
     from vmi.api import app as appmod
+    from vmi.paper import autotrade, engine
     c = TestClient(appmod.app)
+    pid = engine.create_portfolio("Manual", "growth", cash=10_000)["id"]
+    params = {"portfolio_id": pid}
     et.record_touch("AAA", 100, 99.5)
-    p = c.get("/api/touches/prompts").json()
-    assert len(p) == 1 and c.get("/api/touches/prompts").json() == []
-    assert c.post(f"/api/touches/{p[0]['id']}/answer", json={"waiting": True}).json()["waiting"] is True
-    assert c.post("/api/touches/9999/answer", json={"waiting": True}).status_code == 404
+    auto_touch = et.record_touch("BBB", 100, 99.5)
+    autotrade.upsert_plan(pid, "BBB", buy_levels=[100], auto=True)
+
+    autotrade.update_settings(pid, {"auto_trade": True})
+    assert c.get("/api/touches/prompts", params=params).json() == []
+    assert all(t["last_asked_at"] is None for t in et.open_touches())
+
+    autotrade.update_settings(pid, {"auto_trade": False})
+    p = c.get("/api/touches/prompts", params=params).json()
+    assert [t["symbol"] for t in p] == ["AAA"]
+    assert c.get("/api/touches/prompts", params=params).json() == []
+    manual_url = f"/api/touches/{p[0]['id']}/answer"
+    auto_url = f"/api/touches/{auto_touch['id']}/answer"
+    assert c.post(auto_url, params=params, json={"waiting": True}).status_code == 409
+    autotrade.update_settings(pid, {"auto_trade": True})
+    assert c.post(manual_url, params=params, json={"waiting": True}).status_code == 409
+    autotrade.update_settings(pid, {"auto_trade": False})
+    assert c.post(manual_url, params=params, json={"waiting": True}).json()["waiting"] is True
+    autotrade.upsert_plan(pid, "BBB", buy_levels=[100], auto=False)
+    assert [t["symbol"] for t in c.get("/api/touches/prompts", params=params).json()] == ["BBB"]
+    assert c.post("/api/touches/9999/answer", params=params, json={"waiting": True}).status_code == 404
     assert "groups" in c.get("/api/touches/stats").json()

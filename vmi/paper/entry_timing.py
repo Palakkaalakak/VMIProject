@@ -129,25 +129,50 @@ def open_touches() -> list[dict]:
         return [{**store.to_dict(t), "effective_waiting": t.waiting is not False, "assumed": t.waiting is None, "ask_due": _prompt_due(t, now)} for t in rows]
 
 
-def prompts() -> list[dict]:
+class EntryTimingPaused(ValueError):
+    pass
+
+
+def _manual_scope(s, portfolio_id: int | None) -> tuple[bool, set[str]]:
+    """Pause at the portfolio level, or exclude only stocks with automatic buy plans."""
+    if portfolio_id is None:
+        return False, set()
+    portfolio = s.get(store.Portfolio, portfolio_id)
+    if portfolio is None:
+        raise LookupError("Portfolio not found")
+    if (portfolio.settings or {}).get("auto_trade"):
+        return True, set()
+    plans = s.scalars(select(store.TranchePlan).where(
+        store.TranchePlan.portfolio_id == portfolio_id, store.TranchePlan.status == "active",
+        store.TranchePlan.auto.is_(True)))
+    return False, {p.symbol for p in plans if p.buy_levels}
+
+
+def prompts(portfolio_id: int | None = None) -> list[dict]:
     """The touches to ask about NOW. Showing them counts as asking: the same touch is not offered again for ASK_EVERY_DAYS
     (and an unanswered one stays 'assumed waiting')."""
     now = _now()
     out = []
     with store.session() as s:
+        paused, automated = _manual_scope(s, portfolio_id)
+        if paused:
+            return []
         for t in s.scalars(select(store.SupportTouch).where(store.SupportTouch.status == "open")):
-            if _prompt_due(t, now):
+            if t.symbol not in automated and _prompt_due(t, now):
                 out.append(store.to_dict(t))
                 t.last_asked_at = now
         s.commit()
     return out
 
 
-def answer(touch_id: int, waiting: bool) -> dict:
+def answer(touch_id: int, waiting: bool, portfolio_id: int | None = None) -> dict:
     with store.session() as s:
         t = s.get(store.SupportTouch, touch_id)
         if t is None:
-            raise ValueError(f"no touch {touch_id}")
+            raise LookupError(f"no touch {touch_id}")
+        paused, automated = _manual_scope(s, portfolio_id)
+        if paused or t.symbol in automated:
+            raise EntryTimingPaused("Manual confirmation is paused while automatic paper orders are enabled.")
         now = _now()
         t.waiting, t.last_asked_at = bool(waiting), now
         t.answers = [*(t.answers or []), {"at": now.isoformat(), "waiting": bool(waiting)}]

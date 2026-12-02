@@ -626,19 +626,24 @@ def touches_open():
 
 
 @tr.get("/prompts")
-def touches_prompts():
-    """Touches to ask about now; showing them counts as asking (not again for 2 days)."""
+def touches_prompts(portfolio_id: int):
+    """Manual touches to ask about now; showing them counts as asking (not again for 2 days)."""
     from vmi.paper import entry_timing
-    return entry_timing.prompts()
+    try:
+        return entry_timing.prompts(portfolio_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @tr.post("/{touch_id}/answer")
-def touches_answer(touch_id: int, body: TouchAnswer):
+def touches_answer(touch_id: int, body: TouchAnswer, portfolio_id: int):
     from vmi.paper import entry_timing
     try:
-        return entry_timing.answer(touch_id, body.waiting)
-    except ValueError as exc:
-        raise HTTPException(404, str(exc))
+        return entry_timing.answer(touch_id, body.waiting, portfolio_id)
+    except entry_timing.EntryTimingPaused as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @tr.get("/stats")
