@@ -262,10 +262,10 @@ def plans_from_watchlist(pid: int, wid: int, overwrite: bool = False, *, auto_su
 
 def match_manual_fill(pid: int, trade_id: int) -> str | None:
     """An order entered by hand (admin/manual) at a plan's level counts as that level's fill, so automation does not
-    buy it a second time: the nearest pending/alerted buy level at or above the fill price is marked filled."""
+    buy it a second time: match the nearest level at or above the fill price without spilling into other levels."""
     with store.session() as s:
         t = s.get(store.Trade, trade_id)
-        if t is None or t.sec_type != "STK" or t.side != "BUY":
+        if t is None or t.portfolio_id != pid or t.sec_type != "STK" or t.side != "BUY":
             return None
         plan = s.scalar(select(store.TranchePlan).where(store.TranchePlan.portfolio_id == pid,
                                                         store.TranchePlan.symbol == t.symbol,
@@ -273,11 +273,12 @@ def match_manual_fill(pid: int, trade_id: int) -> str | None:
         if plan is None:
             return None
         levels = [dict(l) for l in plan.buy_levels or []]
-        cands = [(l["price"], i) for i, l in enumerate(levels)
-                 if l["status"] in ("pending", "alerted") and l["price"] >= t.price * (1 - 1e-9)]
+        cands = [(l["price"], i) for i, l in enumerate(levels) if l["price"] >= t.price * (1 - 1e-9)]
         if not cands:
             return None
         price, i = min(cands)
+        if levels[i]["status"] not in OPEN:
+            return None
         levels[i].update(status="filled", trade_id=trade_id, filled_at=ledger._ts(t.ts), fill_price=t.price,
                          note=f"matched to {t.source} order #{trade_id}")
         plan.buy_levels = levels
@@ -334,12 +335,16 @@ def _held(pid: int, symbol: str, at: datetime | None = None) -> float:
     return ledger.replay(start, rows)["positions"].get(symbol, {}).get("qty", 0.0)
 
 
-def _equity(pid: int) -> float:
+def _portfolio_summary(pid: int, *, settle: bool = True) -> dict:
     from vmi.paper import engine
     try:
-        return engine.summary(pid)["equity"]
+        return engine.summary(pid, settle=settle)
     except Exception:
-        return engine.summary(pid, quotes=False)["equity"]
+        return engine.summary(pid, quotes=False, settle=False)
+
+
+def _equity(pid: int) -> float:
+    return _portfolio_summary(pid)["equity"]
 
 
 def _sell_trigger(level: dict, iv: float | None) -> float | None:
@@ -359,7 +364,7 @@ def _alert(symbol: str, kind: str, msg: str, price: float | None) -> None:
 
 
 def _buy_amount(pid: int, plan, lvl: dict, px: float, equity: float, cfg: dict, held_qty: float,
-                *, alloc: dict | None = None) -> tuple[float, dict, str]:
+                *, alloc: dict | None = None, current: tuple[float, float] | None = None) -> tuple[float, dict, str]:
     if alloc is None:
         alloc = full_allocation(pid, equity, plan, cfg)
     have = held_qty * px
@@ -368,30 +373,49 @@ def _buy_amount(pid: int, plan, lvl: dict, px: float, equity: float, cfg: dict, 
     why = ""
     if remaining <= MIN_ORDER:
         why = f"full allocation reached (${have:,.0f} of ${alloc['full']:,.0f})"
-    elif amount < MIN_ORDER:
+    elif current is not None:
+        qty, mark = current
+        # Limit newly bought shares at today's mark, not at the cheaper historical price.
+        current_have = qty * mark
+        amount = min(amount, (alloc["full"] - current_have) / mark * px)
+        if amount < MIN_ORDER:
+            why = f"insufficient room in current allocation (${current_have:,.0f} of ${alloc['full']:,.0f})"
+    if not why and amount < MIN_ORDER:
         why = f"order below ${MIN_ORDER:.0f}"
     return amount, alloc, why
 
 
-def _fill_backfill(pid: int, plan, idx: int, side: str, bar_day: date, open_px: float, trigger: float,
-                   amount_or_qty: float, alloc: dict, is_qty: bool) -> int:
-    """Back-dated fill through the ledger at the level (or the open if it gapped through), plus normal slippage."""
+def _backfill_execution(symbol: str, side: str, day: date, open_px: float,
+                        trigger: float) -> tuple[fills.Fill, datetime, bool, float]:
     gap = open_px <= trigger if side == "BUY" else open_px >= trigger
     ref = open_px if gap else trigger
-    f = fills.stock_fill(side, Quote(plan.symbol, last=ref, avg_volume=None, source="history"))
+    f = fills.stock_fill(side, Quote(symbol, last=ref, avg_volume=None, source="history"))
     # owner: a back-dated fill is made a little worse than the level, scaled to the share price (nobody gets the exact print)
     debuff = f.mid * RULES.execution.backfill_debuff_bps / 10_000
     f.price = round(f.price + (debuff if side == "BUY" else -debuff), 4)
     f.slippage_per_share = round(f.slippage_per_share + debuff, 6)
-    when = datetime.combine(bar_day, dtime(9, 30) if gap else dtime(12, 0), ET)
+    return f, datetime.combine(day, dtime(9, 30) if gap else dtime(12, 0), ET), gap, debuff
+
+
+def _fill_backfill(pid: int, plan, idx: int, side: str, bar_day: date, open_px: float, trigger: float,
+                   amount_or_qty: float, alloc: dict, is_qty: bool, *, recovery: bool = False,
+                   execution: tuple[fills.Fill, datetime, bool, float] | None = None) -> int:
+    """Back-dated fill through the ledger at the level (or the open if it gapped through), plus normal slippage."""
+    f, when, gap, debuff = execution or _backfill_execution(plan.symbol, side, bar_day, open_px, trigger)
+    ref = f.mid
     qty = amount_or_qty if is_qty else round(amount_or_qty / f.price, 4)
+    if recovery:
+        qty = math.floor(amount_or_qty / f.price * 10_000) / 10_000
+    if recovery and qty * f.price < MIN_ORDER:
+        raise ledger.LedgerError(f"order below ${MIN_ORDER:.0f} after rounding")
     note = (f"auto-backfill: {'gapped through' if gap else 'touched'} {trigger:.2f} on {bar_day} while offline "
             f"(daily bar; intraday time unknown, {'open' if gap else 'level'} used, filled {debuff:.2f}/share worse for realism)")
     ctx = _plan_ctx(plan, idx, "buy" if side == "BUY" else "sell", alloc, "backfill",
                     {"bar_day": str(bar_day), "gap": gap, "fill": f.to_dict()})
     res = ledger.add_trade(pid, {"symbol": plan.symbol, "side": side, "qty": qty, "price": f.price, "mid": ref,
                                  "ts": when.isoformat(), "note": note, "context": ctx, "kind": "fill"},
-                           reason=f"auto-backfill {plan.symbol} level {idx + 1}", match_plan=False)
+                           reason=f"auto-backfill {plan.symbol} level {idx + 1}", match_plan=False,
+                           protect_cash_reserves=recovery)
     with store.session() as s:
         t = s.get(store.Trade, res["trade_id"])
         t.source = "auto-backfill"
@@ -511,10 +535,12 @@ def _match_trades(plan: store.TranchePlan, trades: list[store.Trade], *, preserv
             ref = ctx["levels"][ctx["level"]]["price"] if ctx["side"] == "buy" else None
         except (KeyError, IndexError, TypeError):
             pass
-        cands = [(l["price"], i) for i, l in enumerate(levels) if l["status"] in OPEN and (
+        cands = [(l["price"], i) for i, l in enumerate(levels) if (preserve_closed or l["status"] in OPEN) and (
             abs(l["price"] - ref) <= ref * 0.005 if ref else l["price"] >= t.price * 0.99)]
         if cands:
-            price, i = min(cands)
+            price, i = min(cands, key=lambda c: abs(c[0] - ref) if ref else c[0])
+            if levels[i]["status"] not in OPEN:
+                continue  # several buys at one support must not consume an unrelated level
             levels[i].update(status="filled", trade_id=t.id, filled_at=ledger._ts(t.ts), fill_price=t.price,
                              note=f"matched to {t.source} order #{t.id}")
             _log(plan, "matched_order", trade_id=t.id, level=price)
@@ -524,31 +550,40 @@ def _match_trades(plan: store.TranchePlan, trades: list[store.Trade], *, preserv
 
 
 class _BackdateHoldings:
-    """Index end-of-day quantities per symbol; the ledger still validates every proposed fill."""
+    """Index ledger quantities and exits per symbol; the ledger still validates every proposed fill."""
 
     def __init__(self, pid: int):
         self.pid = pid
-        self._timelines: dict[str, tuple[list[str], list[float]]] = {}
+        self._timelines: dict[str, tuple[list[str], list[float], list[str]]] = {}
 
     def invalidate(self, symbol: str) -> None:
         self._timelines.pop(symbol, None)
 
-    def at(self, symbol: str, cutoff: str) -> float:
+    def _timeline(self, symbol: str) -> tuple[list[str], list[float], list[str]]:
         if symbol not in self._timelines:
             t = store.Trade
             with store.session() as s:
                 rows = [(ledger._ts(ts), tid, side, qty) for ts, tid, side, qty in s.execute(
                     select(t.ts, t.id, t.side, t.qty).where(t.portfolio_id == self.pid, t.key == symbol))]
-            dates, quantities, qty = [], [0.0], 0.0
+            dates, quantities, exits, qty = [], [0.0], [], 0.0
             for ts, _, side, size in sorted(rows):
                 side = side.upper()
                 if side in ("BUY", "SELL") and size > 0:
                     qty = round(qty + (size if side == "BUY" else -size), 6)
                     dates.append(ts)
+                    if quantities[-1] > ledger.EPS and qty <= ledger.EPS:
+                        exits.append(ts)
                     quantities.append(qty)
-            self._timelines[symbol] = dates, quantities
-        dates, quantities = self._timelines[symbol]
+            self._timelines[symbol] = dates, quantities, exits
+        return self._timelines[symbol]
+
+    def at(self, symbol: str, cutoff: str) -> float:
+        dates, quantities, _ = self._timeline(symbol)
         return quantities[bisect_right(dates, cutoff)]
+
+    def exited_since(self, symbol: str, cutoff: str, now: str) -> bool:
+        _, _, exits = self._timeline(symbol)
+        return bisect_right(exits, now) > bisect_right(exits, cutoff)
 
 
 def _backdate_bars(history_fn: Callable, symbol: str, start: date, today: date) -> tuple[dict, str | None]:
@@ -558,9 +593,10 @@ def _backdate_bars(history_fn: Callable, symbol: str, start: date, today: date) 
             # Compare timestamps in pandas, and avoid building a Series per daily bar.
             dates = pd.to_datetime(bars.index).tz_localize(None).normalize()
             mask = (dates >= pd.Timestamp(start)) & (dates < pd.Timestamp(today))
-            rows = dict(zip(dates[mask].date, bars.loc[mask, ["open", "high", "low"]].itertuples(index=False)))
+            prices = bars.reindex(columns=["open", "high", "low", "close"])
+            rows = dict(zip(dates[mask].date, prices.loc[mask].itertuples(index=False)))
             valid = {day: bar for day, bar in rows.items()
-                     if all(math.isfinite(price) and price > 0 for price in bar) and bar.low <= bar.open <= bar.high}
+                     if all(math.isfinite(price) and price > 0 for price in bar[:3]) and bar.low <= bar.open <= bar.high}
             return valid, "invalid OHLC bars skipped" if len(valid) < len(rows) else None
     except Exception as exc:
         return {}, f"price history failed: {exc}"[:200]
@@ -590,6 +626,8 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
     today = now.astimezone(ET).date()
     complete = True
     holdings = _BackdateHoldings(pid)
+    recovery = mode != "full"
+    now_ts = ledger._ts(now)
     states: list[dict] = []
     checked: dict[int, bool] = {}  # plan id → finished?
     with store.session() as s:
@@ -600,7 +638,13 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
         if not plans:
             out["warnings"].append("no active plans: nothing was checked" if mode == "full" else "No active automatic plans with buy levels to check.")
             return True
-        equity = _equity(pid)
+        if recovery:
+            snapshot = _portfolio_summary(pid, settle=False)  # recovery must not settle unrelated options
+            equity = snapshot["equity"]
+            positions = {p["symbol"]: p for p in snapshot["positions"] if p["sec_type"] == "STK"}
+        else:
+            equity = _equity(pid)
+            positions = {}
         # Match existing buys once, before deciding which symbols need a price history.
         matchable = [p.symbol for p in plans if any(l["status"] in OPEN for l in p.buy_levels or [])]
         trades_by_symbol: dict[str, list[store.Trade]] = defaultdict(list)
@@ -641,13 +685,22 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
                     continue
                 st["bars"] = bars
                 st["first_day"] = min(bars)
+                p = positions.get(st["sym"], {})
+                mark = p.get("price")
+                if not mark:
+                    # Use the latest completed close; fall back to cost when no usable close exists.
+                    mark = next((bars[d].close for d in sorted(bars, reverse=True)
+                                 if pd.notna(bars[d].close) and math.isfinite(bars[d].close) and bars[d].close > 0),
+                                p.get("avg_cost"))
+                st["mark"] = mark
                 for day, bar in bars.items():
                     timeline[day].append((st, bar))
 
-    def fill(st, i, side, day, bar, trigger, amount, alloc, level) -> None:
+    def fill(st, i, side, day, bar, trigger, amount, alloc, level, execution=None) -> None:
         sym, ref = st["sym"], (min if side == "BUY" else max)(float(bar.open), trigger)
         try:
-            tid = _fill_backfill(pid, st["plan"], i, side, day, float(bar.open), trigger, amount, alloc, side == "SELL")
+            tid = _fill_backfill(pid, st["plan"], i, side, day, float(bar.open), trigger, amount, alloc, side == "SELL",
+                                 recovery=recovery, execution=execution)
         except ledger.LedgerError:  # rejected by the dry run; no new trade to index
             raise
         except Exception:
@@ -685,28 +738,40 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
         hits = []   # daily bars cannot order intraday: gaps at the open first, then the smallest drop open -> level, then symbol
         for st, bar in today_states:
             for i, lvl in enumerate(st["buys"]):
-                if lvl["status"] in OPEN and bar.low <= lvl["price"]:
-                    op = float(bar.open)
-                    gap = op <= lvl["price"]
-                    hits.append(((not gap, 0.0 if gap else (op - lvl["price"]) / op, st["sym"], -lvl["price"]), st, bar, i, gap))
+                if lvl["status"] not in OPEN or bar.low > lvl["price"]:
+                    continue
+                if recovery and lvl["status"] == "scheduled" and str(lvl.get("fill_after") or "") > str(day):
+                    _reason(out, st["sym"], f"level {lvl['price']:.2f}: scheduled for {lvl['fill_after']}")
+                    continue
+                op = float(bar.open)
+                gap = op <= lvl["price"]
+                hits.append(((not gap, 0.0 if gap else (op - lvl["price"]) / op, st["sym"], -lvl["price"]), st, bar, i, gap))
         for _, st, bar, i, gap in sorted(hits, key=lambda h: h[0]):
             lvl, plan, sym = st["buys"][i], st["plan"], st["sym"]
             ref = min(float(bar.open), lvl["price"])
             iv = plan.intrinsic_value
-            if plan.require_below_iv and iv and ref >= iv:
-                _reason(out, sym, f"level {lvl['price']:.2f}: not below IV {iv:.2f}")
-                continue
             try:
+                execution, current, sizing_price = None, None, ref
+                held = holdings.at(sym, end_of_day)
+                if recovery:
+                    execution = _backfill_execution(sym, "BUY", day, float(bar.open), lvl["price"])
+                    sizing_price, when = execution[0].price, ledger._ts(execution[1])
+                    if holdings.exited_since(sym, when, now_ts):
+                        _reason(out, sym, f"level {lvl['price']:.2f}: position was closed after this touch")
+                        continue
+                    held = max(held, holdings.at(sym, when))
+                    current = holdings.at(sym, now_ts), st["mark"] or sizing_price
+                if plan.require_below_iv and iv and sizing_price >= iv:
+                    _reason(out, sym, f"level {lvl['price']:.2f}: not below IV {iv:.2f}")
+                    continue
                 if st["alloc"] is None:
                     st["alloc"] = full_allocation(pid, equity, plan, cfg)
-                held = holdings.at(sym, end_of_day)
-                if mode != "full":  # don't over-allocate today's position to reconstruct an older one
-                    held = max(held, holdings.at(sym, ledger._ts(now)))
-                amount, alloc, why = _buy_amount(pid, plan, lvl, ref, equity, cfg, held, alloc=st["alloc"])
+                amount, alloc, why = _buy_amount(pid, plan, lvl, sizing_price, equity, cfg, held,
+                                                 alloc=st["alloc"], current=current)
                 if why:
                     _reason(out, sym, f"level {lvl['price']:.2f}: {why}")
                     continue
-                fill(st, i, "BUY", day, bar, lvl["price"], amount, alloc, lvl)
+                fill(st, i, "BUY", day, bar, lvl["price"], amount, alloc, lvl, execution)
                 if gap and day == st["first_day"]:
                     out["filled_at_window_open"] += 1
             except ledger.LedgerError as exc:

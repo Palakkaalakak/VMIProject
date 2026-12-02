@@ -300,7 +300,8 @@ def _dry_run(s, p: store.Portfolio, rows: list[dict], allow_negative_cash: bool)
     return rep
 
 
-def add_trade(pid: int, data: dict, reason: str, allow_negative_cash: bool = False, match_plan: bool = True) -> dict:
+def add_trade(pid: int, data: dict, reason: str, allow_negative_cash: bool = False, match_plan: bool = True,
+              *, protect_cash_reserves: bool = False) -> dict:
     """Back-dated / missing order. data: symbol, side, qty, price, ts (ISO), optional sec_type/expiry/strike/right,
     fees, mid, note, tags, thesis, kind, context."""
     if not reason.strip():
@@ -308,7 +309,12 @@ def add_trade(pid: int, data: dict, reason: str, allow_negative_cash: bool = Fal
     d = _normalise({"kind": "fill", **data})
     with store.session() as s:
         p = _portfolio(s, pid)
-        _dry_run(s, p, _replay_rows(s, pid) + [{**d, "id": None}], allow_negative_cash)
+        rep = _dry_run(s, p, _replay_rows(s, pid) + [{**d, "id": None}], allow_negative_cash)
+        if protect_cash_reserves:
+            reserved = sum(-x["qty"] * x["strike"] * x["multiplier"] for x in rep["positions"].values()
+                           if x["sec_type"] == "OPT" and x["right"] == "P" and x["qty"] < 0 and x["strike"])
+            if rep["cash"] < reserved - EPS:
+                raise LedgerError("insufficient free cash after reserving collateral for open puts")
         t = store.Trade(portfolio_id=pid, source="admin", edited=True, liquidity="admin", slippage=0.0,
                         context=d.get("context") or {}, note=d.get("note") or "", tags=d.get("tags") or "",
                         thesis=d.get("thesis") or "", kind=d.get("kind") or "fill", key=d["key"], symbol=d["symbol"],

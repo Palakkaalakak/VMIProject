@@ -53,6 +53,12 @@ Related docs: `README.md` (overview, architecture, recipes), `docs/GROUND_RULES.
 
 ## Entries
 
+### 2026-12-02 — Size missed buys against the ledger and current holdings
+
+- **What / why:** Add missed buys and Update since last run now cap each buy at its planned tranche and the room left in both the historical and current positions. Current exposure uses a market mark when available, rather than the possibly much lower historical trigger. Recovery links prior fills without treating repeated fills at one support as hits at other supports, skips touches before a later full exit, and respects existing tranche schedules and below-IV requirements at the simulated execution price.
+- **Files:** `vmi/paper/autotrade.py`, `vmi/paper/ledger.py`, `static/js/views/plans.js`, and `tests/test_autotrade.py`. Buy-only recovery no longer settles options as a side effect and rejects fills that would draw on current put collateral.
+- **Verification:** 346 offline Python tests passed, including recovery regressions. JavaScript syntax and `git diff --check` passed. No live provider or browser session was exercised.
+
 ### 2026-12-01 — Support public GitHub repositories for VMI sign-in and sync
 
 - Removed the repository visibility requirement from `vmi/github_sync.py`, keeping GitHub token/API error handling, VMI credentials, and backup encryption unchanged. Updated `README.md` to explain which synced data is visible in a public repository.
