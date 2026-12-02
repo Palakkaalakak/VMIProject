@@ -206,7 +206,8 @@ def _position(s, pid: int, key: str):
 
 
 def trade_stock(pid: int, symbol: str, side: str, qty: float | None = None, dollars: float | None = None,
-                note: str = "", quote=None, *, fees: float = 0.0, journal: dict | None = None) -> dict:
+                note: str = "", quote=None, *, fees: float = 0.0, journal: dict | None = None,
+                ts: datetime | None = None) -> dict:
     """journal: optional {"tags", "thesis", "source", "kind", "context": {...}, "analyse": bool}."""
     symbol = symbol.upper().strip()
     q = quote or _stock_quote(symbol)
@@ -225,7 +226,7 @@ def trade_stock(pid: int, symbol: str, side: str, qty: float | None = None, doll
         if entry_type:
             j["context"]["entry_type"] = entry_type
             j["tags"] = ",".join(x for x in (j.get("tags") or "", f"entry:{entry_type}") if x)
-        res = _apply(s, p, symbol, symbol, "STK", side, float(qty), f, 1, note=note, fees=fees, journal=j)
+        res = _apply(s, p, symbol, symbol, "STK", side, float(qty), f, 1, note=note, fees=fees, journal=j, ts=ts)
     if side.upper() == "BUY":                         # entry-timing tracker: on_touch / special / confirmed (vmi/paper/entry_timing.py)
         try:
             from vmi.paper import entry_timing

@@ -7,6 +7,12 @@ export async function render(root) {
     .map((name) => `<option value="${esc(name)}">${esc(name)}</option>`).join("");
   root.innerHTML = `<section class="card"><h3>Administration</h3>
     <p>Manage member access or open a workspace to review and edit its data.</p>
+    <form id="admin-signup" class="inline">
+      <label><input type="checkbox" name="enabled" ${result.signup_enabled ? "checked" : ""} ${result.signup_locked_locally ? "disabled" : ""}> Allow new account registration</label>
+      <button type="submit" class="secondary" ${result.signup_locked_locally ? "disabled" : ""}>Save registration setting</button>
+    </form>
+    <p class="small muted">${result.signup_locked_locally ? "Registration is disabled by this server’s configuration." : "Turning this off closes registration on connected installations. Existing accounts can still sign in."}</p>
+    <p id="admin-signup-status" role="status"></p>
     <div id="admin-members">${result.members.map(({ username, enabled }) => `<form class="inline admin-row" data-user="${esc(username)}">
       <strong>${esc(username)}</strong><span class="muted">${enabled == null ? "On GitHub" : enabled ? "Enabled" : "Disabled"}</span>
       <button type="button" class="secondary" data-action="open">Open workspace</button>
@@ -39,6 +45,18 @@ export async function render(root) {
     button.disabled = true;
     status.textContent = "";
     try { await action(); } catch (e) { status.textContent = e.message; } finally { button.disabled = false; }
+  };
+  $("#admin-signup", root).onsubmit = async (event) => {
+    event.preventDefault();
+    const checkbox = event.currentTarget.elements.enabled, button = event.submitter;
+    const feedback = $("#admin-signup-status", root);
+    button.disabled = true;
+    try {
+      const { signup_enabled } = await api.setSignupEnabled(checkbox.checked);
+      checkbox.checked = signup_enabled;
+      feedback.textContent = signup_enabled ? "New registrations are open." : "Registration is closed. Existing accounts are unchanged.";
+    } catch (error) { feedback.textContent = error.message; }
+    finally { button.disabled = false; }
   };
   for (const form of root.querySelectorAll("[data-user]")) {
     const name = form.dataset.user;

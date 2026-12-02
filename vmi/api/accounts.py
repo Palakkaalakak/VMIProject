@@ -4,9 +4,10 @@ from starlette.concurrency import run_in_threadpool
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
-from vmi.accounts import ADMIN, username
+from vmi.accounts import ADMIN, RegistrationClosed, username
+from vmi.github_sync import GitHubError
 from vmi.workspaces import workspace
 
 router = APIRouter(prefix="/api/auth")
@@ -131,7 +132,11 @@ def _local_setup(request: Request):
 @router.get("/setup")
 def setup(request: Request):
     service = accounts(request)
-    return {"connected": service.connection is not None, "signup_enabled": service.config.signup_enabled,
+    try:
+        signup_enabled = service.signup_enabled()
+    except (GitHubError, RuntimeError, ValueError):
+        signup_enabled = False  # keep sign-in and reconnect UI available, but fail closed on signup
+    return {"connected": service.connection is not None, "signup_enabled": signup_enabled,
             "has_legacy_workspace": not service.config.db_url and (service.config.data_dir / "vmi.db").is_file()}
 
 
@@ -187,12 +192,13 @@ def verify(body: Verify, request: Request, response: Response):
 @router.post("/register", status_code=201)
 def register(body: Credentials, request: Request, response: Response):
     _throttle(request)
-    if not accounts(request).config.signup_enabled:
-        raise HTTPException(403, "New account registration is closed.")
     name = username(body.username)
     service = accounts(request)
     with service.lock:
-        service.register(name, body.password)
+        try:
+            service.register(name, body.password)
+        except RegistrationClosed as exc:
+            raise HTTPException(403, str(exc)) from exc
         return _session(request, response, name)
 
 
@@ -214,7 +220,18 @@ def members(request: Request):
     require_admin(request)
     service = accounts(request)
     return {"members": service.directory(), "backup_enabled": bool(service.github), "last_sync": service.last_sync,
-            "sync_error": service.sync_error}
+            "sync_error": service.sync_error, "signup_enabled": service.signup_enabled(),
+            "signup_locked_locally": not service.config.signup_enabled}
+
+
+class SignupPolicy(BaseModel):
+    enabled: StrictBool
+
+
+@router.put("/signup-policy")
+def update_signup_policy(body: SignupPolicy, request: Request):
+    require_admin(request)
+    return {"signup_enabled": accounts(request).set_signup_enabled(body.enabled)}
 
 
 @router.patch("/members/{name}")

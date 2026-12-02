@@ -96,6 +96,26 @@ export function modal(title, html) {
   return { el: back, close };
 }
 
+export function renameDialog(label, name, save, changed) {
+  const m = modal(`Rename ${label}`, `<form class="grid"><label>Name <input name="name" maxlength="80" required value="${esc(name)}"></label>
+    <div class="inline"><button class="primary">Save name</button><button type="button" class="secondary" data-cancel>Cancel</button></div>
+    <p role="status" class="neg"></p></form>`);
+  const form = $("form", m.el), input = $("input", form), button = $("button.primary", form);
+  const status = $("[role=status]", form);
+  $("[data-cancel]", form).onclick = m.close;
+  input.focus(); input.select();
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const next = input.value.trim();
+    if (!next) { status.textContent = "Enter a name."; return; }
+    if (next === name) { m.close(); return; }
+    button.disabled = true;
+    try { changed(await save(next)); m.close(); }
+    catch (error) { status.textContent = error.message; }
+    finally { button.disabled = false; }
+  };
+}
+
 // Small Markdown subset for generated answers. Escape every text node; only HTTP(S) links are accepted.
 export function answerMarkdown(text) {
   const inline = (value) => {

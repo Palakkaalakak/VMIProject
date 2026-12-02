@@ -163,6 +163,53 @@ def test_signup_isolation_admin_challenge_and_session_revocation(tmp_path, monke
     assert bob.get("/api/portfolios").status_code == 401
 
 
+def test_admin_can_close_signup_for_all_connected_installations(tmp_path, monkeypatch, remote_repo):
+    primary = Accounts(Settings(data_dir=tmp_path / "primary"))
+    admin, alice, anonymous = [local_client(primary, monkeypatch) for _ in range(3)]
+    body = setup_body()
+    assert admin.post("/api/auth/setup/admin", json=body).status_code == 201
+    credentials = {"username": "alice", "password": "existing-member-pass"}
+    assert alice.post("/api/auth/register", json=credentials).status_code == 201
+    policy = "/api/auth/signup-policy"
+    assert anonymous.put(policy, json={"enabled": False}).status_code == 401
+    assert alice.put(policy, json={"enabled": False}).status_code == 403
+    assert admin.put(policy, json={"enabled": False}).json() == {"signup_enabled": False}
+    assert admin.get("/api/auth/members").json()["signup_enabled"] is False
+    assert alice.get("/api/auth/me").status_code == 200
+    replica = Accounts(Settings(data_dir=tmp_path / "replica"))
+    replica.join(body["token"], body["recovery_key"])
+    guest = local_client(replica, monkeypatch)
+    assert guest.get("/api/auth/setup").json()["signup_enabled"] is False
+    bob = {**credentials, "username": "bob"}
+    assert guest.post("/api/auth/register", json=bob).status_code == 403
+    assert guest.post("/api/auth/login", json=credentials).status_code == 200
+    assert primary.set_signup_enabled(True) is True
+    assert guest.get("/api/auth/setup").json()["signup_enabled"] is True
+    assert guest.post("/api/auth/register", json=bob).status_code == 201
+
+
+def test_rename_portfolio_and_watchlist_preserves_links_and_is_workspace_scoped(tmp_path, monkeypatch, remote_repo):
+    manager = Accounts(Settings(data_dir=tmp_path))
+    admin, alice, bob = [local_client(manager, monkeypatch) for _ in range(3)]
+    assert admin.post("/api/auth/setup/admin", json=setup_body()).status_code == 201
+    for client, name in ((alice, "alice"), (bob, "bob")):
+        assert client.post("/api/auth/register", json={"username": name, "password": "test-member-pass"}).status_code == 201
+    wid = alice.post("/api/watchlists", json={"name": "Original watchlist"}).json()["id"]
+    pid = alice.post("/api/portfolios", json={"name": "Original portfolio", "watchlist_id": wid}).json()["id"]
+    assert alice.post(f"/api/watchlists/{wid}/items", json={"symbol": "AAA", "supports": [100]}).status_code == 200
+    for route, ident, new_name in [("watchlists", wid, "Renamed watchlist"), ("portfolios", pid, "Renamed portfolio")]:
+        url = f"/api/{route}/{ident}"
+        assert bob.patch(url, json={"name": "Not mine"}).status_code == 404
+        assert alice.patch(url, json={"name": "  "}).status_code == 400
+        renamed = alice.patch(url, json={"name": f" {new_name} "})
+        assert renamed.status_code == 200 and renamed.json()["id"] == ident and renamed.json()["name"] == new_name
+        assert alice.post(f"/api/{route}", json={"name": "Already used"}).status_code == 200
+        assert alice.patch(url, json={"name": "Already used"}).status_code == 400
+    assert alice.get(f"/api/watchlists/{wid}").json()["items"][0]["symbol"] == "AAA"
+    portfolio = next(p for p in alice.get("/api/portfolios").json() if p["id"] == pid)
+    assert portfolio["settings"]["watchlist_id"] == wid
+
+
 @pytest.mark.parametrize("repo_visibility", ["private", "public"])
 def test_encrypted_backup_and_shared_cache_round_trip(tmp_path, monkeypatch, remote_repo, repo_visibility):
     from vmi.data import cache

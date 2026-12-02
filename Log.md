@@ -53,6 +53,12 @@ Related docs: `README.md` (overview, architecture, recipes), `docs/GROUND_RULES.
 
 ## Entries
 
+### 2026-12-02 — Independent tranche cooldown, tidy names, and admin signup controls
+
+- **Paper trading:** Replaced cross-tranche gap staggering and permanent buy-level completion with a configurable weekday cooldown per support, using actual ledger fills. Applies to live, offline and explicit recovery and plan-matched one-click buys. Sizing still uses remaining allocation; removed the flat $25 minimum and round shares down. No change to one-shot sell levels. Added pause/resume without deleting a plan or silently catching up the paused interval on resume.
+- **Workspace and accounts:** Added in-place portfolio and watchlist renaming (keeps IDs, links and contents) and an administrator-only signup switch stored in the shared encrypted GitHub settings. Closing signup leaves existing logins unaffected.
+- **Verification:** 352 offline Python tests and all five JavaScript scripts passed; edited JavaScript syntax and `git diff --check` passed. Live provider, live GitHub account configuration and browser behavior were not exercised.
+
 ### 2026-12-02 — Size missed buys against the ledger and current holdings
 
 - **What / why:** Add missed buys and Update since last run now cap each buy at its planned tranche and the room left in both the historical and current positions. Current exposure uses a market mark when available, rather than the possibly much lower historical trigger. Recovery links prior fills without treating repeated fills at one support as hits at other supports, skips touches before a later full exit, and respects existing tranche schedules and below-IV requirements at the simulated execution price.

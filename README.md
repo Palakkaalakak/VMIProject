@@ -33,7 +33,7 @@ Settings come from environment variables or `.env` with the `VMI_` prefix (see `
 ## Accounts and shared data
 
 VMI asks you to sign in or create an account every time you open it. The browser remembers only the last username;
-refreshing the same session does not require another sign-in. Accounts own their portfolios, watchlists, overrides,
+refreshing the same session does not require another sign-in. Use **Rename portfolio** or **Rename list** without changing their contents or links. Accounts own their portfolios, watchlists, overrides,
 alerts and saved scans. In **Portfolio history**, select **Equity** and **Free cash** together (or other metrics).
 
 **First installation:** open VMI on localhost. The setup screen links to GitHub, where you can create a fine-grained
@@ -49,7 +49,7 @@ over a trusted HTTPS connection, where they need only their VMI login. Do not ex
 After setup, use **Reconnect GitHub** on the sign-in screen to replace an expired token. New sign-ins and signups need
 GitHub access; established sessions can continue locally during a temporary outage.
 
-Administrator authentication requires both configured passwords. The Admin tab can open and copy workspaces, reset member
+Administrator authentication requires both configured passwords. Under **Admin → Allow new account registration**, administrators can close or reopen signup across connected installations without affecting existing logins. The Admin tab can open and copy workspaces, reset member
 passwords, or disable accounts. Administrators can also correct starting cash and approve negative cash during ledger replay. Encrypted backups and the shared fundamentals cache sync periodically
 and can be triggered from **Admin → Sync now**. Keep one writer per workspace; conflicting backup updates are reported
 rather than overwritten. If the repository is public, anyone can see the unencrypted fundamentals cache and the filenames
@@ -135,7 +135,7 @@ Two separate things, using two usernames:
 - **Option book** (`#/optionbook/ID`, `vmi/options/payoff.py`, `book.py`): payoff curves, breakevens, greeks and price x IV x date
   grids, saved after every option trade and daily, recomputable with no IBKR connection.
 - **Plans** (`#/plans/ID`, `vmi/paper/autotrade.py`): tranche levels per stock, sizing by watchlist size (default) / target count /
-  manual $, auto-fill or alert-only per portfolio, regular hours only, offline backfill from daily bars (dated that day).
+  manual $, auto-fill or alert-only per portfolio, regular hours only, offline backfill from daily bars (dated that day). Buy levels can repeat if allocation remains; the default three-weekday cooldown applies only to the same level (editable in Plans).
 - Design and backend entry points: `docs/LEDGER_AUTOMATION_PLAN.md`.
 
 ## Calibration vs Adam

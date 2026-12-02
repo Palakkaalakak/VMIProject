@@ -91,11 +91,12 @@ def test_backfill_while_offline_and_gap_down(pid):
     bars.iloc[5, :] = [82.0, 84.0, 80.0, 83.0]       # gaps below 85 → fill at the open 82
     ev = autotrade.run(pid, quote_fn=quote(100), history_fn=lambda s: bars, in_session=lambda: True)
     t = sorted(_trades(pid), key=lambda r: r["ts"])
-    assert [e["event"] for e in ev] == ["backfill_buy", "backfill_buy"]
-    assert [round(r["mid"], 2) for r in t] == [95.0, 82.0] and all(r["source"] == "auto-backfill" for r in t)
+    assert [e["event"] for e in ev] == ["backfill_buy"] * 3
+    assert [round(r["mid"], 2) for r in t] == [95.0, 82.0, 82.0] and all(r["source"] == "auto-backfill" for r in t)
     assert t[0]["ts"][:10] == str(days[2].date()) and "gapped" in t[1]["note"]
+    assert sum(r["qty"] for r in t) * 82 <= 10_000.01
     assert ledger.verify(pid)["ok"]
-    assert autotrade.get_plans(pid)[0]["status"] == "done"
+    assert autotrade.get_plans(pid)[0]["status"] == "active"
 
 
 def test_sell_level_over_iv(pid):
@@ -141,85 +142,70 @@ def test_hand_entered_order_at_a_level_fills_it_so_automation_does_not_double_bu
     assert len(_trades(pid)) == 1                                   # level 95 not bought again
 
 
-def _bars(days_back, rows):
-    days = pd.bdate_range(date.today() - timedelta(days=days_back), date.today() - timedelta(days=1))
-    b = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0}, index=days)
-    for i, vals in rows.items():
-        b.iloc[i, :] = vals
-    return b
+def test_live_cooldown_is_per_tranche_and_done_plans_can_repeat(pid):
+    autotrade.update_settings(pid, {"auto_trade": True, "backfill": False})
+    autotrade.upsert_plan(pid, "AAA", allocation=10_000, buy_levels=[110, 100, 90, 80], status="done")
+    for price in [110, 100, 80]:
+        ledger.add_trade(pid, {"symbol": "AAA", "side": "BUY", "qty": 1, "price": price,
+                               "ts": "2026-11-16T18:00:00Z"}, reason="earlier tranche")
+
+    def run(day, price):
+        return autotrade.run(pid, quote_fn=quote(price), history_fn=no_history, in_session=lambda: True,
+                             now=datetime(2026, 11, day, 18, tzinfo=timezone.utc))
+
+    # Yesterday's fourth tranche and the higher levels do not prevent a first third-tranche buy.
+    assert [e["event"] for e in run(17, 90)] == ["auto_buy"]
+    assert _trades(pid)[0]["context"]["plan"]["level"] == 2
+    assert not run(18, 90)
+    assert len([t for t in _trades(pid) if t["source"] == "auto"]) == 1
+    run(20, 90)
+    third = [t for t in _trades(pid) if (t.get("context") or {}).get("plan", {}).get("level") == 2]
+    assert len(third) == 2
+    assert autotrade.get_plans(pid)[0]["status"] == "active"
 
 
-def test_gap_through_three_tranches_fills_one_then_staggers_the_rest(pid):
-    from sqlalchemy import select
-    autotrade.update_settings(pid, {"auto_trade": True, "gap_stagger_days": 2})
-    autotrade.upsert_plan(pid, "AAA", buy_levels=[{"price": 95, "fraction": 0.4}, {"price": 90, "fraction": 0.3},
-                                                  {"price": 85, "fraction": 0.3}], intrinsic_value=150)
-    with store.session() as s:
-        p = s.scalar(select(store.TranchePlan))
-        p.last_checked = datetime.now(timezone.utc) - timedelta(days=20)
-        s.commit()
-    bars = _bars(19, {})
-    n = len(bars)
-    bars.iloc[3, :] = [84.0, 85.0, 83.0, 84.0]          # gaps below all three levels
-    for i in range(4, n):                                # and stays there
-        bars.iloc[i, :] = [84.0, 85.0, 83.0, 84.0]
-    ev = autotrade.run(pid, quote_fn=quote(84), history_fn=lambda s: bars, in_session=lambda: True)
-    t = sorted(_trades(pid), key=lambda r: r["ts"])
-    gap_day = bars.index[3].date()
-    assert [e["event"] for e in ev].count("gap_stagger") == 1
-    assert len(t) == 3
-    d = [r["ts"][:10] for r in t]
-    assert d[0] == str(gap_day)                                          # tranche 1 on the gap day
-    import numpy as np
-    assert d[1] == str(np.busday_offset(str(gap_day), 2)) and d[2] == str(np.busday_offset(str(gap_day), 4))
-    assert [r["context"]["plan"]["level"] for r in t] == [0, 1, 2]
-    assert ledger.verify(pid)["ok"]
+@pytest.mark.parametrize("mode", ["additive", "update", "full"])
+def test_backdate_fills_distinct_levels_and_repeats_only_after_configured_wait(pid, mode):
+    autotrade.update_settings(pid, {"tranche_cooldown_days": 2})
+    autotrade.upsert_plan(pid, "AAA", auto=True, allocation=8_000, buy_levels=[
+        {"price": 95, "fraction": .15}, {"price": 85, "fraction": .15}])
+    bars = pd.DataFrame([{"open": 84, "high": 90, "low": 80}] * 3,
+                        index=["2026-11-16", "2026-11-17", "2026-11-18"])
+    kwargs = dict(mode=mode, now=datetime(2026, 11, 19, 18, tzinfo=timezone.utc), history_fn=lambda _: bars)
+    result = autotrade.backdate(pid, 10, **kwargs)
+    assert [(e["day"], e["level"]) for e in result["events"]] == [
+        ("2026-11-16", 95), ("2026-11-16", 85), ("2026-11-18", 95), ("2026-11-18", 85)]
+    assert "same-tranche cooldown" in result["reasons"]["AAA"][0]
+    assert autotrade.backdate(pid, 10, **kwargs)["buys"] == 0
 
 
-def test_gap_stagger_waits_when_price_rebounds_and_can_be_switched_off(pid):
-    from sqlalchemy import select
-    autotrade.update_settings(pid, {"auto_trade": True, "gap_stagger_days": 2})
-    autotrade.upsert_plan(pid, "AAA", buy_levels=[{"price": 95, "fraction": 0.5}, {"price": 90, "fraction": 0.5}],
-                          intrinsic_value=150)
-    with store.session() as s:
-        s.scalar(select(store.TranchePlan)).last_checked = datetime.now(timezone.utc) - timedelta(days=12)
-        s.commit()
-    bars = _bars(11, {})
-    bars.iloc[1, :] = [88.0, 89.0, 87.0, 88.0]          # gap through both levels, then straight back to 100
-    autotrade.run(pid, quote_fn=quote(100), history_fn=lambda s: bars, in_session=lambda: True)
-    assert len(_trades(pid)) == 1                                       # second tranche released but price is above 90
-    lv = autotrade.get_plans(pid)[0]["buy_levels"]
-    assert lv[1]["status"] == "pending"
-    # switched off: both fill on the gap day
-    engine.reset_portfolio(pid)
-    autotrade.delete_plan(pid, "AAA")
-    autotrade.update_settings(pid, {"gap_stagger_days": 0})
-    autotrade.upsert_plan(pid, "AAA", buy_levels=[{"price": 95, "fraction": 0.5}, {"price": 90, "fraction": 0.5}], intrinsic_value=150)
-    with store.session() as s:
-        s.scalar(select(store.TranchePlan)).last_checked = datetime.now(timezone.utc) - timedelta(days=12)
-        s.commit()
-    autotrade.run(pid, quote_fn=quote(100), history_fn=lambda s: bars, in_session=lambda: True)
-    assert len(_trades(pid)) == 2
+def test_paused_plan_stays_out_of_live_and_recovery_until_resumed(pid):
+    autotrade.upsert_plan(pid, "AAA", auto=True, buy_levels=[95])
+    paused = autotrade.upsert_plan(pid, "AAA", status="paused")
+    assert autotrade.run(pid, quote_fn=quote(94), history_fn=no_history, in_session=lambda: True) == []
+    assert autotrade.backdate(pid, 10, mode="additive", history_fn=lambda _: pytest.fail("paused plan was scanned"))["buys"] == 0
+    resumed = autotrade.upsert_plan(pid, "AAA", status="active")
+    assert resumed["buy_levels"] == paused["buy_levels"]
+    assert resumed["last_checked"] >= paused["last_checked"]
 
 
-def test_live_gap_fills_one_now_and_schedules_the_rest(pid):
-    autotrade.update_settings(pid, {"auto_trade": True, "gap_stagger_days": 3})
+def test_alert_only_levels_can_alert_independently_without_buying(pid):
     autotrade.upsert_plan(pid, "AAA", buy_levels=[95, 90, 85], intrinsic_value=150)
     ev = autotrade.run(pid, quote_fn=quote(84), history_fn=no_history, in_session=lambda: True)
-    assert len(_trades(pid)) == 1
-    lv = autotrade.get_plans(pid)[0]["buy_levels"]
-    assert [l["status"] for l in lv] == ["filled", "scheduled", "scheduled"] and lv[2]["fill_after"] > lv[1]["fill_after"]
-    assert any(e["event"] == "gap_stagger" for e in ev)
+    assert not _trades(pid)
+    assert [e["level"] for e in ev] == [95, 90, 85]
 
 
-def test_alert_only_plan_staggers_a_gap_too(pid):
-    autotrade.update_settings(pid, {"auto_trade": False, "gap_stagger_days": 3})
-    autotrade.upsert_plan(pid, "AAA", buy_levels=[95, 90, 85], intrinsic_value=150)
-    ev = autotrade.run(pid, quote_fn=quote(84), history_fn=no_history, in_session=lambda: True)
-    assert _trades(pid) == []                                            # alert only: nothing is bought
-    lv = autotrade.get_plans(pid)[0]["buy_levels"]
-    assert [l["status"] for l in lv] == ["alerted", "scheduled", "scheduled"] and lv[2]["fill_after"] > lv[1]["fill_after"]
-    assert any(e["event"] == "gap_stagger" for e in ev)
+def test_manual_sized_tranche_uses_same_cooldown(pid, monkeypatch):
+    autotrade.upsert_plan(pid, "AAA", buy_levels=[95, 85], allocation=4_000)
+    mark = [85]
+    monkeypatch.setattr(engine, "_stock_quote", lambda s: quote(mark[0])(s))
+    buy = lambda: autotrade.buy_manual_tranche(pid, "AAA", 1.0, "", 0.0, {"source": "manual"})
+    assert buy()["trade"]["context"]["plan"]["level"] == 1
+    with pytest.raises(autotrade.PlanError, match="same-tranche cooldown"):
+        buy()
+    mark[0] = 95
+    assert buy()["trade"]["context"]["plan"]["level"] == 0
 
 
 def test_one_click_sizing_follows_the_stated_levels(pid):
@@ -364,7 +350,7 @@ def test_backdater_fetches_histories_in_parallel_and_isolates_provider_errors(pi
 
     autotrade.upsert_plan(pid, "AAA", buy_levels=[100])
     autotrade.upsert_plan(pid, "BBB", buy_levels=[100])
-    autotrade.upsert_plan(pid, "CCC", buy_levels=[{"price": 100, "status": "skipped"}])
+    autotrade.upsert_plan(pid, "CCC", buy_levels=[])
     barrier = Barrier(2, timeout=5)
     bars = _day_bars([(99, 98)])
     calls = []
@@ -479,6 +465,18 @@ def test_recovery_sizes_against_current_mark_not_historical_price(pid, mode, hel
         assert fills[0]["qty"] * fills[0]["price"] <= 1_250
 
 
+def test_recovery_can_use_remaining_allocation_below_old_minimum(pid):
+    now = datetime(2026, 11, 20, 20, tzinfo=timezone.utc)
+    ledger.add_trade(pid, {"symbol": "AAA", "side": "BUY", "qty": 9.9, "price": 110,
+                           "ts": "2026-11-19T18:00:00Z"}, reason="position nearly full")
+    autotrade.upsert_plan(pid, "AAA", auto=True, allocation=1_000, buy_levels=[95])
+    bars = pd.DataFrame([{"open": 100, "high": 105, "low": 94}], index=["2026-11-18"])
+    out = autotrade.backdate(pid, 10, mode="additive", now=now, history_fn=lambda _: bars)
+    assert out["buys"] == 1
+    qty = next(t["qty"] for t in _trades(pid) if t["source"] == "auto-backfill")
+    assert 0 < qty <= .1
+
+
 @pytest.mark.parametrize("create_plan_first", [True, False])
 def test_recovery_matches_repeated_buys_to_one_support_and_leaves_other_levels_open(pid, create_plan_first):
     now = datetime(2026, 11, 20, 20, tzinfo=timezone.utc)
@@ -496,17 +494,15 @@ def test_recovery_matches_repeated_buys_to_one_support_and_leaves_other_levels_o
     assert low["trade_id"] != high["trade_id"] and low["fill_price"] == 85
 
 
-def test_recovery_does_not_reopen_an_exited_position(pid):
+def test_recovery_blocks_insertion_too_close_to_later_buy_at_same_level(pid):
     now = datetime(2026, 11, 20, 20, tzinfo=timezone.utc)
-    for side, day, price in [("BUY", 16, 95), ("SELL", 19, 110)]:
-        ledger.add_trade(pid, {"symbol": "AAA", "side": side, "qty": 10, "price": price,
-                               "ts": f"2026-11-{day}T18:00:00Z"}, reason="prior position")
-    autotrade.upsert_plan(pid, "AAA", auto=True, buy_levels=[95])
-    bars = pd.DataFrame([{"open": 100, "high": 105, "low": 94}], index=["2026-11-18"])
-    before = _trades(pid)
+    ledger.add_trade(pid, {"symbol": "AAA", "side": "BUY", "qty": 5, "price": 85,
+                           "ts": "2026-11-19T18:00:00Z"}, reason="later fourth tranche")
+    autotrade.upsert_plan(pid, "AAA", auto=True, buy_levels=[95, 85])
+    bars = pd.DataFrame([{"open": 100, "high": 105, "low": 84}], index=["2026-11-18"])
     result = autotrade.backdate(pid, 10, mode="additive", now=now, history_fn=lambda _: bars)
-    assert result["buys"] == 0 and _trades(pid) == before
-    assert "position was closed" in result["reasons"]["AAA"][0]
+    assert [(e["level"], e["day"]) for e in result["events"]] == [(95, "2026-11-18")]
+    assert "85.00: same-tranche cooldown" in result["reasons"]["AAA"][0]
 
 
 def test_recovery_does_not_spend_reserved_cash_or_settle_options(pid, monkeypatch):
@@ -523,7 +519,7 @@ def test_recovery_does_not_spend_reserved_cash_or_settle_options(pid, monkeypatc
     assert "insufficient free cash" in result["reasons"]["AAA"][0]
 
 
-def test_recovery_respects_existing_schedule_and_execution_price_iv(pid):
+def test_recovery_clears_old_gap_schedule_and_checks_execution_price_iv(pid):
     now = datetime(2026, 11, 20, 20, tzinfo=timezone.utc)
     plan = autotrade.upsert_plan(pid, "AAA", auto=True, intrinsic_value=95.01, buy_levels=[95])
     with store.session() as s:
@@ -533,9 +529,11 @@ def test_recovery_respects_existing_schedule_and_execution_price_iv(pid):
     bars = pd.DataFrame([{"open": 94, "high": 100, "low": 93}, {"open": 100, "high": 103, "low": 94}],
                         index=["2026-11-18", "2026-11-19"])
     result = autotrade.backdate(pid, 10, mode="additive", now=now, history_fn=lambda _: bars)
-    assert result["buys"] == 0 and not _trades(pid)
-    assert "scheduled for" in result["reasons"]["AAA"][0]
-    assert "not below IV" in result["reasons"]["AAA"][1]
+    assert result["buys"] == 1 and result["events"][0]["day"] == "2026-11-18"
+    # With the legacy schedule gone, a separate symbol still must pass the execution-price IV gate.
+    autotrade.upsert_plan(pid, "BBB", auto=True, intrinsic_value=95.01, buy_levels=[95])
+    result = autotrade.backdate(pid, 10, mode="additive", now=now, history_fn=lambda _: bars.tail(1))
+    assert result["buys"] == 0 and "not below IV" in result["reasons"]["BBB"][0]
 
 
 def test_backdater_update_retries_incomplete_scan_and_excludes_today(pid):

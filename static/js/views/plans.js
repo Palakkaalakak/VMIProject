@@ -52,7 +52,7 @@ async function draw(root, id) {
         <fieldset><legend>Automation defaults</legend><div class="grid">
           <label>When a plan follows the portfolio <select name="auto_trade"><option value="false" ${c.auto_trade ? "" : "selected"}>Notify me only</option><option value="true" ${c.auto_trade ? "selected" : ""}>Fill eligible paper orders</option></select></label>
           <label>Live checks during regular hours only <select name="market_hours_only"><option value="true" ${c.market_hours_only ? "selected" : ""}>Yes</option><option value="false" ${c.market_hours_only ? "" : "selected"}>No</option></select></label>
-          <label>Trading days between gapped tranches <input name="gap_stagger_days" type="number" min="0" max="30" required value="${c.gap_stagger_days ?? 3}"></label>
+          <label>Weekdays between buys at the same tranche <input name="tranche_cooldown_days" type="number" min="0" max="30" required value="${c.tranche_cooldown_days ?? 3}"><small>0 allows buys on consecutive sessions. The same level can fill at most once per session.</small></label>
           <label>Recover offline fills routinely <select name="backfill"><option value="true" ${c.backfill ? "selected" : ""}>Yes (backdated)</option><option value="false" ${c.backfill ? "" : "selected"}>No</option></select></label>
         </div></fieldset>
         <button class="primary">Save defaults</button>
@@ -87,9 +87,15 @@ async function draw(root, id) {
     { key: "buy", label: "Buy levels", render: (r) => levels(r.buy_levels, "buy") },
     { key: "sell", label: "Sell levels", render: (r) => levels(r.sell_levels, "sell") },
     { key: "last_checked", label: "Checked", render: (r) => esc(String(r.last_checked || "").slice(0, 16).replace("T", " ")) },
-    { key: "_a", label: "", render: () => `<button class="small secondary" data-action="edit">Edit</button> <button class="small secondary" data-action="hist">History</button> <button class="small danger" data-action="del">Delete</button>` },
+    { key: "_a", label: "", render: (r) => `<button class="small secondary" data-action="edit">Edit</button> <button class="small secondary" data-action="pause">${r.status === "paused" ? "Resume" : "Pause"}</button> <button class="small secondary" data-action="hist">History</button> <button class="small danger" data-action="del">Delete</button>` },
   ], d.plans, { empty: "No stock plans yet. Use the auto-plan creator or set your own levels.", actions: {
     edit: (r) => editModal(root, id, r), hist: (r) => modal(`${r.symbol} history`, `<pre class="small">${esc(JSON.stringify(r.history, null, 1))}</pre>`),
+    pause: (r, b) => run(b, async () => {
+      const status = r.status === "paused" ? "active" : "paused";
+      await api.savePlan(id, { symbol: r.symbol, status });
+      toast(status === "paused" ? "Plan paused" : "Plan resumed", "ok");
+      await draw(root, id);
+    }),
     del: (r, b) => confirm(`Delete the plan for ${r.symbol}?`) && run(b, async () => { await api.deletePlan(id, r.symbol); draw(root, id); }) } }));
   const settingsForm = $("#pl-set", root);
   const sizing = () => {
@@ -114,7 +120,7 @@ async function draw(root, id) {
       await api.savePfSettings(id, { auto_trade: f.auto_trade.value === "true", sizing_mode: f.sizing_mode.value, watchlist_id: num(f.watchlist_id.value),
         ...(f.manual_allocation.disabled ? {} : { manual_allocation: num(f.manual_allocation.value) }),
         ...(f.target_positions.disabled ? {} : { target_positions: +f.target_positions.value }),
-        tranches: +f.tranches.value, dynamic_tranches: f.dynamic_tranches.value === "true", market_hours_only: f.market_hours_only.value === "true", backfill: f.backfill.value === "true", gap_stagger_days: +f.gap_stagger_days.value });
+        tranches: +f.tranches.value, dynamic_tranches: f.dynamic_tranches.value === "true", market_hours_only: f.market_hours_only.value === "true", backfill: f.backfill.value === "true", tranche_cooldown_days: +f.tranche_cooldown_days.value });
       toast("Defaults saved", "ok"); await draw(root, id);
     });
   });
@@ -204,7 +210,7 @@ function confirmBackdate(id, mode, days, checkpoint, refresh) {
   const window = mode === "update" && checkpoint ? `since the ${esc(checkpoint)} checkpoint` : `over the last ${days} calendar days`;
   const m = modal(RECOVERY[mode], `<div class="plan-dialog">
     <p>Scan completed daily bars ${window}.</p>
-    <p>${mode === "full" ? "This can add buys and sells, even for plans set to Alert only. It can also import plans from your linked watchlist." : "Add eligible paper buys for automatic plans only. The scan checks prior buys, available cash, and remaining position size. It skips touches from positions you later closed. No sells or edits to existing orders; added fills can change historical totals."}</p>
+    <p>${mode === "full" ? "This can add buys and sells, even for plans set to Alert only. It can also import plans from your linked watchlist." : "Add eligible paper buys for automatic plans only. The scan checks prior buys, available cash, and remaining position size. Different tranches have independent cooldowns. No sells or edits to existing orders; added fills can change historical totals."}</p>
     <button type="button" class="primary" data-confirm>Scan and add paper fills</button></div>`);
   $("[data-confirm]", m.el).addEventListener("click", (e) => run(e.currentTarget, async () => {
     const result = await api.runPlans(id, days, mode);
@@ -256,7 +262,7 @@ function editModal(root, id, r) {
     run(e.submitter, async () => {
       await api.savePlan(id, { symbol: f.symbol.value, intrinsic_value: num(f.iv.value), require_below_iv: f.below.value === "true", allocation: num(f.alloc.value),
         multiplier: +f.mult.value || 1, auto: f.auto.value === "" ? null : f.auto.value === "true", buy_levels: parse(f.buy.value), sell_levels: parse(f.sell.value),
-        notes: f.notes.value, status: "active" });
+        notes: f.notes.value, ...(!r ? { status: "active" } : {}) });
       m.close(); toast("Plan saved", "ok"); draw(root, id);
     });
   });
