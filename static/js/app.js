@@ -42,11 +42,13 @@ async function navigate() {
   $$("#main-nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === route));
   try {
     current?.destroy?.();
+    current = null;
+    // Detach the previous view so its pending requests can't overwrite the next tab.
+    const root = document.createElement("div");
+    $("#view").replaceChildren(root);
     const mod = await ROUTES[route].load();
     if (id !== navigation || !account) return;
     current = mod;
-    const root = $("#view");
-    root.innerHTML = "";
     await mod.render(root, params, account);
   } catch (e) {
     if (id === navigation && account) $("#view").innerHTML = `<div class="card error">Failed to load view: ${esc(e.message)}</div>`;

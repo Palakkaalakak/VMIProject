@@ -72,7 +72,13 @@ async function draw(root, id) {
         <button type="button" id="pl-add" class="secondary">Add missed buys</button></div>
       <details><summary>Advanced: full Backdater</summary><p class="small muted">The original scan runs over the selected lookback. It can add both buys and sells, including on alert-only plans, and import missing plans from the linked watchlist.</p>
         <button type="button" id="pl-bd" class="secondary">Run full Backdater</button></details>
-    </section>`;
+    </section>
+    <section class="card"><details id="pl-entry-timing">
+      <summary><b>Entry timing: buy on the touch or wait for confirmation?</b></summary>
+      ${c.auto_trade ? `<p class="small muted">Manual entry timing is paused while automatic paper orders are enabled for this portfolio.</p>`
+        : `<div data-timing-prompts></div><div data-timing-stats></div>`}
+    </details></section>`;
+  if (!c.auto_trade) bindEntryTiming($("#pl-entry-timing", root), id);
   $("#pl-table", root).appendChild(table([
     { key: "symbol", label: "Stock", render: (r) => `<a href="#/analysis/${esc(r.symbol)}"><b>${esc(r.symbol)}</b></a>` },
     { key: "status", label: "Status" },
@@ -125,6 +131,50 @@ async function draw(root, id) {
   $("#pl-auto", root).addEventListener("click", () => openCreator(true));
   $("#pl-import", root).addEventListener("click", () => openCreator(false));
   $("#pl-run", root).addEventListener("click", (e) => run(e.currentTarget, async () => { const ev = await api.runPlans(id); toast(ev.length ? `${ev.length} event(s): ${ev.map((x) => x.event).join(", ")}` : "Nothing to do", "ok"); await draw(root, id); }));
+}
+
+const pct = (v, d = 1) => (v == null ? "—" : `${(v * 100).toFixed(d)}%`);
+const GROUP_NAMES = { on_touch: "Bought on the touch", confirmed: "Bought after confirmation", special: "Bought for another reason",
+  untyped: "Bought (no type recorded)", waited_no_entry: "Waited, never bought" };
+
+function timingPrompts(prompts) {
+  return prompts.length ? `<div class="note"><b>Still waiting for confirmation?</b> (asked at most every 2 days; no answer counts as waiting)
+    ${prompts.map((t) => `<div class="inline" data-touch="${t.id}"><a href="#/analysis/${esc(t.symbol)}"><b>${esc(t.symbol)}</b></a> touched ${fmt.money(t.level)} on ${esc(String(t.touched_at).slice(0, 10))} (price ${fmt.money(t.touch_price)})
+      <button class="small" data-wait="1">Yes, waiting</button><button class="small secondary" data-wait="0">No</button></div>`).join("")}</div>` : `<p class="small muted">No manual confirmations are due.</p>`;
+}
+
+function timingStats(st) {
+  const rows = Object.entries(st.groups).filter(([, g]) => g.n).map(([k, g]) => `<tr><td>${esc(GROUP_NAMES[k] || k)}</td><td class="num">${g.n}</td>
+    <td class="num">${pct(g.avg_cost_vs_touch)}</td><td class="num">${pct(g.avg_ret20)}</td><td class="num">${pct(g.avg_ret60)}</td>
+    <td class="num">${pct(g.breakdown_rate, 0)}</td><td class="num">${pct(g.missed_rate, 0)}</td></tr>`).join("");
+  return `<p class="small">${esc(st.verdict)}</p>
+    ${rows ? `<table class="compact"><thead><tr><th></th><th>Touches</th><th>Paid vs touch price</th><th>20-bar return</th><th>60-bar return</th><th>Broke down</th><th>Rallied unbought</th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<p class="muted small">No finished touches yet. Touches are recorded when a watchlist support or a plan level is reached; when you buy, say how (on touch / confirmed / special) in the trade form.</p>`}
+    <p class="small muted">${esc(Object.entries(st.definitions || {}).map(([k, v]) => `${k.replace("_", " ")}: ${v}`).join(" · "))}. Evidence for you, not an Adam rule. ${st.open_now} touch(es) still open across the workspace.</p>`;
+}
+
+function bindEntryTiming(details, id) {
+  details.addEventListener("toggle", () => {
+    if (!details.open || !details.isConnected || details.dataset.loaded) return;
+    details.dataset.loaded = "1";
+    const prompts = $("[data-timing-prompts]", details), stats = $("[data-timing-stats]", details);
+    prompts.innerHTML = loading();
+    stats.innerHTML = loading();
+    api.touchPrompts(id).then((rows) => {
+      prompts.innerHTML = timingPrompts(rows);
+      prompts.querySelectorAll("[data-wait]").forEach((b) => b.addEventListener("click", () => run(b, async () => {
+        const row = b.closest("[data-touch]");
+        await api.touchAnswer(row.dataset.touch, b.dataset.wait === "1", id);
+        row.remove();
+        if (!prompts.querySelector("[data-touch]")) prompts.innerHTML = timingPrompts([]);
+      })));
+    }).catch(() => {
+      prompts.innerHTML = `<p class="small muted">Could not load manual confirmations. Reload Plans to retry.</p>`;
+    });
+    api.touchStats().then((result) => { stats.innerHTML = timingStats(result); }).catch(() => {
+      stats.innerHTML = `<p class="small muted">Could not load entry-timing statistics. Reload Plans to retry.</p>`;
+    });
+  });
 }
 
 function creator(id, options, hasLists, auto, checkpoint, refresh) {
