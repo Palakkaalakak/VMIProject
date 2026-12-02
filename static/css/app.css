@@ -266,3 +266,15 @@ ul.pie-legend { min-width: 200px; } .pie-legend li { display: flex; align-items:
 .plan-recovery details { margin-top: .85rem; }
 .plan-dialog p { margin: 0; }
 @media (max-width: 740px) { .plan-paths { grid-template-columns: minmax(0, 1fr); gap: 0; } }
+
+/* Options signals intentionally use the browser's blocking modal layer. */
+.opportunity-alert {
+  width: min(40rem, calc(100% - 2rem));
+  border: 1px solid var(--border, #68788d);
+  border-radius: 1rem;
+  padding: clamp(1.25rem, 4vw, 2.5rem);
+  color: var(--text, #f0f4fa);
+  background: var(--panel, #172133);
+  box-shadow: 0 1rem 4rem #0008;
+}
+.opportunity-alert::backdrop { background: rgba(0, 0, 0, 0.78); }

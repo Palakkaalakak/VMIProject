@@ -2,7 +2,7 @@
 // To add a view: create static/js/views/<name>.js exporting render(root, params) [and optional destroy()],
 // then add one entry to ROUTES and one <a data-view> in index.html.
 import { api } from "./api.js";
-import { $, $$, esc, toast } from "./ui.js";
+import { $, $$, esc, optionAlertHref, toast } from "./ui.js";
 import { refreshPortfolios } from "./state.js";
 import { loginForm, setupForm } from "./login.js";
 
@@ -27,10 +27,16 @@ const DEFAULT = "analysis";
 let current = null, account, navigation = 0;
 
 function parse() {
-  const [path] = location.hash.replace(/^#\/?/, "").split("?");
+  const [path, query] = location.hash.replace(/^#\/?/, "").split("?");
   const [name, arg] = path.split("/");
   const route = ROUTES[name] ? name : DEFAULT;
   const params = arg && ROUTES[route].param ? { [ROUTES[route].param]: decodeURIComponent(arg) } : {};
+  if (route === "options") {
+    const search = new URLSearchParams(query);
+    for (const key of ["portfolio_id", "expiry", "strategy", "strike"]) {
+      if (search.has(key)) params[key] = search.get(key);
+    }
+  }
   return { route, params };
 }
 
@@ -77,17 +83,52 @@ async function pollHealth() {
   }
 }
 
-let lastAlertId = 0;
+let lastAlertId = 0, alertsInitialized = false, opportunityDialog;
+const acknowledged = new Set();
+
+function showOpportunity(a) {
+  if (opportunityDialog) return;
+  const dialog = document.createElement("dialog");
+  dialog.className = "opportunity-alert";
+  dialog.setAttribute("aria-labelledby", "opportunity-title");
+  dialog.innerHTML = `<h2 id="opportunity-title">Options opportunity: ${esc(a.symbol)}</h2>
+    <p>${esc(a.message)}</p><p class="muted">An alert only. No paper or live order was placed.</p>
+    <div class="inline"><a class="button primary" href="${esc(optionAlertHref(a))}">Review in Options</a>
+    <button class="secondary" type="button">Dismiss</button></div>`;
+  const finish = () => {
+    acknowledged.add(a.id);
+    dialog.close();
+    dialog.remove();
+    opportunityDialog = null;
+    api.markSeen([a.id]).catch(() => {});
+  };
+  $("button", dialog).onclick = finish;
+  $("a", dialog).onclick = finish;
+  dialog.addEventListener("cancel", (e) => { e.preventDefault(); finish(); });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  opportunityDialog = dialog;
+}
+
 async function pollAlerts() {
   try {
+    const owner = account;
     const unseen = await api.alerts();
+    if (!account || owner !== account) return;
     const fresh = unseen.filter((a) => !a.seen);
     const badge = $("#alert-count");
     badge.hidden = !fresh.length;
     badge.textContent = fresh.length;
-    for (const a of fresh.filter((a) => a.id > lastAlertId).reverse()) {
-      if (lastAlertId) notify(a);            // don't spam on first load
+    const opportunity = fresh.find((a) => {
+      if (a.kind !== "option_opportunity" || acknowledged.has(a.id) || !a.ts) return false;
+      const ts = Date.parse(/(?:Z|[+-]\d{2}:\d{2})$/.test(a.ts) ? a.ts : `${a.ts}Z`);
+      return Date.now() - ts <= 60 * 60 * 1000;
+    });
+    if (opportunity) showOpportunity(opportunity);
+    if (alertsInitialized) {
+      for (const a of fresh.filter((a) => a.id > lastAlertId && a.kind !== "option_opportunity").reverse()) notify(a);
     }
+    alertsInitialized = true;
     lastAlertId = Math.max(lastAlertId, ...unseen.map((a) => a.id), 0);
   } catch { /* server offline — health poll reports it */ }
 }
@@ -105,6 +146,9 @@ $("#quick-search").addEventListener("submit", (e) => {
 window.addEventListener("hashchange", navigate);
 async function showLogin(message) {
   account = null;
+  opportunityDialog?.remove();
+  opportunityDialog = null;
+  acknowledged.clear();
   navigation++;
   current?.destroy?.();
   current = null;
@@ -127,6 +171,7 @@ async function showLogin(message) {
 async function enter(user) {
   account = user;
   lastAlertId = 0;
+  alertsInitialized = false;
   document.body.dataset.workspace = user.workspace;
   $("#account-label").textContent = user.username === user.workspace ? user.username : `${user.username} · ${user.workspace}`;
   $("#mode-btn").hidden = !user.admin;

@@ -1,6 +1,6 @@
 // Alerts: watchlist notifications (price reached a buy level, dropped below IV). Polled by app.js.
 import { api } from "../api.js";
-import { esc, fmt, loading, run, table } from "../ui.js";
+import { esc, fmt, loading, optionAlertHref, run, table } from "../ui.js";
 
 export async function render(root) {
   root.innerHTML = loading();
@@ -9,7 +9,7 @@ export async function render(root) {
     <button id="al-check" class="secondary">Check now</button><button id="al-seen" class="secondary">Mark all seen</button></div><div id="al-list"></div></section>`;
   root.querySelector("#al-list").appendChild(table([
     { key: "ts", label: "Time", render: (r) => esc(String(r.ts || "").replace("T", " ").slice(0, 19)) },
-    { key: "symbol", label: "Ticker", render: (r) => `<a href="#/analysis/${esc(r.symbol)}"><b>${esc(r.symbol)}</b></a>` },
+    { key: "symbol", label: "Ticker", render: (r) => `<a href="${r.kind === "option_opportunity" ? esc(optionAlertHref(r)) : `#/analysis/${encodeURIComponent(r.symbol)}`}"><b>${esc(r.symbol)}</b></a>` },
     { key: "kind", label: "Kind" },
     { key: "message", label: "Message" },
     { key: "price", label: "Price", cls: "num", render: (r) => fmt.money(r.price) },

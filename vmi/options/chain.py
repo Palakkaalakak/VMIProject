@@ -15,7 +15,7 @@ import logging
 import math
 import threading
 import time
-from dataclasses import asdict
+from collections import OrderedDict
 from datetime import date, datetime
 
 from vmi.config import get_settings
@@ -26,7 +26,19 @@ from vmi.data.models import OptionQuote
 log = logging.getLogger("vmi.options")
 _lock = threading.Lock()
 _snapshots: dict[str, dict[str, dict]] = {}   # chain key -> contract key -> last good row
+_loads = tuple(threading.Lock() for _ in range(64))
+_ib_slots = threading.BoundedSemaphore(2)
+_results = OrderedDict()
 RISK_FREE = 0.04
+
+
+def _ib_params(symbol):
+    return get_cache().get_or_set(f"opt:ibdef:{symbol}", 6 * 3600, lambda: gateway().option_params(symbol))
+
+
+def _book(bid, ask):
+    return bid is not None and ask is not None and math.isfinite(bid) and math.isfinite(ask) and 0 < bid <= ask
+
 
 
 def _ck(symbol: str, expiry: str) -> str:
@@ -76,7 +88,7 @@ def expirations(symbol: str) -> list[str]:
         gw = gateway()
         if gw.connected:
             try:
-                p = gw.option_params(symbol)
+                p = _ib_params(symbol)
                 if p.get("expirations"):
                     return p["expirations"]
             except Exception as exc:
@@ -91,7 +103,9 @@ def expirations(symbol: str) -> list[str]:
 def _from_ib(symbol: str, expiry: str, spot: float, width: float,
              scope: tuple[float, float, str] | None = None) -> list[OptionQuote]:
     gw = gateway()
-    params = gw.option_params(symbol)
+    params = _ib_params(symbol)
+    if params.get("multiplier", "100") != "100":
+        return []
     low, high, right = scope or (spot * (1 - width), spot * (1 + width), None)
     strikes = sorted(k for k in params.get("strikes", []) if low <= k <= high)
     limit = 80 if scope else 40  # one right for a scan, both for the ordinary chain
@@ -100,7 +114,8 @@ def _from_ib(symbol: str, expiry: str, spot: float, width: float,
             strikes = [strikes[round(i * (len(strikes) - 1) / (limit - 1))] for i in range(limit)]
         else:
             strikes = sorted(sorted(strikes, key=lambda k: abs(k - spot))[:limit])
-    return gw.option_chain(symbol, expiry, strikes, rights=(right,)) if scope else gw.option_chain(symbol, expiry, strikes)
+    with _ib_slots:
+        return gw.option_chain(symbol, expiry, strikes, rights=(right,)) if scope else gw.option_chain(symbol, expiry, strikes)
 
 
 def _from_yahoo(symbol: str, expiry: str, spot: float, width: float,
@@ -116,7 +131,7 @@ def _from_yahoo(symbol: str, expiry: str, spot: float, width: float,
             continue
         for _, r in df.iterrows():
             k = float(r["strike"])
-            if not (low <= k <= high):
+            if r.get("contractSize", "REGULAR") != "REGULAR" or not (low <= k <= high):
                 continue
 
             def num(col):
@@ -129,17 +144,35 @@ def _from_yahoo(symbol: str, expiry: str, spot: float, width: float,
 
 
 def chain(symbol: str, expiry: str | None = None, width: float = 0.30, *,
-          scope: tuple[float, float, str] | None = None) -> dict:
-    """Full chain snapshot for one expiry: {symbol, expiry, spot, source, rows:[...], expirations, ms}."""
+          scope: tuple[float, float, str] | None = None, spot: float | None = None) -> dict:
     from vmi.data import market
 
-    t0 = time.time()
+    t0 = time.monotonic()
     symbol = symbol.upper()
-    exps = expirations(symbol)
-    if not exps:
-        raise ValueError(f"no listed options for {symbol}")
-    expiry = expiry or next((e for e in exps if (datetime.strptime(e, "%Y%m%d").date() - date.today()).days >= 25), exps[0])
-    spot = market.last_price(symbol) or 0.0
+    key = (symbol, expiry, scope if scope else width)
+    with _loads[hash(key) % len(_loads)]:
+        with _lock:
+            cached = _results.get(key)
+        if cached and time.monotonic() - cached[0] < get_settings().ttl_option_chain:
+            return {**cached[1], "ms": int((time.monotonic() - t0) * 1000)}
+        exps = expirations(symbol)
+        if not exps and not expiry:
+            raise ValueError(f"no listed options for {symbol}")
+        expiry = expiry or next((e for e in exps if _years_to(e) * 365 >= 26), exps[0])
+        dte = max((datetime.strptime(expiry, "%Y%m%d").date() - date.today()).days, 0)
+        spot = spot or market.last_price(symbol) or 0.0
+        result = _load_chain(symbol, expiry, width, scope, spot)
+        result.update(expirations=exps, dte=dte, ms=int((time.monotonic() - t0) * 1000))
+        if any(r["book_fresh"] for r in result["rows"]):
+            with _lock:
+                _results[key] = (time.monotonic(), result)
+                _results.move_to_end(key)
+                if len(_results) > 256:
+                    _results.popitem(last=False)
+        return result
+
+
+def _load_chain(symbol, expiry, width, scope, spot):
     rows, source = [], ""
     gw = gateway()
     if gw.connected:
@@ -147,24 +180,26 @@ def chain(symbol: str, expiry: str | None = None, width: float = 0.30, *,
             rows, source = _from_ib(symbol, expiry, spot, width, scope), "ib"
         except Exception as exc:
             log.info("IB chain failed %s %s: %s — falling back to Yahoo", symbol, expiry, exc)
-    if not rows:
+    if not any(_book(q.bid, q.ask) for q in rows):
         try:
-            rows, source = _from_yahoo(symbol, expiry, spot, width, scope), "yahoo"
+            fallback = _from_yahoo(symbol, expiry, spot, width, scope)
+            if fallback:
+                rows, source = fallback, "yahoo"
         except Exception as exc:
             log.warning("Yahoo chain failed %s %s: %s", symbol, expiry, exc)
-    merged = _merge(symbol, expiry, rows, spot, scope)
     return {"symbol": symbol, "expiry": expiry, "spot": spot, "source": source or "cache",
-            "expirations": exps, "dte": max((datetime.strptime(expiry, "%Y%m%d").date() - date.today()).days, 0),
-            "rows": merged, "ms": int((time.time() - t0) * 1000)}
+            "rows": _merge(symbol, expiry, rows, spot, scope, width)}
 
 
 def _merge(symbol: str, expiry: str, rows: list[OptionQuote], spot: float,
-           scope: tuple[float, float, str] | None = None) -> list[dict]:
+           scope: tuple[float, float, str] | None = None, width: float = 1.0) -> list[dict]:
     """Last-good merge + derived fields (mid, greeks fallback, yields for CSP/CC)."""
     key = _ck(symbol, expiry)
     t = _years_to(expiry)
     dte = max(t * 365 - 1, 1)
     with _lock:
+        if key not in _snapshots and len(_snapshots) >= 512:
+            _snapshots.pop(next(iter(_snapshots)))
         snap = _snapshots.setdefault(key, {})
         fresh = set()
         for q in rows:
@@ -172,19 +207,27 @@ def _merge(symbol: str, expiry: str, rows: list[OptionQuote], spot: float,
             fresh.add(ck)
             prev = snap.get(ck, {})
             d = q.to_dict()
+            d["book_fresh"] = _book(q.bid, q.ask)
+            d["signal_fresh"] = d["book_fresh"] and (q.delta is not None or bool(q.iv and q.iv > 0))
+            d["stale"] = not d["book_fresh"]
             for fld in ("bid", "ask", "last", "iv", "delta", "gamma", "theta", "vega", "open_interest", "volume"):
+                if fld == "delta" and q.iv and q.iv > 0:
+                    continue
                 if d.get(fld) is None and prev.get(fld) is not None:
                     d[fld] = prev[fld]
-                    d["stale"] = True
-            d.setdefault("stale", False)
+                    if fld in {"bid", "ask", "delta", "iv"} and not d["signal_fresh"]:
+                        d["stale"] = True
             d["ts"] = time.time()
             snap[ck] = d
         out = []
         for ck, d in snap.items():
             if scope and not (scope[0] <= d["strike"] <= scope[1] and d["right"] == scope[2]):
                 continue  # a narrow scan must not invalidate unrelated cached contracts
+            if not scope and spot and not (spot * (1 - width) <= d["strike"] <= spot * (1 + width)):
+                continue
+            d = dict(d)
             if ck not in fresh:
-                d["stale"] = True
+                d.update(stale=True, book_fresh=False, signal_fresh=False)
             bid, ask, last = d.get("bid"), d.get("ask"), d.get("last")
             d["mid"] = (bid + ask) / 2 if bid is not None and ask and ask >= bid and ask > 0 else last
             if d.get("delta") is None and d.get("iv"):
@@ -213,22 +256,17 @@ def option_quote(symbol: str, expiry: str, strike: float, right: str) -> OptionQ
     ck = _contract_key(float(strike), right.upper())
     with _lock:
         d = _snapshots.get(key, {}).get(ck)
-    if d is None or time.time() - d.get("ts", 0) > get_settings().ttl_option_chain:
+    if not d or not d["book_fresh"] or time.time() - d["ts"] > get_settings().ttl_option_chain:
         try:
-            chain(symbol, expiry, width=max(0.30, abs(float(strike) / max(1e-9, _spot(symbol)) - 1) + 0.05))
+            result = chain(symbol, expiry, scope=(float(strike), float(strike), right.upper()))
+            d = next((r for r in result["rows"] if r["book_fresh"]), None)
         except Exception as exc:
-            log.debug("chain refresh failed: %s", exc)
-        with _lock:
-            d = _snapshots.get(key, {}).get(ck)
+            log.debug("contract refresh failed: %s", exc)
+            return None
     if not d:
         return None
-    fields = {k: d.get(k) for k in OptionQuote.__dataclass_fields__ if k in d}
+    fields = {k: d[k] for k in OptionQuote.__dataclass_fields__ if k in d}
     return OptionQuote(**fields)
-
-
-def _spot(symbol: str) -> float:
-    from vmi.data import market
-    return market.last_price(symbol) or 1.0
 
 
 # ------------------------------------------------------------------------------------- VMI helpers
