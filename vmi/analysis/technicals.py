@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from vmi.rules import RULES, TechnicalRules
+from vmi.rules import RULES, MoatRules, TechnicalRules
 
 
 # ------------------------------------------------------------------------------------ resampling
@@ -271,15 +271,15 @@ def volatility_profile(df: pd.DataFrame, beta: float | None = None) -> dict | No
             "avg_monthly_move": None if avg_move is None else round(avg_move, 4), "beta": beta, "label": label, "years": round(len(close) / 252, 1)}
 
 
-def ten_year_slope(df: pd.DataFrame) -> dict | None:
+def ten_year_slope(df: pd.DataFrame, aspect: float | None = None) -> dict | None:
     monthly = resample(df.dropna(subset=["close"]), "ME")
-    return chart_slope(monthly["close"].values) if len(monthly) else None
+    return chart_slope(monthly["close"].values, aspect) if len(monthly) else None
 
 
-def ten_year_uptrend(df: pd.DataFrame, min_degrees: float | None = None) -> bool | None:
+def ten_year_uptrend(df: pd.DataFrame, min_degrees: float | None = None, *, aspect: float | None = None) -> bool | None:
     """Lesson 6 §3.3 screening filter: a clear long-term uptrend on the 10-year monthly chart = the fitted straight line slopes up
     by at least rules.moat.ten_year_min_degrees (owner, 2026-11-16: a degree or two is noise)."""
-    sl = ten_year_slope(df)
+    sl = ten_year_slope(df, aspect)
     if sl is None:
         return None
     floor = RULES.moat.ten_year_min_degrees if min_degrees is None else min_degrees
@@ -310,14 +310,14 @@ class TechnicalReport:
 
 
 def analyse(df: pd.DataFrame, intrinsic_value: float | None = None,
-            rules: TechnicalRules = RULES.technical) -> TechnicalReport:
+            rules: TechnicalRules = RULES.technical, *, moat_rules: MoatRules = RULES.moat) -> TechnicalReport:
     df = df.dropna(subset=["close"])
     price = float(df["close"].iloc[-1]) if not df.empty else 0.0
     weekly, monthly = resample(df, "W-FRI"), resample(df, "ME")
     td, tw, tm = trend_state(df, rules), trend_state(weekly, rules), trend_state(monthly, rules)
 
     # 10-year monthly filter (Lesson 6 §3.3): one clear long-term uptrend
-    ten_up = ten_year_uptrend(df)
+    ten_up = ten_year_uptrend(df, moat_rules.ten_year_min_degrees, aspect=moat_rules.chart_aspect)
     ten_ret = float(monthly["close"].iloc[-1] / monthly["close"].iloc[0] - 1) if len(monthly) >= 60 else None
 
     # MA personality on each timeframe (daily → SMAs only; weekly/monthly → EMAs too)

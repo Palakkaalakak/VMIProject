@@ -89,13 +89,13 @@ def failed_checks(step: dict) -> list[str]:
     return [c["name"] for c in step.get("checks", []) if c.get("passed") is False] or ([] if step.get("passed") else ["failed"])
 
 
-def classify_business(f, est, ov: dict) -> BizType:
+def classify_business(f, est, ov: dict, rules: VMIRules = RULES) -> BizType:
     """Business type from the statements, estimates and the optional `biz_type` override."""
     rev = f.series("revenue")
     rg = (rev[-1] / rev[-2] - 1) if len(rev) >= 2 and rev[-2] > 0 else None
     prof = sum(1 for v in f.series("net_income")[-5:] if v > 0)
     return classify(f.sic, f.sic_description, est.sector or f.sector, est.industry or f.industry, rg, prof,
-                    override=ov.get("biz_type"))
+                    override=ov.get("biz_type"), rules=rules)
 
 
 def build_context(f, est, price: float, hist, ov: dict, rules: VMIRules = RULES) -> ValuationContext:
@@ -111,7 +111,8 @@ def build_context(f, est, price: float, hist, ov: dict, rules: VMIRules = RULES)
 
 
 def analyse_ticker(ticker: str, *, with_technicals: bool = True, overrides: dict | None = None,
-                   rules: VMIRules = RULES, quick_reject: tuple[list[int], int] | None = None) -> dict[str, Any]:
+                   rules: VMIRules = RULES, quick_reject: tuple[list[int], int] | None = None,
+                   strict_screen: bool = False) -> dict[str, Any]:
     """The full 7-step report. `quick_reject=(required_steps, allowed_misses)` is the scanner's speed-up: the steps that need only
     the statements and estimates (1, 2, 4, 5) are judged first and, when the required ones miss by more than `allowed_misses`
     checks, a short {"quick_rejected": True, "steps": [...]} is returned before any price, chart or valuation work is done.
@@ -122,7 +123,7 @@ def analyse_ticker(ticker: str, *, with_technicals: bool = True, overrides: dict
     if f is None:
         raise ValueError(f"No fundamentals found for {ticker} from any source")
     est = get_estimates(ticker)
-    biz = classify_business(f, est, ov)
+    biz = classify_business(f, est, ov, rules)
     if quick_reject and not ov:
         required, allowed = quick_reject
         early = {1: S.step1_track_record(f, biz, rules), 2: S.step2_growth(est, f, rules),
@@ -133,11 +134,13 @@ def analyse_ticker(ticker: str, *, with_technicals: bool = True, overrides: dict
     price = market.last_price(ticker) or 0.0
     hist = market.history(ticker, "10y")  # always: historical P/B, P/S valuations need it (cached)
 
-    ten_up = T.ten_year_uptrend(hist) if hist is not None and not hist.empty else None
+    close = hist["close"].dropna() if hist is not None and not hist.empty else ()
+    chart_days = (close.index[-1] - close.index[0]).days if len(close) >= 2 else 0
+    sl = T.ten_year_slope(hist, rules.moat.chart_aspect) if hist is not None and not hist.empty else None
+    ten_up = sl["angle_deg"] >= rules.moat.ten_year_min_degrees if sl else None
 
     s1 = S.step1_track_record(f, biz, rules)
     s2 = S.step2_growth(est, f, rules)
-    sl = T.ten_year_slope(hist) if hist is not None and not hist.empty else None
     s3 = S.step3_moat(f, est, ten_up, biz, ov, rules, ten_year_return=_ten_year_return(hist),
                       ten_year_angle=sl["angle_deg"] if sl else None)
     s4 = S.step4_profitability(f, biz, rules)
@@ -152,7 +155,7 @@ def analyse_ticker(ticker: str, *, with_technicals: bool = True, overrides: dict
 
     tech_dict = None
     if with_technicals and hist is not None and not hist.empty:
-        tech = T.analyse(hist, intrinsic_value=iv)   # buy levels must sit below IV
+        tech = T.analyse(hist, intrinsic_value=iv, rules=rules.technical, moat_rules=rules.moat)   # buy levels must sit below IV
         tech_dict = tech.to_dict()
         tech_dict.pop("levels", None)
         if ov.get("buy_levels"):
@@ -162,11 +165,13 @@ def analyse_ticker(ticker: str, *, with_technicals: bool = True, overrides: dict
     g = displayed_growth(est, ctx.growth_controls, ov.get("growth"), val, f)
     cat = ov.get("category") or category(biz, g, f, rules)
     s1.notes += [w for w in f.warnings if w.startswith("revenue restated")]  # evidence for the reviewer
-    _turnaround_exception(s1, s3, cat)
+    if not strict_screen:
+        _turnaround_exception(s1, s3, cat)
     if rules.normalise.enabled:                      # make it unmistakable on every normalised step
         for st in (s1, s4, s5):
             st.extra["normalised"] = rules.normalise.years
-    steps = _apply_step_overrides([s1, s2, s3, s4, s5, s6, s7], ov)
+    step_ov = {k: v for k, v in ov.items() if not (strict_screen and k in {"step1", "step2", "step4", "step5"} and v == "pass")}
+    steps = _apply_step_overrides([s1, s2, s3, s4, s5, s6, s7], step_ov)
     s1, s2, s3, s4, s5, s6, s7 = steps
 
     great = all(s.passed for s in (s1, s2, s3, s4, s5))
@@ -219,6 +224,9 @@ def analyse_ticker(ticker: str, *, with_technicals: bool = True, overrides: dict
         "normalised": {"enabled": rules.normalise.enabled, "years": rules.normalise.years},
         "valuation": val.to_dict(), "iv_confidence": _iv_confidence(val, g, f, ov, rules),
         "intrinsic_value": iv, "volatility": T.volatility_profile(hist, est.beta) if hist is not None and not hist.empty else None, "technicals": tech_dict, "metrics": metrics,
+        "screen_evidence": {"ten_year_uptrend": ten_up, "chart_days": chart_days,
+                            "chart_months": sl["months"] if sl else 0,
+                            "no_moat_industry": s3.checks[0].passed is False},
         "estimates": {k: v for k, v in est.to_dict().items() if k != "extra"},
         "data": {"provenance": f.provenance, "completeness": f.meta.get("completeness"), "warnings": f.warnings,
                  "latest_date": f.latest_date, "currency": f.currency},

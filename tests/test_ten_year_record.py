@@ -34,3 +34,9 @@ def test_brand_or_pricing_power_is_one_source():
     assert two["passes"] is False                                   # brand + pricing power + scale = 2 sources, Adam wants 3
     three = moat_verdict({"moat_grade": "wide", "moat_score": 8, "moat_sources": ["pricing_power", "scale", "barriers"]})
     assert three["passes"] is True
+
+
+
+def test_ttm_is_not_an_extra_fiscal_year():
+    f = make_fund(years=tuple(range(2017, 2026)), revenue=[100 * 1.1 ** i for i in range(9)], ttm={"revenue": 250})
+    assert not series_trend(f, "revenue", _rules(10)).consistent

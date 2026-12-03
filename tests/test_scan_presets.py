@@ -102,4 +102,4 @@ def test_ten_year_chart_slope_in_degrees():
 
 
 def test_large_growth_preset_filters_on_the_lowest_estimate_shown_in_the_growth_column():
-    assert presets.PRESETS["adam_large_growth"]["filters"]["profile"] == "growth_conservative"
+    assert ("growth_low", ">=", .20) in presets.PRESETS["adam_large_growth"]["criteria"]

@@ -1,10 +1,13 @@
 """Scanner: runner-ups, deep-analysis cache, size floors for every universe, no-moat layer, quick reject."""
+import pytest
+
 from vmi.scanner import funnel
 
 
 def _rep(sym, fail=()):
     steps = [{"step": k, "passed": k not in fail, "checks": [{"name": f"c{k}", "passed": k not in fail}]} for k in range(1, 8)]
-    return {"ticker": sym, "name": sym, "steps": steps, "metrics": {"margin_of_safety": 0.1}, "great_business": not fail, "valuation": {}}
+    return {"ticker": sym, "name": sym, "steps": steps, "price": 100, "metrics": {"margin_of_safety": 0.1, "market_cap": 20e9},
+            "screen_evidence": {"chart_months": 120, "chart_days": 3620, "ten_year_uptrend": True}, "great_business": not fail, "valuation": {}}
 
 
 def _patch(monkeypatch, plan, calls):
@@ -90,3 +93,63 @@ def test_saved_scans_round_trip(temp_db):
     assert [r["symbol"] for r in funnel.latest_results(rid)["results"]] == ["A", "B"]
     funnel.unsave_run(rid)
     assert funnel.list_saved() == []
+
+
+@pytest.mark.parametrize("preset,good,bad", [
+    ("adam_predictable", {"growth_avg": .07}, {"growth_avg": .15}),
+    ("adam_large_growth", {"growth_low": .20}, {"growth_low": None, "growth": .30}),
+    ("adam_dividend", {"dividend_yield": .03}, {"dividend_yield": .029}),
+    ("adam_turnaround", {"category": "turnaround"}, {"category": "predictable"}),
+    ("adam_speculative", {"biz_type": "speculative"}, {"biz_type": "normal"}),
+    ("adam_finviz", {"roe": .11, "projected_growth_5y": .11, "peg": 1}, {"peg": 2}),
+])
+def test_preset_criteria_are_not_just_display_filters(preset, good, bad):
+    p = funnel.ScanParams.from_dict({"preset": preset})
+    rep = _rep("OK")
+    row = funnel.compact(rep) | good
+    assert funnel._failed_screen(rep, row, p) is None
+    assert funnel._failed_screen(rep, row | bad, p).startswith("Preset:")
+
+
+def test_final_gate_rejects_missing_evidence_and_does_not_let_pins_bypass_it():
+    p = funnel.ScanParams.from_dict({"preset": "adam"})
+    rep = _rep("OK")
+    row = funnel.compact(rep) | {"pinned": "judged"}
+    assert funnel._failed_screen(rep, row, p) is None
+    assert funnel._failed_screen(rep, row | {"market_cap": None}, p).startswith("Size:")
+    assert funnel._failed_screen(rep, row | {"biz_type": "speculative"}, p).startswith("Classification:")
+    assert funnel._failed_screen(rep, row | {"industry": "airlines"}, p).startswith("Industry:")
+    rep["screen_evidence"]["chart_months"] = 60
+    assert funnel._failed_screen(rep, row, p).startswith("Chart:")
+
+
+def test_empty_ultra_run_keeps_its_own_preset_and_never_returns_older_rows(temp_db, monkeypatch):
+    from vmi.analysis import pipeline, steps
+    from vmi.analysis.classify import BizType
+    from vmi.data.models import Fundamentals
+    from vmi.rules import RULES
+
+    insurer = Fundamentals("ALL", industry="Insurance - Property & Casualty")
+    assert steps.step5_debt(insurer, BizType.INSURANCE).passed  # ordinary Analysis keeps Adam's exception
+
+    def analyse(sym, **kw):
+        rep = _rep(sym)
+        if sym == "ALL":
+            assert kw["strict_screen"] and kw["rules"].track.min_years == 10
+            assert RULES.track.min_years == 5  # in-flight scanner does not modify Analysis
+            rep["steps"][4] = steps.step5_debt(insurer, BizType.INSURANCE, rules=kw["rules"]).to_dict()
+        return rep
+
+    monkeypatch.setattr(pipeline, "analyse_ticker", analyse)
+    monkeypatch.setattr(funnel.store, "all_overrides", lambda: {})
+    monkeypatch.setattr(funnel, "STAGES", [("universe", lambda _, p, _rules: [funnel.Candidate(s) for s in p.symbols]),
+                                         ("deep", funnel.stage_deep)])
+    first = funnel.run({"preset": "adam_ultra", "symbols": ["OK", "ALL"], "universe": "list"})
+    assert first["stage"] == "done" and first["n_results"] == 1
+    assert "balance sheet review" in funnel.dropped_reasons()["ALL"]
+    second = funnel.run({"preset": "adam_ultra", "symbols": ["ALL"], "universe": "list", "runner_ups": True})
+    latest = funnel.latest_results()
+    assert second["n_results"] == 0 and latest["run_id"] == second["run_id"]
+    assert latest["params"]["preset"] == "adam_ultra" and latest["params"]["require_steps"] == [1, 2, 4, 5]
+    assert all(row.get("runner_up") for row in latest["results"])
+    assert [row["symbol"] for row in funnel.latest_results(first["run_id"])["results"]] == ["OK"]

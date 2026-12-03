@@ -14,7 +14,7 @@ import re
 
 from enum import Enum
 
-from vmi.rules import RULES
+from vmi.rules import RULES, VMIRules
 
 
 class BizType(str, Enum):
@@ -76,42 +76,42 @@ def from_sic(sic: int | None) -> BizType | None:
     return None
 
 
-def from_text(*texts: str) -> BizType | None:
+def from_text(*texts: str, rules: VMIRules = RULES) -> BizType | None:
     blob = " ".join(t.lower() for t in texts if t)
     if not blob:
         return None
     for keys, t in _TEXT_RULES:
         if any(k in blob for k in keys):
             return t
-    if _matches_no_moat(blob):
+    if _matches_no_moat(blob, rules):
         return BizType.CYCLICAL
     return None
 
 
-def _matches_no_moat(blob: str) -> bool:
+def _matches_no_moat(blob: str, rules: VMIRules) -> bool:
     """Whole-word/phrase match against rules.moat.no_moat_industries (substrings caused false hits, e.g.
     'marine' in insurance names, 'commodity' in exchanges, 'gold' in Goldman)."""
-    return any(re.search(rf"\b{re.escape(k)}s?\b", blob) for k in RULES.moat.no_moat_industries)  # plurals too
+    return any(re.search(rf"\b{re.escape(k)}s?\b", blob) for k in rules.moat.no_moat_industries)  # plurals too
 
 
-def is_no_moat_industry(*texts: str) -> bool:
-    return _matches_no_moat(" ".join(t.lower() for t in texts if t))
+def is_no_moat_industry(*texts: str, rules: VMIRules = RULES) -> bool:
+    return _matches_no_moat(" ".join(t.lower() for t in texts if t), rules)
 
 
 def classify(sic: int | None, sic_desc: str = "", sector: str = "", industry: str = "",
              revenue_growth: float | None = None, profitable_years: int | None = None,
-             override: str | None = None) -> BizType:
+             override: str | None = None, *, rules: VMIRules = RULES) -> BizType:
     if override:
         try:
             return BizType(override)
         except ValueError:
             pass
-    t = from_text(industry) or from_sic(sic) or from_text(sic_desc, sector)
+    t = from_text(industry, rules=rules) or from_sic(sic) or from_text(sic_desc, sector, rules=rules)
     if t:
         return t
     # Speculative growth: very high revenue growth and not yet consistently profitable (<5 yrs)
-    if (revenue_growth is not None and revenue_growth >= RULES.speculative.min_revenue_growth
-            and (profitable_years or 0) < RULES.speculative.upgrade_after_years):
+    if (revenue_growth is not None and revenue_growth >= rules.speculative.min_revenue_growth
+            and (profitable_years or 0) < rules.speculative.upgrade_after_years):
         return BizType.SPECULATIVE
     return BizType.NORMAL
 

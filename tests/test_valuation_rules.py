@@ -186,7 +186,7 @@ def test_step5_two_of_three_core_ratios_and_financials_exempt(fund_factory):
 
     # ServiceNow-like: current ratio < 1 (deferred revenue), no debt, strong cash flow → passes 2 of 3
     f = fund_factory(cfo=[50, 60, 70, 80, 90], ttm={"cfo": 90.0, "ebitda": 100.0, "interest_expense": 0.0},
-                     latest={"current_assets": 90.0, "current_liabilities": 400.0})
+                     latest={"current_assets": 90.0, "current_liabilities": 400.0, "total_debt": 0.0})
     assert step5_debt(f, BizType.NORMAL).passed
     assert step5_debt(f, BizType.INSURANCE).passed and step5_debt(f, BizType.INSURANCE).checks == []
 
