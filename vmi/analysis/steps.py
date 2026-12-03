@@ -16,7 +16,7 @@ from vmi.analysis.classify import BizType, is_no_moat_industry
 from vmi.analysis import moat_evidence as ME
 from vmi.analysis.consistency import series_trend
 from vmi.analysis import negative_equity
-from vmi.analysis.trends import falling_streak, mean, trend
+from vmi.analysis.trends import falling_streak, mean
 from vmi.data.models import Estimates, Fundamentals
 from vmi.rules import RULES, VMIRules
 
@@ -146,13 +146,16 @@ def step1_track_record(f: Fundamentals, biz: BizType, rules: VMIRules = RULES) -
     for label, concept in (("gross_margin", "gross_profit"), ("net_margin", "net_income")):
         pts = [(p.end, p.value / rev_s[p.end]) for p in f.annual.get(concept, []) if rev_s.get(p.end)]
         m = [v for _, v in pts][-6:]
-        if len(m) < 3:
-            checks.append(Check(f"{label}_stable", None, None, "", "not reported (n/a for this business)"))
+        strict = r.margin_tolerance == 0 and (label == "net_margin" or bool(pts))
+        if len(m) < (6 if strict else 3) or (strict and pts[-1][0] != max(rev_s)):
+            checks.append(Check(f"{label}_stable", False if strict else None, None, "",
+                                "needs latest FY and five prior margins" if strict else "not reported (n/a for this business)"))
             continue
-        avg5 = mean(m[-6:-1]) or m[-1]
+        avg5 = mean(m[-6:-1])
         cur = mean(m[-rules.normalise.years:]) if rules.normalise.enabled else m[-1]
         streak = falling_streak(m)
-        ok = streak < r.reject_if_margin_falls_n_years - 1 and (avg5 <= 0 or cur >= avg5 * (1 - r.margin_tolerance))
+        holds = cur >= avg5 if strict else (avg5 <= 0 or cur >= avg5 * (1 - r.margin_tolerance))
+        ok = streak < r.reject_if_margin_falls_n_years - 1 and holds
         checks.append(Check(f"{label}_stable", ok, round(cur, 4), f"≥ 5y avg {avg5:.1%} (−{r.margin_tolerance:.0%} tol)",
                             "; ".join(x for x in (f"falling {streak} yrs in a row" if streak >= 2 else "", _norm_note(rules)) if x)))
     # Speculative-growth exception (half allocation)
@@ -243,7 +246,7 @@ def step3_moat(f: Fundamentals, est: Estimates, ten_year_uptrend: bool | None, b
     Until a verdict exists, only his two stated shortcuts decide the provisional result: never a no-moat industry
     (commodities, airlines, autos, developers, construction, shipping, oil & gas) and no 10-year downtrend. Every
     other signal is shown as information (no pass/fail) because he gives no thresholds for them."""
-    no_moat_ind = is_no_moat_industry(est.industry, f.industry, f.sic_description)
+    no_moat_ind = is_no_moat_industry(est.industry, f.industry, f.sic_description, rules=rules)
     mcap = ((est.extra or {}).get("yahoo") or {}).get("market_cap")
     history, switching, intens = ME.margin_history(f), ME.switching_costs(f), ME.intensity(f)
     pricing = ME.pricing_power(f, rules)
@@ -325,7 +328,6 @@ def step4_profitability(f: Fundamentals, biz: BizType, rules: VMIRules = RULES) 
         checks.append(Check("roe", roe >= p.min_roe, round(roe, 4), f"≥{p.min_roe:.0%} (>15% exceptional)",
                             "; ".join(x for x in (f"5y avg {avg:.1%}" if avg is not None else "", _norm_note(rules)) if x)))
         if len(roe_hist) >= 4:
-            tr = trend(roe_hist, 3, 3, require_positive_last=False)
             declining = falling_streak(roe_hist) >= 3
             checks.append(Check("roe_not_declining", not declining, [round(v, 3) for v in roe_hist], "not consistently declining"))
     else:
@@ -342,10 +344,12 @@ def step4_profitability(f: Fundamentals, biz: BizType, rules: VMIRules = RULES) 
                         round(roic, 4) if roic is not None else None, f"≥{p.min_roic:.0%}",
                         f"n/a for {biz.value}" if skip_roic else _norm_note(rules)))
     # revenue growing faster than receivables
-    rev, ar = f.series("revenue"), f.series("receivables")
-    if len(rev) >= 4 and len(ar) >= 4 and rev[-4] > 0 and ar[-4] > 0:
+    revenue = f.annual.get("revenue", [])[-4:]
+    ar_by_date = {pt.end: pt.value for pt in f.annual.get("receivables", [])}
+    rev, ar = [pt.value for pt in revenue], [ar_by_date.get(pt.end) for pt in revenue]
+    if len(rev) == 4 and None not in ar and rev[0] > 0 and ar[0] > 0 and min(rev[-1], ar[-1]) >= 0:
         rg, ag = (rev[-1] / rev[-4]) ** (1 / 3) - 1, (ar[-1] / ar[-4]) ** (1 / 3) - 1
-        checks.append(Check("revenue_vs_receivables", rg >= ag - 0.02, {"rev_cagr": round(rg, 4), "ar_cagr": round(ag, 4)},
+        checks.append(Check("revenue_vs_receivables", rg >= ag - (0.0 if p.require_efficiency_checks else 0.02), {"rev_cagr": round(rg, 4), "ar_cagr": round(ag, 4)},
                             "revenue growing ≥ receivables"))
     else:
         checks.append(Check("revenue_vs_receivables", None, None, "", "receivables not reported"))
@@ -356,11 +360,26 @@ def step4_profitability(f: Fundamentals, biz: BizType, rules: VMIRules = RULES) 
                             f"not rising >{p.ccc_max_increase_days:.0f} days (negative = fantastic)"))
     req = {"roe", "roic"}
     if p.require_efficiency_checks:
-        req |= {"roe_not_declining", "revenue_vs_receivables", "cash_conversion_cycle"}   # rows that do not apply stay out
+        efficiency = ("roe_not_declining", "revenue_vs_receivables", "cash_conversion_cycle")
+        by_name = {c.name: c for c in checks}
+        for name in efficiency:
+            if name not in by_name:
+                checks.append(Check(name, False, note="insufficient fiscal-year history"))
+            elif by_name[name].passed is None:
+                by_name[name].passed = False
+        req.update(efficiency)
     return _finish(4, "Profitable & efficient", checks, [], req)
 
 
 # ------------------------------------------------------------------------------------------ STEP 5
+def _reported_debt(f: Fundamentals, rules: VMIRules) -> float | None:
+    total = _level(f, "total_debt", rules, True)
+    if total is not None:
+        return abs(total)
+    lt, st = (_level(f, key, rules, True) for key in ("lt_debt", "st_debt"))
+    return abs(lt) + abs(st) if lt is not None and st is not None else None
+
+
 def step5_debt(f: Fundamentals, biz: BizType, est: Estimates | None = None, rules: VMIRules = RULES) -> StepResult:
     d = rules.debt
     checks: list[Check] = []
@@ -371,13 +390,16 @@ def step5_debt(f: Fundamentals, biz: BizType, est: Estimates | None = None, rule
         return _finish(5, "Conservative debt", checks, [], {"cet1"})
     if biz == BizType.REIT:
         assets = f.latest.get("total_assets")
-        debt = f.latest.get("total_debt") or (f.latest.get("lt_debt", 0) + f.latest.get("st_debt", 0))
-        g = debt / assets if assets else None
-        checks.append(Check("gearing", g is not None and g <= d.max_reit_gearing, round(g, 4) if g else None,
+        debt = _reported_debt(f, rules)
+        g = debt / assets if assets and assets > 0 and debt is not None else None
+        checks.append(Check("gearing", g is not None and g <= d.max_reit_gearing, round(g, 4) if g is not None else None,
                             f"≤{d.max_reit_gearing:.0%} (<40% safest)"))
         return _finish(5, "Conservative debt", checks, [], {"gearing"})
     if biz in (BizType.INSURANCE, BizType.ASSET_MANAGER):
         # "The three core debt ratios do not apply to banks, insurance/financial companies" (Step 5 table)
+        if d.require_interest_coverage or d.min_core_ratios_passed >= 3:
+            checks.append(Check("balance_sheet_review", False, note="standard ratios not applicable; qualitative debt review required"))
+            return _finish(5, "Conservative debt", checks)
         return StepResult(5, "Conservative debt", True, 1.0, [],
                           ["Debt ratios do not apply to insurance/financial companies (Adam's Step 5 exception) — "
                            "judge the balance sheet qualitatively (reserves, leverage vs peers)."])
@@ -386,7 +408,7 @@ def step5_debt(f: Fundamentals, biz: BizType, est: Estimates | None = None, rule
     if cr is None and ca and cl:
         cr = ca / cl
     deferred_ok = False
-    if cr is not None and cr < d.min_current_ratio:
+    if d.min_core_ratios_passed < 3 and cr is not None and cr < d.min_current_ratio:
         # subscription / upfront-collection exception: big deferred revenue or very strong FCF
         cfo, cl_v = _level(f, "cfo", rules), cl or 0
         deferred_ok = bool(cfo and cl_v and cfo > 0.5 * cl_v)
@@ -395,30 +417,35 @@ def step5_debt(f: Fundamentals, biz: BizType, est: Estimates | None = None, rule
                         "; ".join(x for x in ("below 1 but upfront-collection/strong CFO exception" if deferred_ok else "",
                                               _norm_note(rules)) if x)))
     de = _ratio_now(f, "debt_ebitda", rules)
-    debt = abs(_level(f, "lt_debt", rules, True) or 0.0) + abs(_level(f, "st_debt", rules, True) or 0.0)
+    debt = _reported_debt(f, rules)
     ebitda = _level(f, "ebitda", rules)
-    if de is None and ebitda and ebitda > 0:
+    if de is None and debt is not None and ebitda and ebitda > 0:
         de = debt / ebitda
     if debt == 0:
         de = 0.0
     checks.append(Check("debt_to_ebitda", None if de is None else de <= d.max_debt_to_ebitda,
                         round(de, 3) if de is not None else None, f"≤{d.max_debt_to_ebitda}"))
     interest, cfo = _level(f, "interest_expense", rules), _level(f, "cfo", rules)
-    interest = abs(interest) if interest else 0.0
-    if cfo and cfo > 0:
+    interest = abs(interest) if interest is not None else (0.0 if debt == 0 else None)
+    if interest is not None and cfo and cfo > 0:
         dsr = interest / cfo
         checks.append(Check("debt_servicing", dsr < d.max_debt_servicing, round(dsr, 4), f"<{d.max_debt_servicing:.0%}"))
     else:
-        checks.append(Check("debt_servicing", None if not interest else False, None, "<30%", "CFO not positive"))
+        checks.append(Check("debt_servicing", False, None, f"<{d.max_debt_servicing:.0%}", "interest or positive CFO unavailable"))
     oi = _level(f, "operating_income", rules)
-    if interest > 0 and oi is not None:
+    if interest is not None and interest > 0 and oi is not None:
         icr = oi / interest
         checks.append(Check("interest_coverage", icr > d.min_interest_coverage, round(icr, 2), f">{d.min_interest_coverage} (>5 very safe)"))
     else:
-        checks.append(Check("interest_coverage", True if interest == 0 else None, None, ">3", "no interest expense"))
-    core = [c for c in checks if c.name in ("current_ratio", "debt_to_ebitda", "debt_servicing") and c.passed is not None]
+        checks.append(Check("interest_coverage", True if interest == 0 else (False if d.require_interest_coverage else None),
+                            None, f">{d.min_interest_coverage:g}", "no interest expense" if interest == 0 else "coverage unavailable"))
+    core = [c for c in checks if c.name in ("current_ratio", "debt_to_ebitda", "debt_servicing")]
+    for check in core:
+        if check.passed is None:
+            check.passed = False
+            check.note = check.note or "ratio unavailable"
     res = _finish(5, "Conservative debt", checks, [])
-    res.passed = bool(core) and sum(c.passed for c in core) >= min(d.min_core_ratios_passed, len(core))
+    res.passed = sum(c.passed is True for c in core) >= d.min_core_ratios_passed
     if rules.normalise.enabled:
         res.notes.append(_norm_note(rules) + " for current ratio, debt/EBITDA, debt servicing and interest coverage")
     if d.require_interest_coverage:
@@ -426,8 +453,7 @@ def step5_debt(f: Fundamentals, biz: BizType, est: Estimates | None = None, rule
         ic_ok = bool(ic and ic.passed is True)
         res.passed = res.passed and ic_ok
         res.notes.append(f"Strict: interest coverage must pass (above {d.min_interest_coverage:g}): {'ok' if ic_ok else 'NOT met'}")
-    res.notes.append(f"{sum(c.passed for c in core)}/{len(core)} core ratios pass (≥{d.min_core_ratios_passed} required: "
-                     "one weak ratio is acceptable when the others are strong)")
+    res.notes.append(f"{sum(c.passed is True for c in core)}/{len(core)} core ratios pass (≥{d.min_core_ratios_passed} required)")
     return res
 
 

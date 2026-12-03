@@ -260,8 +260,11 @@ def _derive(f: Fundamentals) -> None:
     put_ratio("current_ratio", cr)
     de = {}
     for e, eb in A.get("ebitda", {}).items():
-        debt = (match(A.get("lt_debt", {}), e) or 0) + (match(A.get("st_debt", {}), e) or 0)
-        if eb and eb > 0:
+        debt = match(A.get("total_debt", {}), e)
+        if debt is None:
+            lt, st = match(A.get("lt_debt", {}), e), match(A.get("st_debt", {}), e)
+            debt = abs(lt) + abs(st) if lt is not None and st is not None else None
+        if eb and eb > 0 and debt is not None:
             de[e] = debt / eb
     put_ratio("debt_ebitda", de)
     # Cash conversion cycle = DSO + DIO − DPO
@@ -270,14 +273,16 @@ def _derive(f: Fundamentals) -> None:
         ar = match(A.get("receivables", {}), e)
         if not rev or ar is None:
             continue
-        cogs = match(A.get("cost_of_revenue", {}), e) or (rev - (match(A.get("gross_profit", {}), e) or 0))
-        inv, ap = match(A.get("inventory", {}), e) or 0, match(A.get("payables", {}), e) or 0
-        if cogs and cogs > 0:
+        cogs = match(A.get("cost_of_revenue", {}), e)
+        if cogs is None and (gross := match(A.get("gross_profit", {}), e)) is not None:
+            cogs = rev - gross
+        inv, ap = match(A.get("inventory", {}), e), match(A.get("payables", {}), e)
+        if cogs and cogs > 0 and inv is not None and ap is not None:
             ccc[e] = ar / rev * 365 + inv / cogs * 365 - ap / cogs * 365
     put_ratio("ccc", ccc)
 
 
-MERGED_KEY = "fund:merged:v11:{}"  # bump the version when the merge logic changes
+MERGED_KEY = "fund:merged:v12:{}"  # bump the version when the merge logic changes
 
 
 def invalidate(ticker: str) -> None:

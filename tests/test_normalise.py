@@ -53,7 +53,7 @@ def test_failed_required_steps_text_and_scan_drop():
     rep = {"steps": [{"step": 1, "passed": False, "checks": [{"name": "earnings_consistent", "passed": False},
                                                             {"name": "cfo_consistent", "passed": True}]},
                      {"step": 3, "passed": False, "checks": []}, {"step": 4, "passed": True, "checks": []}]}
-    assert funnel.failed_required_steps(rep, [1, 2, 4, 5]) == "Step 1: earnings consistent"
+    assert funnel.failed_required_steps(rep, [1, 2, 4, 5]) == "Step 1: earnings consistent; Step 2: not evaluated; Step 5: not evaluated"
     assert funnel.failed_required_steps(rep, [4]) is None and funnel.failed_required_steps(rep, []) is None
 
 
@@ -68,7 +68,7 @@ def test_stage_deep_drops_failures_of_required_steps(monkeypatch):
     monkeypatch.setattr(pl, "analyse_ticker", fake)
     funnel.STATE.__init__()
     cands = [funnel.Candidate("GOOD", "g", None), funnel.Candidate("BAD", "b", None)]
-    kept = funnel.stage_deep(cands, funnel.ScanParams(universe="list", require_steps=[1, 2, 4, 5], workers=1))
+    kept = funnel.stage_deep(cands, funnel.ScanParams(universe="list", require_steps=[1, 2, 4, 5], workers=1, min_price=0, min_market_cap=0, require_ten_year_uptrend=False))
     assert [c.symbol for c in kept] == ["GOOD"] and [r["symbol"] for r in funnel.STATE.results] == ["GOOD"]
     assert funnel.STATE.dropped["BAD"] == "Step 1: earnings consistent"
 
@@ -128,3 +128,37 @@ def test_speculative_step1_exception_can_be_switched_off():
     strict = RULES.with_overrides({"speculative": {"step1_exception": False}})
     res = S.step1_track_record(f, BizType.SPECULATIVE, strict)
     assert not res.passed and not any(c.name == "speculative_turned_positive" for c in res.checks)
+
+
+
+def test_strict_checks_do_not_infer_missing_ratios_or_efficiency():
+    f = fund_with_roe([.25] * 5)
+    f.latest = {"current_assets": 150, "current_liabilities": 100, "total_assets": 1000}
+    rules = RULES.with_overrides({"profitability": {"require_efficiency_checks": True},
+                                  "debt": {"min_core_ratios_passed": 3, "require_interest_coverage": True}})
+    assert S.step4_profitability(f, BizType.NORMAL).passed
+    assert not S.step4_profitability(f, BizType.NORMAL, rules).passed
+    debt = S.step5_debt(f, BizType.NORMAL, rules=rules)
+    assert not debt.passed and check(debt, "debt_to_ebitda").value is None
+    assert not S.step5_debt(f, BizType.NORMAL).passed  # one known ratio cannot satisfy two required checks
+    assert not S.step5_debt(f, BizType.REIT).passed
+
+
+def test_ultra_can_pass_complete_aligned_evidence():
+    from vmi import settings
+    from vmi.scanner import presets
+
+    changes, course = presets.rule_changes("adam_ultra", None)
+    rules = settings.snapshot(changes, course_defaults=course)
+    revenue = [100 + i * 12 for i in range(10)]
+    f = make_fund(revenue=revenue, net_income=[r / 8 for r in revenue], gross_profit=[r / 2 for r in revenue],
+                  cfo=[r / 4 for r in revenue], receivables=[r / 8 for r in revenue], operating_income=[30] * 10,
+                  interest_expense=[1] * 10, ebitda=[40] * 10,
+                  latest={"total_debt": 20, "current_assets": 150, "current_liabilities": 100})
+    f.ratios = {k: [Point(f"{y}-12-31", v) for y in range(2021, 2026)]
+                for k, v in {"roe": .23, "roic": .20, "ccc": 15}.items()}
+    assert S.step1_track_record(f, BizType.NORMAL, rules).passed
+    assert S.step4_profitability(f, BizType.NORMAL, rules).passed
+    assert S.step5_debt(f, BizType.NORMAL, rules=rules).passed
+    f.ratios["ccc"][-1].value += 1
+    assert not S.step4_profitability(f, BizType.NORMAL, rules).passed

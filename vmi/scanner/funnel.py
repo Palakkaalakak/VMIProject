@@ -18,6 +18,8 @@ auditable. Stages are plain functions in STAGES — add/reorder without touching
 from __future__ import annotations
 
 import logging
+import math
+import operator
 import threading
 import time
 import traceback
@@ -29,12 +31,17 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Callable
 
-from vmi import store
+from vmi import settings, store
 from vmi.analysis.trends import falling_streak, trend
 from vmi.data import sec, universe
-from vmi.rules import RULES
+from vmi.rules import RULES, VMIRules
+from vmi.scanner import presets
 
 log = logging.getLogger("vmi.scanner")
+SCREEN_VERSION = 2
+# Tolerate market-data boundaries and the unfinished current month.
+MIN_LONG_CHART_MONTHS = 117
+MIN_LONG_CHART_DAYS = 3550
 
 
 @dataclass
@@ -61,6 +68,7 @@ class ScanParams:
     @classmethod
     def from_dict(cls, d: dict | None) -> "ScanParams":
         d = d or {}
+        d = presets.resolved_params(d.get("preset", "current"), d)
         return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
 
 
@@ -129,7 +137,7 @@ def _apply_size(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
     return out
 
 
-def stage_universe(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
+def stage_universe(cands: list[Candidate], p: ScanParams, rules: VMIRules = RULES) -> list[Candidate]:
     if p.universe == "list":
         tm = sec.ticker_map()
         return _apply_size([Candidate(s.upper(), (tm.get(s.upper()) or {}).get("name", ""), (tm.get(s.upper()) or {}).get("cik"))
@@ -153,7 +161,7 @@ def stage_universe(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
     return out
 
 
-def stage_no_moat_industry(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
+def stage_no_moat_industry(cands: list[Candidate], p: ScanParams, rules: VMIRules = RULES) -> list[Candidate]:
     """Adam: commodity, airline, auto, shipping, oil & gas ... businesses have no moat. Free and local: runs before any request."""
     if not p.skip_no_moat_industries:
         return cands
@@ -161,7 +169,7 @@ def stage_no_moat_industry(cands: list[Candidate], p: ScanParams) -> list[Candid
 
     out = []
     for c in cands:
-        if c.industry and is_no_moat_industry(c.sector, c.industry):
+        if c.industry and is_no_moat_industry(c.sector, c.industry, rules=rules):
             _state().dropped[c.symbol] = f"Industry: no moat ({c.industry})"
         else:
             out.append(c)
@@ -182,14 +190,16 @@ def _frame_series(concept: str, years: list[int]) -> dict[int, list[float | None
     return {c: [per_year[y].get(c) for y in years] for c in ciks}
 
 
-def stage_track_record(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
+def stage_track_record(cands: list[Candidate], p: ScanParams, rules: VMIRules = RULES) -> list[Candidate]:
+    if not cands or (1 not in p.require_steps and p.preset not in ("current", "custom")):
+        return cands
     years = _calendar_years(6)
     _state().message = f"SEC frames {years[0]}–{years[-1]} (revenue, NI, operating income, CFO, equity)"
     rev = _frame_series("revenue", years)
     ni = _frame_series("net_income", years)
     oi = _frame_series("operating_income", years)
     cfo = _frame_series("cfo", years)
-    r = RULES.track
+    r = rules.track
     out = []
     for c in cands:
         if c.cik is None:
@@ -211,7 +221,7 @@ def stage_track_record(cands: list[Candidate], p: ScanParams) -> list[Candidate]
                   (len(ov) >= 4 and trend(ov, r.max_down_years_5y, 4).consistent)
         if not earn_ok:
             growth = (rv[-1] / rv[0]) ** (1 / max(1, len(rv) - 1)) - 1 if rv[0] > 0 else 0
-            if p.include_speculative and growth >= RULES.speculative.min_revenue_growth:
+            if p.include_speculative and growth >= rules.speculative.min_revenue_growth:
                 c.notes["speculative"] = True
             elif len(nv) >= 4 or len(ov) >= 4:
                 _state().dropped[c.symbol] = "Step 1: net income / operating income not consistently increasing"
@@ -227,7 +237,11 @@ def stage_track_record(cands: list[Candidate], p: ScanParams) -> list[Candidate]
     return out
 
 
-def stage_profitability(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
+def stage_profitability(cands: list[Candidate], p: ScanParams, rules: VMIRules = RULES) -> list[Candidate]:
+    if not cands or rules.normalise.enabled or (
+        4 not in p.require_steps and p.min_roe is None and p.preset not in ("current", "custom")
+    ):
+        return cands
     y = _calendar_years(1)[0]
     ni = sec.frame_concept("net_income", f"CY{y}")
     eq = sec.frame_concept("equity", f"CY{y}Q4I")
@@ -239,7 +253,7 @@ def stage_profitability(cands: list[Candidate], p: ScanParams) -> list[Candidate
             continue
         roe = n / e
         c.notes["roe_proxy"] = roe
-        floor = RULES.profitability.min_roe if p.min_roe is None else p.min_roe
+        floor = rules.profitability.min_roe if p.min_roe is None else p.min_roe
         if roe < floor:
             _state().dropped[c.symbol] = f"Step 4: ROE {roe:.1%} < {floor:.0%}"
             continue
@@ -247,7 +261,7 @@ def stage_profitability(cands: list[Candidate], p: ScanParams) -> list[Candidate
     return out
 
 
-def stage_long_term_chart(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
+def stage_long_term_chart(cands: list[Candidate], p: ScanParams, rules: VMIRules = RULES) -> list[Candidate]:
     if not p.require_ten_year_uptrend or not cands:
         return cands
     import numpy as np
@@ -269,51 +283,88 @@ def stage_long_term_chart(cands: list[Candidate], p: ScanParams) -> list[Candida
         for s in chunk:
             try:
                 sub = data[s.replace(".", "-")] if len(chunk) > 1 else data
-                closes = sub["Close"].dropna()
+                closes = sub["Close"]
+                if closes.ndim == 2:
+                    closes = closes.iloc[:, 0]
+                closes = closes.dropna()
             except Exception:
                 out.append(by[s])
                 continue
-            if len(closes) < 36:   # young listing: can't judge 10y — keep (speculative path / deep stage)
+            if len(closes) < MIN_LONG_CHART_MONTHS:   # defer until actual close history can be verified
                 by[s].notes["ten_year"] = "insufficient history"
                 out.append(by[s])
                 continue
             from vmi.analysis.technicals import chart_slope
 
-            sl = chart_slope(closes.values)
+            sl = chart_slope(closes.values, rules.moat.chart_aspect)
             if sl is None:             # fewer than 60 monthly points: cannot judge, keep it for the deep stage
                 by[s].notes["ten_year"] = "insufficient history"
                 out.append(by[s])
                 continue
             by[s].notes["ten_year_angle"] = sl["angle_deg"]
             by[s].notes["ten_year_return"] = float(closes.iloc[-1] / closes.iloc[0] - 1)
-            if sl and sl["angle_deg"] >= RULES.moat.ten_year_min_degrees:
+            if sl and sl["angle_deg"] >= rules.moat.ten_year_min_degrees:
                 out.append(by[s])
             else:
                 _state().dropped[s] = (f"Lesson 6: 10-year chart not in a clear uptrend (fitted line {sl['angle_deg']:.1f} degrees, "
-                                    f"needs {RULES.moat.ten_year_min_degrees:g})")
+                                    f"needs {rules.moat.ten_year_min_degrees:g})")
     return out
 
 
-def failed_required_steps(rep: dict, required: list) -> str | None:
-    """"Step 1: earnings_consistent, net_margin_stable; Step 4: roic" for every required step that failed, else None.
-    Steps the scan can check 100% from data are 1, 2, 4 and 5 (3 is a judgement, 6 and 7 are price and chart)."""
-    if not required:
-        return None
+def _step_failures(rep: dict, required: list) -> dict[int, list[str]]:
     from vmi.analysis.pipeline import failed_checks
 
-    bad = [f"Step {st['step']}: " + ", ".join(n.replace("_", " ") for n in failed_checks(st)) for st in rep.get("steps", [])
-           if st["step"] in [int(x) for x in required] and not st["passed"]]
-    return "; ".join(bad) or None
+    steps = {st["step"]: st for st in rep.get("steps", [])}
+    return {n: failed_checks(steps[n]) if n in steps else ["not evaluated"]
+            for n in dict.fromkeys(map(int, required)) if not steps.get(n, {}).get("passed")}
+
+
+def failed_required_steps(rep: dict, required: list) -> str | None:
+    return "; ".join(f"Step {n}: " + ", ".join(reason.replace("_", " ") for reason in reasons)
+                     for n, reasons in _step_failures(rep, required).items()) or None
 
 
 def misses(rep: dict, required: list) -> int:
-    """How many checks of the required steps failed (the runner-up distance: 0 = passes)."""
-    from vmi.analysis.pipeline import failed_checks
-
-    return sum(len(failed_checks(st)) for st in rep.get("steps", []) if st["step"] in [int(x) for x in required] and not st["passed"])
+    return sum(map(len, _step_failures(rep, required).values()))
 
 
-def _deep_report(c: Candidate, ov: dict | None, p: ScanParams) -> tuple[dict, bool]:
+def _number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _failed_screen(rep: dict, row: dict, p: ScanParams, rules: VMIRules = RULES) -> str | None:
+    """Confirm admission after data fallbacks and pins; the cheap funnel is not evidence of a pass."""
+    from vmi.analysis.classify import is_no_moat_industry
+
+    evidence = rep.get("screen_evidence") or {}
+    for key, floor in (("market_cap", p.min_market_cap), ("price", p.min_price), ("roe", p.min_roe)):
+        value = row.get(key)
+        if floor is not None and (key == "roe" or floor > 0) and (not _number(value) or value < floor):
+            return f"{'Profitability' if key == 'roe' else 'Size'}: {key.replace('_', ' ')} below {floor:g} or unavailable"
+    if p.require_ten_year_uptrend:
+        if (evidence.get("chart_months", 0) < MIN_LONG_CHART_MONTHS
+                or evidence.get("chart_days", 0) < MIN_LONG_CHART_DAYS):
+            return "Chart: insufficient data to verify a 10-year uptrend"
+        if evidence.get("ten_year_uptrend") is not True:
+            return "Chart: no clear 10-year uptrend"
+    if p.skip_no_moat_industries and (evidence.get("no_moat_industry") or is_no_moat_industry(row["sector"], row["industry"], rules=rules)):
+        return "Industry: structurally no moat"
+    if not p.include_speculative and (row.get("biz_type") == "speculative" or row.get("category") == "speculative_growth"):
+        return "Classification: speculative growth excluded"
+    if p.preset == "adam_ultra" and row.get("moat_reviewed"):
+        st = next((st for st in rep.get("steps", []) if st["step"] == 3), {})
+        verdict = (st.get("extra", {}).get("verdict") or {})
+        if row.get("moat") != "wide" or verdict.get("passes") is not True or st.get("passed") is not True:
+            return "Moat: no passing wide-moat verdict"
+    ops = {">": operator.gt, ">=": operator.ge, "<": operator.lt, "=": operator.eq}
+    for key, op, target in presets.PRESETS[p.preset].get("criteria", ()):
+        value = row.get(key)
+        if (op != "=" and not _number(value)) or not ops[op](value, target):
+            return f"Preset: {key.replace('_', ' ')} must be {op} {target}"
+    return None
+
+
+def _deep_report(c: Candidate, ov: dict | None, p: ScanParams, rules: VMIRules) -> tuple[dict, bool]:
     """(report, from_cache). The cache key holds everything that changes the answer: ticker, the rules in force, the
     judgement override, which steps are required and how many misses may still get the full analysis."""
     import hashlib
@@ -324,13 +375,15 @@ def _deep_report(c: Candidate, ov: dict | None, p: ScanParams) -> tuple[dict, bo
 
     allowed = p.runner_up_misses if p.runner_ups else 0
     quick = (list(p.require_steps), allowed) if p.require_steps else None
-    key = "scan:deep:" + hashlib.sha1(f"{c.symbol}|{RULES!r}|{json.dumps(ov, sort_keys=True, default=str)}|{quick}".encode()).hexdigest()
+    strict = p.preset == "adam_ultra"
+    key = f"scan:deep:v{SCREEN_VERSION}:" + hashlib.sha1(
+        f"{c.symbol}|{rules!r}|{json.dumps(ov, sort_keys=True, default=str)}|{quick}|{strict}".encode()).hexdigest()
     cache = get_cache()
     if p.use_cache:
         hit = cache.get(key, p.cache_hours * 3600)
         if hit:
             return hit, True
-    rep = analyse_ticker(c.symbol, with_technicals=True, overrides=ov, quick_reject=quick)
+    rep = analyse_ticker(c.symbol, with_technicals=True, overrides=ov, rules=rules, quick_reject=quick, strict_screen=strict)
     if p.use_cache:
         try:
             cache.set(key, rep)
@@ -339,7 +392,7 @@ def _deep_report(c: Candidate, ov: dict | None, p: ScanParams) -> tuple[dict, bo
     return rep, False
 
 
-def stage_deep(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
+def stage_deep(cands: list[Candidate], p: ScanParams, rules: VMIRules = RULES) -> list[Candidate]:
     overrides = store.all_overrides()
     todo = [c for c in cands if _scan_flag(overrides, c.symbol) != "exclude"]
     todo.sort(key=lambda c: -(c.market_cap or 0))     # the deep_limit cut keeps the biggest companies
@@ -349,7 +402,7 @@ def stage_deep(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
     near: list[tuple[int, dict, str]] = []
 
     def work(c: Candidate):
-        return c, *_deep_report(c, (overrides.get(c.symbol) or {}).get("data"), p)
+        return c, *_deep_report(c, (overrides.get(c.symbol) or {}).get("data"), p, rules)
 
     with WorkspaceExecutor(max_workers=p.workers) as ex:
         futs = [ex.submit(work, c) for c in todo]
@@ -364,14 +417,21 @@ def stage_deep(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
             hits += cached
             _state().message = f"deep analysis {done}/{len(todo)} — {c.symbol}" + (f" ({hits} from cache)" if hits else "")
             why = failed_required_steps(rep, p.require_steps)
+            if rep.get("quick_rejected"):
+                _state().dropped[c.symbol] = why or "Deep: incomplete analysis"
+                continue
+            row = compact(rep, c)
+            gate = _failed_screen(rep, row, p, rules)
+            if gate:
+                _state().dropped[c.symbol] = why or gate
+                continue
             if why:
                 _state().dropped[c.symbol] = why
-                if p.runner_ups and not rep.get("quick_rejected") and misses(rep, p.require_steps) <= p.runner_up_misses:
-                    row = compact(rep, c)
+                if p.runner_ups and misses(rep, p.require_steps) <= p.runner_up_misses:
                     row.update(runner_up=True, missed=why, misses=misses(rep, p.require_steps))
                     near.append((row["misses"], row, c.symbol))
                 continue
-            results.append(compact(rep, c))
+            results.append(row)
     results.sort(key=lambda r: (not r["great_business"], -(r.get("margin_of_safety") or -9)))
     kept = {r["symbol"] for r in results}
     near.sort(key=lambda t: (t[0], -t[1]["steps_passed"], -(t[1].get("margin_of_safety") or -9)))
@@ -379,7 +439,7 @@ def stage_deep(cands: list[Candidate], p: ScanParams) -> list[Candidate]:
     return [c for c in todo if c.symbol in kept]
 
 
-STAGES: list[tuple[str, Callable[[list[Candidate], ScanParams], list[Candidate]]]] = [
+STAGES: list[tuple[str, Callable[[list[Candidate], ScanParams, VMIRules], list[Candidate]]]] = [
     ("universe", stage_universe),
     ("no_moat_industry", stage_no_moat_industry),
     ("track_record", stage_track_record),
@@ -399,6 +459,7 @@ def compact(rep: dict, c: Candidate | None = None) -> dict:
         "industry": rep.get("industry", ""), "price": rep.get("price"), "intrinsic_value": rep.get("intrinsic_value"),
         "conservative_value": (rep.get("valuation") or {}).get("conservative_value"),
         "method": (rep.get("valuation") or {}).get("selected"), "margin_of_safety": m.get("margin_of_safety"),
+        "projected_growth_5y": (rep.get("estimates") or {}).get("eps_growth_5y"),
         "growth": m.get("growth"), "growth_low": (m.get("growth_sources") or {}).get("low"),
         "growth_avg": (m.get("growth_sources") or {}).get("avg"), "growth_high": (m.get("growth_sources") or {}).get("high"),
         "growth_n_sources": (m.get("growth_sources") or {}).get("n"), "growth_sources": (m.get("growth_sources") or {}).get("sources"), "roe": m.get("roe"), "roe_latest": m.get("roe_latest"), "roic_latest": m.get("roic_latest"), "basis": (m.get("basis") or {}).get("label"), "basis_kind": (m.get("basis") or {}).get("kind"), "roe_avg5": m.get("roe_avg5"), "roe_loss_years": m.get("roe_loss_years"), "roic": m.get("roic"), "net_margin": m.get("net_margin"),
@@ -444,44 +505,51 @@ def _restore_pinned(cands: list[Candidate], pinned: dict[str, Candidate]) -> lis
 
 
 # ------------------------------------------------------------------------------------------ runner
-def run(params: dict | None = None) -> dict:
+def _begin(params: dict | None) -> tuple[ScanParams, VMIRules]:
     p = ScanParams.from_dict(params)
+    changes, course = presets.rule_changes(p.preset, p.rules)
+    rules = settings.snapshot(changes, course_defaults=course)
+    customized = any(getattr(p, k) != v for k, v in presets.PRESETS[p.preset]["params"].items()) or bool(p.rules)
     with _lock:
         if _state().running:
             raise RuntimeError("a scan is already running")
+        with store.session() as s:
+            row = store.ScanRun(universe=p.universe, params={**p.__dict__, "screen_version": SCREEN_VERSION,
+                                "customized": customized}, status="running")
+            s.add(row)
+            s.commit()
+            run_id = row.id
         _state().__init__()
+        _state().run_id = run_id
         _state().running, _state().started = True, time.time()
-    with store.session() as s:
-        row = store.ScanRun(universe=p.universe, params=p.__dict__, status="running")
-        s.add(row)
-        s.commit()
-        _state().run_id = row.id
+    return p, rules
+
+
+def run(params: dict | None = None) -> dict:
+    return _execute(*_begin(params))
+
+
+def _execute(p: ScanParams, rules: VMIRules) -> dict:
     cands: list[Candidate] = []
     pinned: dict[str, Candidate] = {}
-    from vmi import settings as rule_settings
-    from vmi.scanner import presets
-
-    changes, course = presets.rule_changes(p.preset, p.rules)
     try:
-        with rule_settings.temporary(changes, course_defaults=course):
-            for i, (name, fn) in enumerate(STAGES):
-                _state().stage = name
-                _state().progress = min(0.6, i / (len(STAGES) - 1) * 0.6)
-                t0 = time.time()
-                n_in = len(cands)
-                if name == "deep":
-                    cands = _restore_pinned(cands, pinned)
-                cands = fn(cands, p)
-                if name == "universe":
-                    pinned = _pinned_candidates(cands)
-                _state().funnel.append({"stage": name, "in": n_in, "out": len(cands), "secs": round(time.time() - t0, 1)})
-            status = "done"
+        for i, (name, fn) in enumerate(STAGES):
+            _state().stage = name
+            _state().progress = min(0.6, i / max(1, len(STAGES) - 1) * 0.6)
+            t0 = time.time()
+            n_in = len(cands)
+            if name == "deep":
+                cands = _restore_pinned(cands, pinned)
+            cands = fn(cands, p, rules)
+            if name == "universe":
+                pinned = _pinned_candidates(cands)
+            _state().funnel.append({"stage": name, "in": n_in, "out": len(cands), "secs": round(time.time() - t0, 1)})
+        status = "done"
     except Exception as exc:
         _state().error = f"{type(exc).__name__}: {exc}"
         log.error("scan failed: %s", traceback.format_exc())
         status = "error"
     finally:
-        _state().running = False
         _state().finished = time.time()
         _state().stage = status
         _state().progress = 1.0
@@ -490,26 +558,24 @@ def run(params: dict | None = None) -> dict:
             row.finished_at, row.status, row.funnel, row.results = store.now(), status, \
                 {"stages": _state().funnel, "dropped_count": len(_state().dropped), "error": _state().error}, _state().results
             s.commit()
+        _state().running = False
     return status_dict()
 
 
 def start_background(params: dict | None = None) -> dict:
-    if _state().running:
-        raise RuntimeError("a scan is already running")
-    threading.Thread(target=copy_context().run, args=(run, params), daemon=True, name="vmi-scan").start()
-    time.sleep(0.2)
-    return status_dict()
+    args = _begin(params)
+    status = status_dict()
+    threading.Thread(target=copy_context().run, args=(_execute, *args), daemon=True, name="vmi-scan").start()
+    return status
 
 
 def status_dict() -> dict:
     return {"run_id": _state().run_id, "running": _state().running, "stage": _state().stage, "progress": round(_state().progress, 3),
-            "message": _state().message, "funnel": _state().funnel, "n_results": len(_state().results), "error": _state().error,
+            "message": _state().message, "funnel": _state().funnel, "n_results": sum(not row.get("runner_up") for row in _state().results), "error": _state().error,
             "elapsed": round(((time.time() if _state().running else (_state().finished or time.time())) - _state().started), 1) if _state().started else 0}
 
 
 def latest_results(run_id: int | None = None) -> dict:
-    if _state().results and (run_id is None or run_id == _state().run_id):
-        return {"run_id": _state().run_id, "results": _state().results, "funnel": _state().funnel}
     with store.session() as s:
         from sqlalchemy import select
         q = select(store.ScanRun).order_by(store.ScanRun.id.desc())

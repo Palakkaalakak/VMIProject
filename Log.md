@@ -53,6 +53,12 @@ Related docs: `README.md` (overview, architecture, recipes), `docs/GROUND_RULES.
 
 ## Entries
 
+### 2026-12-03 — Superscanner passes require evidence; zero results replace the old run
+- ALL exposed a distinction lost in the scanner: ordinary Analysis allows the course's qualitative insurer debt exception, but Ultra needs verifiable evidence. Missing efficiency inputs, fabricated zero debt/interest, and fewer than the configured number of debt ratios no longer qualify. Ultra requires ten consecutive fiscal years, not nine plus a TTM observation, and does not accept forced passes on its mandatory data steps.
+- Final shared screening verifies required steps, chart history, size and exclusions after prefilters. Preset-specific category/growth/yield/PEG conditions run server-side; each scan owns a rules snapshot and a versioned cache. The results screen shows the originating run and preset, including zero-match runs and explicitly labeled older snapshots and runner-ups.
+- Evidence: scanner, fiscal-record, normalisation and valuation regressions. Live market-wide hit count and the original ALL scan snapshot have not been verified.
+
+
 ### 2026-12-02 — Paper cash contributions and watchlist options review
 
 - **Cash ledger:** Added effective-dated external contributions, cash-inclusive replay and exports, and flow-adjusted performance. Contributions expand equity-based sizing without inflating investment P&L; manual and plan-fixed dollars are unchanged, and later cash cannot fund an earlier recovery buy. Changes span `vmi/paper/`, `vmi/store.py`, the portfolio API and UI.

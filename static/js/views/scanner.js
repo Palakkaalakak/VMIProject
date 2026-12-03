@@ -116,16 +116,11 @@ function drawAdded(root) {
   }));
 }
 
-function drawPreset(root, id, apply = false) {
+function drawPreset(root, id) {
   const preset = presetData.presets[id];
   const pr = { min_market_cap: 2e9, min_price: 5, ...(preset.params || {}) };
   const cap = pr.min_market_cap / 1e9;
   $("#scan-preset-note", root).textContent = `${preset.note}  Size: market cap ≥ $${Number.isInteger(cap) ? cap : cap.toFixed(1)}B, price ≥ $${pr.min_price} (applies to every universe).`;
-  if (apply) {            // the preset's results filters (growth profile, yield, category ...) replace the saved ones
-    save(preset.filters || {});
-    const form = $("#scan-filter-box form", root);
-    if (form) { setForm(form, preset.filters || {}); drawRows(root); }
-  }
   drawAdded(root);          // untouched rows follow the new preset's defaults
 }
 
@@ -192,12 +187,14 @@ export async function render(root) {
     </section>`;
   presetData = await api.scanPresets();
   added = {};
+  allRows = [];
+  shownRun = null;
   const sel = $("#scan-preset", root);
   sel.innerHTML = Object.entries(presetData.presets).map(([k, p]) => `<option value="${k}">${esc(p.label)}</option>`).join("");
   const fillPicker = () => { $("#scan-pick-list", root).innerHTML = pickerOptions($("#scan-pick-mode", root).value === "simple"); };
   fillPicker();
   $("#scan-pick-mode", root).addEventListener("change", fillPicker);
-  sel.addEventListener("change", () => drawPreset(root, sel.value, true));
+  sel.addEventListener("change", () => drawPreset(root, sel.value));
   $("#scan-pick", root).addEventListener("change", (e) => {
     const key = resolveKey(e.target.value);
     if (key === COND) {                       // opens the Filters panel with a new above/below/between condition
@@ -221,18 +218,19 @@ export async function render(root) {
       symbols: String(f.get("symbols") || "").split(/[\s,;]+/).filter(Boolean).map((s) => s.toUpperCase()) };
     for (const key of Object.keys(added)) {                       // only the filters the owner added; the rest = preset values
       const el = e.target.elements[key];
-      if (!el || isView(key)) continue;                              // display filters are applied to the results, not sent
+      if (!el || isView(key) || !added[key].touched) continue;                              // display filters are applied to the results, not sent
       if (SCAN_OPTIONS[key]) body[SCAN_OPTIONS[key].param] = SCAN_OPTIONS[key].send(el.value);
       else { const [sec, k] = key.split("."); (body.rules[sec] ||= {})[k] = el.value; }
     }
     body.runner_ups = f.get("runner_ups") === "on";
     body.use_cache = f.get("fresh") !== "on";
-    const n = Object.keys(added).length;
-    run(e.submitter, async () => { await api.scanStart(body); toast(`Scan started (${preset.label}${n ? `, ${n} filter${n > 1 ? "s" : ""} set by you` : ""})`, "ok"); startPolling(root); });
+    const n = Object.keys(added).filter((key) => !isView(key) && added[key].touched).length;
+    run(e.submitter, async () => { const st = await api.scanStart(body); toast(`Scan started (${preset.label}${n ? `, ${n} filter${n > 1 ? "s" : ""} set by you` : ""})`, "ok"); startPolling(root, st.run_id); });
   });
   $("#scan-save", root).addEventListener("click", (e) => run(e.target, async () => {
-    const rows = applyFilters(allRows, readFilters($("#scan-filter-box form", root)));
-    if (!rows.length) return toast("Nothing is shown", "error");
+    const form = $("#scan-filter-box form", root);
+    const rows = form ? applyFilters(allRows, readFilters(form)).filter((r) => !r.runner_up) : [];
+    if (!rows.length) return toast("No passing stocks shown", "error");
     const name = prompt(`Watchlist name (${rows.length} stocks currently shown; all scan results stay saved)`, "Scan " + new Date().toISOString().slice(0, 10));
     if (!name) return;
     const w = await api.createWatchlist(name);
@@ -262,7 +260,6 @@ export async function render(root) {
   }));
   fillSaved(root);
   startPolling(root);
-  loadResults(root);
   fillReviewTargets(root);
 }
 
@@ -282,35 +279,55 @@ async function fillReviewTargets(root) {
   sel.addEventListener("change", () => { try { localStorage.setItem("vmi.scanner.reviewWl", sel.value); } catch { /* ignore */ } });
 }
 
-export function destroy() { clearInterval(poll); poll = null; }
+let pollSequence = 0;
+export function destroy() { clearInterval(poll); poll = null; ++pollSequence; }
 
-function startPolling(root) {
+function startPolling(root, runId = null) {
   clearInterval(poll);
+  const seq = ++pollSequence;
+  if (runId != null) {
+    ++loadSequence;
+    allRows = [];
+    shownRun = null;
+    $("#scan-results", root).textContent = "Scan in progress…";
+    $("#scan-count", root).textContent = "";
+  }
   const tick = async () => {
     const st = await api.scanStatus().catch(() => null);
-    if (!st || !document.body.contains(root)) return destroy();
+    if (seq !== pollSequence || !document.body.contains(root)) return;
+    if (!st) return;  // retry a transient status failure
     $("#scan-status", root).innerHTML = statusHtml(st);
-    if (!st.running) { clearInterval(poll); poll = null; if (st.n_results) loadResults(root); }
+    if (!st.running || (runId != null && st.run_id !== runId)) {
+      destroy();
+      await loadResults(root, runId ?? st.run_id);
+    }
   };
-  tick();
   poll = setInterval(tick, 2000);
+  tick();
 }
 
 const statusHtml = (st) => `
   <div class="inline"><b>${st.running ? "Running" : "Idle"}</b> · stage <b>${esc(st.stage)}</b> · ${esc(st.message || "")}
     · ${fmt.num(st.elapsed, 0)}s ${st.error ? `<span class="neg">${esc(st.error)}</span>` : ""}</div>
   <div class="progress"><div style="width:${Math.round((st.progress || 0) * 100)}%"></div></div>
-  <ol class="funnel">${(st.funnel || []).map((f) => `<li><b>${esc(f.stage)}</b> ${fmt.num(f.count, 0)} <span class="muted small">${esc(f.note || "")}</span></li>`).join("")}</ol>`;
+  <ol class="funnel">${(st.funnel || []).map((f) => `<li><b>${esc(f.stage)}</b> ${fmt.num(f.out, 0)} <span class="muted small">${esc(f.note || "")}</span></li>`).join("")}</ol>`;
 
 let allRows = [];
 
-let shownRun = null;                              // run id of the scan whose rows are on screen
+let shownRun = null;
+let shownMeta = {};
+let loadSequence = 0;                              // run id of the scan whose rows are on screen
 
 async function loadResults(root, runId = null) {
   const box = $("#scan-results", root);
+  const seq = ++loadSequence;
   try {
     const res = await api.scanResults(runId ? { run_id: runId } : {});
-    shownRun = res.run_id ?? runId;
+    if (seq !== loadSequence) return;
+    shownRun = res.run_id ?? null;
+    const preset = res.params?.preset;
+    shownMeta = { label: presetData.presets[preset]?.label ?? preset, legacy: !res.params?.screen_version,
+      status: res.status, customized: res.params?.customized };
     allRows = addIndustryStats(res.results || []).map((r) => ({ ...r, price_vs_iv: r.margin_of_safety == null ? null : -r.margin_of_safety }));
     const fb = $("#scan-filter-box", root);
     const wasOpen = fb.querySelector("details")?.open;
@@ -327,17 +344,24 @@ async function loadResults(root, runId = null) {
       redraw();
     });
     drawRows(root);
-  } catch (e) { box.innerHTML = `<p class="muted">${esc(e.message)}</p>`; }
+  } catch (e) { if (seq === loadSequence) box.innerHTML = `<p class="muted">${esc(e.message)}</p>`; }
 }
 
 function drawRows(root) {
   const box = $("#scan-results", root);
   const runners = $("#scan-runners", root).checked;
-  const rows = applyFilters(allRows, readFilters($("#scan-filter-box form", root))).filter((r) => runners || !r.runner_up);
-  $("#scan-count", root).textContent = `${rows.length} of ${allRows.length} shown${shownRun ? ` · scan #${shownRun}` : ""}`;
+  const form = $("#scan-filter-box form", root);
+  if (!form) return;
+  const rows = applyFilters(allRows, readFilters(form)).filter((r) => runners || !r.runner_up);
+  const matches = rows.filter((r) => !r.runner_up).length;
+  const near = rows.length - matches;
+  $("#scan-count", root).textContent = `${matches} of ${allRows.filter((r) => !r.runner_up).length} matches shown${near ? ` + ${near} runner-ups` : ""}`
+    + (shownRun ? ` · scan #${shownRun} · ${shownMeta.label || "Unknown preset"}${shownMeta.customized ? " (customized)" : ""}`
+      + (shownMeta.legacy ? " · older scan rules — rerun to verify" : "") : "");
   box.innerHTML = "";
   box.appendChild(table(COLUMNS, rows, {
-    empty: allRows.length ? "No stock matches these filters." : "No results yet — start a scan.",
+    empty: allRows.length ? "No stock matches these filters." : shownMeta.status === "done" ? "No stocks passed this scan."
+      : shownMeta.status === "error" ? "Scan failed. See the status above." : "No results yet — start a scan.",
     initialSort: { key: "margin_of_safety", desc: true },
     onRow: (r) => { location.hash = `#/analysis/${r.symbol}`; },
     actions: { review: (r, b) => addToReview(root, r, b) },

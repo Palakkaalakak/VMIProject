@@ -15,6 +15,7 @@ import inspect
 import json
 import re
 import threading
+from copy import deepcopy
 from dataclasses import fields
 from pathlib import Path
 from typing import Any
@@ -108,8 +109,8 @@ def saved() -> dict[str, dict[str, Any]]:
     return {k: v for k, v in data.items() if not k.startswith("_") and isinstance(v, dict)}
 
 
-def _apply(changes: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Validate everything first, then set the values in place on RULES (all or nothing). Raises ValueError."""
+def _validated(changes: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Coerce and validate without touching live rules."""
     done: dict[str, dict[str, Any]] = {}
     for section, values in changes.items():
         default = getattr(_DEFAULTS, section, None)
@@ -122,6 +123,17 @@ def _apply(changes: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
             if (section, key) in CHOICES and value not in CHOICES[(section, key)]:
                 raise ValueError(f"{section}.{key} must be one of {CHOICES[(section, key)]}")
             done.setdefault(section, {})[key] = value
+    return done
+
+
+def snapshot(changes: dict, *, course_defaults: bool = False) -> R.VMIRules:
+    """Copy effective rules for one scan without mutating Analysis or other scans."""
+    with _lock:
+        return deepcopy(_DEFAULTS if course_defaults else R.RULES).with_overrides(_validated(changes))
+
+
+def _apply(changes: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    done = _validated(changes)
     for section, values in done.items():
         for key, value in values.items():
             object.__setattr__(getattr(R.RULES, section), key, value)  # in place: see module docstring
@@ -162,8 +174,7 @@ def course_defaults_diff() -> dict[str, dict[str, Any]]:
 
 class temporary:
     """`with settings.temporary({"profitability": {"min_roic": 0.15}}):` applies rule overrides in memory for the block
-    only (nothing is saved) and restores the previous values afterwards. Used for one scanner run; other screens
-    analysing at the same moment would see the same values, so the scan documents which overrides it ran with."""
+    only (nothing is saved) and restores the previous values afterwards. Use snapshot() for scanner jobs."""
 
     def __init__(self, changes: dict[str, dict[str, Any]] | None = None, course_defaults: bool = False):
         self.changes = {k: dict(v) for k, v in (changes or {}).items()}
