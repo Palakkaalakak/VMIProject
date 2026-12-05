@@ -53,6 +53,14 @@ Related docs: `README.md` (overview, architecture, recipes), `docs/GROUND_RULES.
 
 ## Entries
 
+### 2026-12-05 — Portfolio CAGR and grounded local research
+
+- Portfolio history and printable reports now show time-weighted CAGR (one year of funded history with positive equity), deposit totals and investment P&L excluding contributions. The same figures feed the assistant.
+- `ai_portfolio.py` and `/history/ask` seed current positions from the signed-in workspace rather than relying on browser chart summaries. The local assistant can page composition, history, deposits, daily marks and ledger detail, run the seven-step analyser, and start a bounded stock list scan or read saved results. App tools default on in the portfolio UI; public web research remains optional.
+- Both complete VMI core-course reference files are indexed locally. Relevant excerpts with source and line ranges are attached to chat, with a tool for additional excerpts.
+- Verified: 383 offline tests passed, including portfolio/price replay, analyzer and scanner dispatch, and a mocked local-model regression for actual holdings even when `estimated_positions` is zero. Live local model and market data were not exercised in the sandbox.
+
+
 ### 2026-12-05 — Three-year Backdater
 
 - Raised the explicit replay limit to 1,096 calendar days (three years including a leap day). The Plans API provides the same maximum to the UI. Long explicit runs and checkpoint updates request five years of daily data, then slice to the requested dates; routine automation still uses its original one-year feed.

@@ -244,15 +244,15 @@ function historyCard(box, portfolio) {
       <div id="ph-snapshot" aria-live="polite"></div>
     </div>
     <details class="ph-section"><summary>Daily history data (primary portfolio)</summary><div id="ph-days"></div></details>
-    <div class="ph-section"><h4>Ask local AI <small class="muted" id="ph-ai-mode">Quick</small></h4>
-      <p class="small muted ph-subtitle">Quick uses the displayed chart data. Let the model look up more with Read app data or Web research. Deep analysis expands the enabled lookups.</p>
+    <div class="ph-section"><h4>Ask local AI <small class="muted" id="ph-ai-mode">Assistant</small></h4>
+      <p class="small muted ph-subtitle">The local AI uses the VMI course and, by default, your workspace data. It can analyse stocks, read historical holdings and run shortlist scans. Public web research is optional.</p>
       <div id="ph-conversation" role="log" aria-label="Portfolio conversation"></div>
       <div id="ph-suggestions" class="inline" aria-label="Suggested questions"></div>
       <form id="ph-ai">
         <div class="inline"><label class="grow">Question <textarea name="question" rows="3" required placeholder="Why did I underperform SPY from April through October 2025? Compare my actual holdings with the benchmark."></textarea></label>
           <button class="secondary" id="ph-ask">Ask</button><button type="button" class="secondary" id="ph-new-chat" hidden>New conversation</button><a href="#/ai-settings" class="small">AI Settings</a></div>
         <div class="ph-ai-options">
-          <label title="Read-only access to trades, holdings, plans, market data and other app sections"><input type="checkbox" name="app_data"> Read app data</label>
+          <label title="Read workspace data and run analysis or shortlist scans. Cannot place trades or change portfolio settings."><input type="checkbox" name="app_data" checked> Use app data &amp; tools</label>
           <label><input type="checkbox" name="web_research"> Web research</label>
           <label title="Use more evidence lookups and a longer synthesis pass"><input type="checkbox" name="deep_research"> Deep analysis</label>
         </div>
@@ -343,8 +343,11 @@ function historyCard(box, portfolio) {
       start.value = first.day; end.value = last.day; atDay.value ||= last.day;
       performance.setRange({ start: first.day, end: last.day });
       stats.innerHTML = `<div class="kpis">${historyKpi("Ending equity", fmt.money(last.equity))}
-        ${historyKpi("Range return", pct2(data.period_return))}${historyKpi("Max drawdown (range)", pct2(data.max_drawdown))}
-        ${historyKpi("Days with cost estimates", data.estimated_days)}</div>`;
+        ${historyKpi("Range return", pct2(data.period_return))}${historyKpi("CAGR (time-weighted)", pct2(data.cagr))}
+        ${historyKpi("Investment P&L (excl. deposits)", fmt.money(data.range_investment_pnl))}
+        ${historyKpi("Deposits (range)", fmt.money(data.range_deposits))}${historyKpi("Max drawdown (range)", pct2(data.max_drawdown))}
+        ${historyKpi("Days with cost estimates", data.estimated_days)}</div>
+        <p class="small muted">CAGR annualises the deposit-adjusted return. Shown for at least one year of funded history with positive equity.</p>`;
       days.replaceChildren(table([
         { key: "day", label: "Date (ET)", render: (p) => `<button type="button" class="small secondary" data-action="snapshot">${esc(p.day)}</button>` },
         numCol("equity", "Equity"), numCol("cash", "Cash"), numCol("free_cash", "Free cash"), numCol("market_value", "Market value"),
@@ -419,6 +422,7 @@ function historyCard(box, portfolio) {
     ] : [
       `How did my portfolio compare with ${benchmark} over the displayed range?`,
       "Which holdings helped or hurt my returns the most over this range?", "What caused the largest drawdown in this range?",
+      "Review my current holdings and concentration using the VMI course.",
     ];
     suggestions.replaceChildren(...prompts.map((prompt) => {
       const button = document.createElement("button");
@@ -598,7 +602,7 @@ function holdingsPerformance(box, id, name, selectDay) {
 }
 
 function quickFacts(name, report, snapshot, askedDays) {
-  const fields = ["day", "equity", "cash", "market_value", "realized_pnl", "unrealized_pnl", "estimated_positions"];
+  const fields = ["day", "equity", "cash", "market_value", "realized_pnl", "unrealized_pnl", "n_positions", "n_stocks", "estimated_positions"];
   const brief = (p) => Object.fromEntries(fields.map((k) => [k, typeof p[k] === "number" ? +p[k].toFixed(2) : p[k]]));
   const points = report.points.filter((p) => p.day >= report.first_day);
   const changes = points.slice(1).map((p, i) => ({ day: p.day, cash_delta: +(p.cash - points[i].cash).toFixed(2),
@@ -607,6 +611,8 @@ function quickFacts(name, report, snapshot, askedDays) {
   return { name: name?.slice(0, 80), first: points.length ? brief(points[0]) : null, last: points.length ? brief(points.at(-1)) : null,
     requested_days: points.filter((p) => askedDays.includes(p.day)).map(brief),
     range_return_pct: report.period_return == null ? null : +(report.period_return * 100).toFixed(2),
+    cagr_pct: report.cagr == null ? null : +(report.cagr * 100).toFixed(2),
+    range_deposits: report.range_deposits, range_investment_pnl: report.range_investment_pnl,
     max_drawdown_pct: +(report.max_drawdown * 100).toFixed(2), largest_cash_moves: major("cash_delta"), largest_equity_moves: major("equity_delta"),
     snapshot: snapshot && { ...brief(snapshot), as_of: snapshot.as_of,
       positions: snapshot.positions.slice(0, 5).map((p) => ({ key: p.key.slice(0, 80), quantity: p.qty, market_value: +p.market_value.toFixed(2) })) } };

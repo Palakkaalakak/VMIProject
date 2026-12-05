@@ -243,3 +243,26 @@ def test_live_fills_preserve_cash_and_share_collateral(pid, fake_options, monkey
         engine.trade_stock(pid, "AAA", "SELL", 1, quote=q(55))
     engine.trade_option(pid, "AAA", "20991219", 80, "C", "BUY", 1)
     assert engine.trade_stock(pid, "AAA", "SELL", 1, quote=q(55))["position"]["qty"] == 99
+
+
+def test_cagr_annualises_deposit_adjusted_return_and_ignores_prefunding_days(pid):
+    from datetime import date
+
+    import pandas as pd
+
+    from vmi.paper import journal
+
+    ledger.add_trade(pid, {"symbol": "AAA", "side": "BUY", "qty": 100, "price": 100,
+                           "ts": "2023-01-03T15:00:00Z"}, reason="seed holding")
+    ledger.add_deposit(pid, 5_000, datetime.fromisoformat("2024-06-01T15:00:00+00:00"), "Added savings")
+    prices = pd.DataFrame({"close": [100, 121]}, index=pd.to_datetime(["2023-01-03", "2024-01-03"]))
+    end = date(2025, 1, 3)
+    result = journal.history(pid, date(2020, 1, 1), end, history_fn=lambda s: prices)
+    days = (end - date(2023, 1, 3)).days
+    assert result["cagr_days"] == days
+    assert result["period_return"] == pytest.approx(.21)
+    assert result["cagr"] == pytest.approx(1.21 ** (365.2425 / days) - 1)
+    assert result["range_investment_pnl"] == pytest.approx(2100)
+    assert result["range_deposits"] == 5000
+    short = journal.history(pid, date(2024, 12, 1), end, history_fn=lambda s: prices)
+    assert short["cagr"] is None

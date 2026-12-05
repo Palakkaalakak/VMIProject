@@ -389,8 +389,10 @@ def test_portfolio_assistant_tool_dispatch_is_bounded(temp_db, monkeypatch):
     assert "exhausted" in web_only("web_search", {"query": "VTI"})
     assert len(activity["public_research"]) == 3
     for section in ("trades", "alerts", "touches", "watchlists", "portfolios"):
-        assert '"rows": []' in app_only("read_app_data", {"section": section})
+        assert '"rows":[]' in app_only("read_app_data", {"section": section})
     assert "Already" in app_only("read_app_data", {"section": "portfolios"})
+    for section in ("deposits", "daily_marks", "saved_scans"):
+        assert '"rows":[]' in app_only("read_app_data", {"section": section})
     assert "exhausted" in app_only("read_app_data", {"section": "rules"})
 
 
@@ -428,3 +430,67 @@ def test_portfolio_follow_up_preserves_dialogue_and_current_context(client, monk
     assert result.json()["answer"] == "AAA contributed $295."
     assert turns[1][1:3] == [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
     assert "By how much?" in turns[1][-1]["content"] and '"benchmark":"SPY"' in turns[1][-1]["content"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_assistant_seeds_actual_holdings_and_course_in_first_turn(client, monkeypatch, enabled):
+    from vmi import ai_helper
+    from vmi.paper import engine
+
+    pid = _pf(client, name="olderdef")
+    engine.trade_stock(pid, "MYHOLD", "BUY", 12, quote=Quote("MYHOLD", last=50, avg_volume=1e7))
+    monkeypatch.setattr(ai_helper, "status", lambda **kw: {"backend": "builtin", "model": "test"})
+
+    def chat(backend, messages, tools, run_tool, *, deep):
+        prompt = messages[-1]["content"]
+        assert ('"stock_tickers": ["MYHOLD"]' in prompt) is enabled
+        assert ("Current signed-in portfolio" in prompt) is enabled
+        assert "local VMI course" in prompt and "record_id" in prompt
+        if enabled:
+            assert '"qty":12' in run_tool("read_app_data", {"section": "holdings", "ticker": "MYHOLD"})
+        return "Grounded answer"
+
+    monkeypatch.setattr(engine, "_mark", lambda pos, quotes: 55 if quotes else None)
+    monkeypatch.setattr(ai_helper, "assistant_chat", chat)
+    result = client.post(f"/api/portfolios/{pid}/history/ask", json={"question": "Explain PEG for my stocks",
+                         "context": '{"estimated_positions":0}', "use_app_data": enabled})
+    assert result.status_code == 200, result.text
+
+
+def test_course_can_retrieve_both_complete_reference_sources():
+    from vmi.ai_portfolio import _course_index, course_evidence, COURSE_SOURCES
+
+    rows, _, _ = _course_index()
+    assert {row["source"] for row in rows} == set(COURSE_SOURCES)
+    assert len({row["lesson"] for row in rows if row["source"] == COURSE_SOURCES[0]}) >= 55
+    for source in COURSE_SOURCES:
+        last = next(row for row in reversed(rows) if row["source"] == source)
+        assert course_evidence(record=last["record_id"]) == last
+    assert "peg" in course_evidence("P/E PEG")["rows"][0]["excerpt"].lower()
+
+
+def test_assistant_searches_analysis_and_runs_only_one_bounded_scan(temp_db, monkeypatch):
+    import json
+
+    from vmi import ai_portfolio
+    from vmi.analysis import pipeline
+    from vmi.scanner import funnel
+
+    scans, analysed = [], []
+    monkeypatch.setattr(funnel, "start_background", lambda params: scans.append(params) or {"run_id": 42, "running": True})
+    monkeypatch.setattr(funnel, "latest_results", lambda rid: {"run_id": rid, "status": "done", "results": [{"symbol": "AAA"}]})
+    monkeypatch.setattr(pipeline, "analyse_ticker", lambda symbol, **kwargs: analysed.append(symbol) or
+                        {"ticker": symbol, "steps": [{"title": "Growth", "step": 2, "passed": True}], "valuation": {"selected": "DCF"}})
+    run, _ = ai_portfolio.runner(1, max_calls=10)
+
+    def app(section, **kwargs):
+        return run("read_app_data", {"section": section, **kwargs})
+
+    assert json.loads(app("analysis", ticker="AAA"))["steps"][0]["step"] == 2
+    assert json.loads(app("analysis", ticker="AAA", view="valuation.selected"))["detail"] == "DCF"
+    assert analysed == ["AAA"]
+    assert "unavailable" in app("run_scanner", symbols=",".join(f"T{i}" for i in range(11)))
+    assert json.loads(app("run_scanner", symbols="aaa, BBB, AAA"))["run_id"] == 42
+    assert "One new" in app("run_scanner", symbols="CCC")
+    assert scans == [{"universe": "list", "symbols": ["AAA", "BBB"], "preset": "current", "deep_limit": 2, "workers": 2}]
+    assert json.loads(app("scanner", record_id=42))["rows"] == [{"symbol": "AAA"}]

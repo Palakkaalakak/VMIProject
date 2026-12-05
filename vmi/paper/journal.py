@@ -295,6 +295,8 @@ def history(pid: int, start: date | None = None, end: date | None = None, *, his
     flows: dict[str, float] = defaultdict(float)
     stock_pnl = {sym: [] for sym in sorted(symbols)} if include_performance else {}
     previous, nav, peak, range_deposits, points = opening, 1.0, 1.0, 0.0, []
+    funded_from = opening_day if opening > 0 and opening_day and opening_day >= first else None
+    annualizable = True
     for n in range((end - start).days + 1):
         at = min(cutoff, _end_of_day(start + timedelta(days=n)))
         day_deposits = 0.0
@@ -320,15 +322,24 @@ def history(pid: int, start: date | None = None, end: date | None = None, *, his
                 exposure[sym] += value / equity
         # Daily marks assume contributions enter at the beginning of their day for return measurement.
         if (base := previous + day_deposits) > 0:
+            if funded_from is None and at.date() >= first:
+                funded_from = at.date()
             nav *= equity / base
+        if funded_from is not None and (base <= 0 or equity <= 0):
+            annualizable = False
         range_deposits += day_deposits
         previous = equity
         peak = max(peak, nav)
         point.update(drawdown=1 - nav / peak, period_return=nav - 1, deposits_today=day_deposits)
         points.append(point)
     period_return = points[-1]["period_return"] if opening > 0 or range_deposits > 0 else None
+    elapsed_days = (end - funded_from).days if funded_from is not None else 0
+    cagr = (math.expm1(math.log(nav) * 365.2425 / elapsed_days)
+            if elapsed_days >= 365 and annualizable and math.isfinite(nav) and nav > 0 else None)
     report = {"source": HISTORY_SOURCE, "timezone": "America/New_York", "first_day": str(first), "points": points,
-              "period_return": period_return, "range_deposits": range_deposits, "max_drawdown": max(p["drawdown"] for p in points),
+              "period_return": period_return, "cagr": cagr, "cagr_days": elapsed_days,
+              "range_investment_pnl": points[-1]["equity"] - opening - range_deposits,
+              "range_deposits": range_deposits, "max_drawdown": max(p["drawdown"] for p in points),
               "estimated_days": sum(p["estimated_positions"] > 0 for p in points)}
     if include_performance:
         report["portfolio_name"] = port["name"]
