@@ -99,6 +99,35 @@ def test_backfill_while_offline_and_gap_down(pid):
     assert autotrade.get_plans(pid)[0]["status"] == "active"
 
 
+@pytest.mark.parametrize("mode", ["full", "update"])
+def test_backdate_fetches_history_beyond_one_year(pid, monkeypatch, mode):
+    from vmi.data import market
+
+    now = datetime(2026, 12, 5, 17, tzinfo=timezone.utc)
+    start = date(2023, 12, 5)
+    autotrade.update_settings(pid, {"auto_trade": True})
+    autotrade.upsert_plan(pid, "AAA", buy_levels=[95], intrinsic_value=110)
+    if mode == "update":
+        with store.session() as s:
+            p = s.get(store.Portfolio, pid)
+            p.settings = {**p.settings, "backdater_checkpoint": str(start)}
+            s.commit()
+
+    calls = []
+
+    def history(symbol, period, *, force):
+        calls.append((symbol, period, force))
+        return pd.DataFrame({"open": [94.], "high": [96.], "low": [90.], "close": [94.]},
+                            index=pd.to_datetime([start]))
+
+    monkeypatch.setattr(market, "history", history)
+    result = autotrade.backdate(pid, 1096 if mode == "full" else 30, mode=mode, now=now)
+    assert calls == [("AAA", "5y", True)]
+    assert result["days"] == 1096 and result["start"] == str(start)
+    assert result["buys"] == 1 and _trades(pid)[0]["ts"].startswith(str(start))
+    assert ledger.verify(pid)["ok"]
+
+
 def test_sell_level_over_iv(pid):
     autotrade.update_settings(pid, {"auto_trade": True})
     engine.trade_stock(pid, "AAA", "BUY", 30, quote=Quote("AAA", last=100, avg_volume=1e7, source="yahoo"))

@@ -53,6 +53,11 @@ Related docs: `README.md` (overview, architecture, recipes), `docs/GROUND_RULES.
 
 ## Entries
 
+### 2026-12-05 — Three-year Backdater
+
+- Raised the explicit replay limit to 1,096 calendar days (three years including a leap day). The Plans API provides the same maximum to the UI. Long explicit runs and checkpoint updates request five years of daily data, then slice to the requested dates; routine automation still uses its original one-year feed.
+- Added regression coverage for a first-day fill three calendar years back in full and checkpoint-update modes. The Backdater still applies configured levels to historical bars; it does not reconstruct point-in-time investment decisions.
+
 ### 2026-12-03 — Superscanner passes require evidence; zero results replace the old run
 - ALL exposed a distinction lost in the scanner: ordinary Analysis allows the course's qualitative insurer debt exception, but Ultra needs verifiable evidence. Missing efficiency inputs, fabricated zero debt/interest, and fewer than the configured number of debt ratios no longer qualify. Ultra requires ten consecutive fiscal years, not nine plus a TTM observation, and does not accept forced passes on its mandatory data steps.
 - Final shared screening verifies required steps, chart history, size and exclusions after prefilters. Preset-specific category/growth/yield/PEG conditions run server-side; each scan owns a rules snapshot and a versioned cache. The results screen shows the originating run and preset, including zero-match runs and explicitly labeled older snapshots and runner-ups.

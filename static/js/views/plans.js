@@ -19,6 +19,7 @@ export async function render(root, params = {}) {
 async function draw(root, id) {
   const [d, wls] = await Promise.all([api.plans(id), api.watchlists()]);
   const c = d.settings;
+  const maxBackdate = d.max_backdate_days;
   const options = (selected = null) => wls.map((w) => `<option value="${w.id}" ${selected === w.id ? "selected" : ""}>${esc(w.name)} (${w.count ?? "—"})</option>`).join("");
   $("#pl-body", root).innerHTML = `
     <div class="plan-paths">
@@ -67,7 +68,7 @@ async function draw(root, id) {
     <section class="card plan-recovery"><span class="plan-kicker">OFFLINE RECOVERY</span><h3>Backdater</h3>
       <p class="muted">Recover missed automatic paper buys from completed daily bars without editing or deleting any existing order. No sells in these two modes.</p>
       <p class="small">${c.backdater_checkpoint ? `Last checkpoint: <b>${esc(c.backdater_checkpoint)}</b> (New York date, exclusive).` : "No checkpoint yet. The first update uses the lookback below."}</p>
-      <div class="inline plan-actions"><label>Lookback (days) <input id="pl-bd-days" type="number" min="1" max="365" value="30"></label>
+      <div class="inline plan-actions"><label>Lookback (days) <input id="pl-bd-days" type="number" min="1" max="${maxBackdate}" value="30"></label>
         <button type="button" id="pl-update" class="primary">Update since last run</button>
         <button type="button" id="pl-add" class="secondary">Add missed buys</button></div>
       <details><summary>Advanced: full Backdater</summary><p class="small muted">The original scan runs over the selected lookback. It can add both buys and sells, including on alert-only plans, and import missing plans from the linked watchlist.</p>
@@ -126,7 +127,7 @@ async function draw(root, id) {
   });
   const startRecovery = (mode) => {
     const days = mode === "update" && c.backdater_checkpoint ? 30 : $("#pl-bd-days", root).valueAsNumber;
-    if (!(Number.isInteger(days) && days >= 1 && days <= 365)) return toast("Enter 1 to 365 whole days", "error");
+    if (!(Number.isInteger(days) && days >= 1 && days <= maxBackdate)) return toast(`Enter 1 to ${maxBackdate} whole days`, "error");
     confirmBackdate(id, mode, days, c.backdater_checkpoint, () => draw(root, id));
   };
   for (const [selector, mode] of [["#pl-update", "update"], ["#pl-add", "additive"], ["#pl-bd", "full"]]) {

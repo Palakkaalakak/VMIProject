@@ -1137,7 +1137,8 @@ def pf_plans(pid: int):
     summ = engine.summary(pid, quotes=False)
     cfg = autotrade.settings(pid)
     alloc = autotrade.full_allocation(pid, summ["equity"], None, cfg)
-    return {"settings": cfg, "full_allocation": alloc, "plans": autotrade.get_plans(pid)}
+    return {"settings": cfg, "full_allocation": alloc, "plans": autotrade.get_plans(pid),
+            "max_backdate_days": autotrade.MAX_BACKDATE_DAYS}
 
 
 @pr.put("/{pid}/plans")

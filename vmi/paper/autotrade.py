@@ -44,6 +44,7 @@ DEFAULTS: dict[str, Any] = {"sizing_mode": None, "watchlist_id": None, "manual_a
                             "tranche_cooldown_days": 3, "option_alerts": False, "option_alert_watchlist_id": None}
 SIZING_MODES = ("watchlist", "target", "manual")
 OPEN = ("pending", "alerted", "scheduled")
+MAX_BACKDATE_DAYS = 1096  # three calendar years, including a possible leap day
 _HISTORY_WORKERS = 8     # bound concurrent requests to IB / Yahoo
 _LOCK = threading.RLock()  # the background minute loop and the manual run / backdater never overlap
 
@@ -318,9 +319,15 @@ def _default_quote(symbol: str):
     return market.quote(symbol)
 
 
-def _default_history(symbol: str, *, force: bool = False) -> pd.DataFrame:
+def _default_history(symbol: str) -> pd.DataFrame:
     from vmi.data import market
-    return market.history(symbol, "1y", force=True) if force else market.history(symbol, "1y")
+    return market.history(symbol, "1y")
+
+
+def _replay_history(symbol: str, days: int) -> pd.DataFrame:
+    from vmi.data import market
+    # More than one year: use 5y, including for two calendar years of 731 days.
+    return market.history(symbol, "5y" if days > 365 else "1y", force=True)
 
 
 def _in_session() -> bool:
@@ -469,8 +476,7 @@ def backdate(pid: int | None, days: int, *, mode: str = "full", history_fn: Call
     """Full: original explicit replay. Additive: auto buys only. Update: additive since the last scan."""
     if mode not in ("full", "additive", "update") or (mode == "update" and pid is None):
         raise PlanError("invalid backdater mode")
-    history_fn = history_fn or (lambda symbol: _default_history(symbol, force=True))
-    days = max(1, min(365, int(days)))
+    days = max(1, min(MAX_BACKDATE_DAYS, int(days)))
     out: dict = {"events": [], "days": days, "mode": mode, "plans_checked": 0, "plans_created": [], "buys": 0, "sells": 0,
                  "filled_at_window_open": 0, "reasons": {}, "warnings": []}
     with _LOCK:
@@ -488,16 +494,18 @@ def backdate(pid: int | None, days: int, *, mode: str = "full", history_fn: Call
             checkpoint = cfg.get("backdater_checkpoint")
             if mode == "update" and checkpoint:
                 start = date.fromisoformat(checkpoint)
-                if (today - start).days > 365:
-                    start = today - timedelta(days=365)
-                    out["warnings"].append("Checkpoint is older than available history; checked at most 365 days.")
+                if (today - start).days > MAX_BACKDATE_DAYS:
+                    start = today - timedelta(days=MAX_BACKDATE_DAYS)
+                    out["warnings"].append(f"Checkpoint predates the supported window; checked at most {MAX_BACKDATE_DAYS} days.")
             out.update(start=str(start), days=max(0, (today - start).days), previous_checkpoint=checkpoint)
             if start >= today:
                 out["warnings"].append("No new completed daily bars since the last scan. Use Add missed buys to rescan a date range.")
                 continue
             errors_before = len(out["events"])
             checked_before = out["plans_checked"]
-            complete = _backdate_portfolio(one, start, history_fn, now, out, mode=mode)
+            window_days = (today - start).days
+            load_history = history_fn or (lambda symbol: _replay_history(symbol, window_days))
+            complete = _backdate_portfolio(one, start, load_history, now, out, mode=mode)
             complete = complete and not any(e["event"] == "error" for e in out["events"][errors_before:])
             continuous = not checkpoint or start <= date.fromisoformat(checkpoint) or mode == "update"
             if complete and continuous and out["plans_checked"] > checked_before and (not checkpoint or checkpoint < str(today)):
