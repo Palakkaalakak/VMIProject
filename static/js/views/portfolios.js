@@ -1,9 +1,11 @@
 // Paper portfolios: summaries, positions (marked to market), trade log, create / reset / delete.
 import { api } from "../api.js";
-import { $, esc, fmt, loading, run, table, toast, signClass, answerMarkdown, renameDialog, modal } from "../ui.js";
+import { $, esc, fmt, loading, run, table, toast, signClass, renameDialog, modal } from "../ui.js";
 import { refreshPortfolios, state } from "../state.js";
 import { pieChart, bindChartTips } from "../charts.js";
 import { mountHistoryChart, stockChartColor } from "../chart_view.js";
+
+import { mountAssistant } from "./assistant.js";
 
 let disposeHistory;
 export function destroy() { disposeHistory?.(); disposeHistory = undefined; }
@@ -177,7 +179,6 @@ function download(data, name, type) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-const portfolioChats = new Map(); // transient, scoped by portfolio; nothing stored on disk
 const HISTORY_PRESETS = ["1W", "1M", "3M", "6M", "YTD", "1Y", "3Y", "5Y", "ALL"];
 
 export function historyPreset(preset, today = new Date()) {
@@ -244,22 +245,7 @@ function historyCard(box, portfolio) {
       <div id="ph-snapshot" aria-live="polite"></div>
     </div>
     <details class="ph-section"><summary>Daily history data (primary portfolio)</summary><div id="ph-days"></div></details>
-    <div class="ph-section"><h4>Ask local AI <small class="muted" id="ph-ai-mode">Assistant</small></h4>
-      <p class="small muted ph-subtitle">The local AI uses the VMI course and, by default, your workspace data. It can analyse stocks, read historical holdings and run shortlist scans. Public web research is optional.</p>
-      <div id="ph-conversation" role="log" aria-label="Portfolio conversation"></div>
-      <div id="ph-suggestions" class="inline" aria-label="Suggested questions"></div>
-      <form id="ph-ai">
-        <div class="inline"><label class="grow">Question <textarea name="question" rows="3" required placeholder="Why did I underperform SPY from April through October 2025? Compare my actual holdings with the benchmark."></textarea></label>
-          <button class="secondary" id="ph-ask">Ask</button><button type="button" class="secondary" id="ph-new-chat" hidden>New conversation</button><a href="#/ai-settings" class="small">AI Settings</a></div>
-        <div class="ph-ai-options">
-          <label title="Read workspace data and run analysis or shortlist scans. Cannot place trades or change portfolio settings."><input type="checkbox" name="app_data" checked> Use app data &amp; tools</label>
-          <label><input type="checkbox" name="web_research"> Web research</label>
-          <label title="Use more evidence lookups and a longer synthesis pass"><input type="checkbox" name="deep_research"> Deep analysis</label>
-        </div>
-        <p id="ph-public" class="small muted" hidden>Search providers receive the queries the model writes. The model is instructed to keep private details out of searches. Leave web research off to prevent public web searches.</p>
-      </form>
-      <p id="ph-ask-status" class="small" aria-live="polite"></p>
-    </div>`;
+    <div class="ph-section" id="ph-chat"></div>`;
   const range = $("#ph-range", box), atForm = $("#ph-at", box), chart = $("#ph-chart", box),
     stats = $("#ph-stats", box), days = $("#ph-days", box), snapshot = $("#ph-snapshot", box),
     compare = $("#ph-compare", box), scale = $("#ph-scale", box), compareStatus = $("#ph-compare-status", box);
@@ -409,96 +395,22 @@ function historyCard(box, portfolio) {
     const all = await api.exportAll(id, { history: true, as_of: activeAt });
     download(JSON.stringify(all, null, 2), `portfolio-${id}-export.json`, "application/json");
   });
-  const aiForm = $("#ph-ai", box), chatLog = $("#ph-conversation", box), suggestions = $("#ph-suggestions", box);
-  const input = aiForm.elements.question, ask = $("#ph-ask", box), newChat = $("#ph-new-chat", box);
-  const askStatus = $("#ph-ask-status", box), benchmarkChoice = $("#ph-benchmark", box);
-  const conversation = portfolioChats.get(id) || { turns: [], pending: null, error: "" };
-  portfolioChats.set(id, conversation);
-  const suggest = () => {
-    const benchmark = benchmarkChoice.value || "SPY";
-    const prompts = conversation.turns.length ? [
-      "Which holdings mattered most, and by how much?", "Show me the trades and dates behind that.",
-      "Which parts of that answer are verified, and what is still uncertain?",
-    ] : [
-      `How did my portfolio compare with ${benchmark} over the displayed range?`,
-      "Which holdings helped or hurt my returns the most over this range?", "What caused the largest drawdown in this range?",
+  const benchmarkChoice = $("#ph-benchmark", box);
+  const chat = mountAssistant($("#ph-chat", box), { portfolioId: id,
+    suggestions: () => [
+      `How did my portfolio compare with ${benchmarkChoice.value || "SPY"} over the displayed range?`,
+      "Which holdings helped or hurt my returns the most over this range?",
+      "What caused the largest drawdown in this range?",
       "Review my current holdings and concentration using the VMI course.",
-    ];
-    suggestions.replaceChildren(...prompts.map((prompt) => {
-      const button = document.createElement("button");
-      button.type = "button"; button.className = "secondary small"; button.textContent = prompt;
-      button.onclick = () => { input.value = prompt; input.focus(); };
-      return button;
-    }));
-  };
-  const chatMessage = (label, text, reply) => {
-    const panel = document.createElement("article");
-    panel.className = "ph-chat-message";
-    const title = document.createElement("strong"); title.textContent = label; panel.append(title);
-    const body = document.createElement("div");
-    body.className = reply ? "ph-answer ph-chat-response" : "ph-answer";
-    if (reply) body.innerHTML = answerMarkdown(text);
-    else body.textContent = text;
-    panel.append(body);
-    if (reply?.research || reply?.lookups) {
-      const sources = document.createElement("details"), title = document.createElement("summary"), content = document.createElement("p");
-      title.textContent = "Sources and app lookups"; content.className = "ph-answer small";
-      const research = reply.research?.map(({ query, url, excerpts }) => `${url ? `Source read: ${url}` : `Public search: ${query}`}\n${excerpts}`);
-      const lookups = reply.lookups?.map(({ section, status, ...args }) =>
-        `${section} (${status})${Object.keys(args).length ? ` · ${JSON.stringify(args)}` : ""}`);
-      content.textContent = [research && (research.join("\n\n") || "No public searches used."),
-        lookups && `App lookups:\n${lookups.join("\n") || "None used."}`].filter(Boolean).join("\n\n");
-      sources.append(title, content); panel.append(sources);
-    }
-    return panel;
-  };
-  function renderChat() {
-    const pending = conversation.pending;
-    const turns = conversation.turns.flatMap((turn) => [chatMessage("You", turn.question), chatMessage(`Local AI · ${turn.model}`, turn.answer, turn)]);
-    if (pending) turns.push(chatMessage("You", pending.question));
-    chatLog.replaceChildren(...turns);
-    ask.disabled = Boolean(pending);
-    newChat.hidden = !conversation.turns.length;
-    newChat.disabled = Boolean(pending);
-    ask.textContent = conversation.turns.length ? "Send follow-up" : "Ask";
-    askStatus.textContent = pending ? (pending.deep ? "Researching and comparing evidence…" : "Asking the local model…") : conversation.error;
-    suggest();
-  }
-  conversation.onchange = renderChat;
-  newChat.onclick = () => {
-    if (conversation.pending) return;
-    conversation.turns = []; conversation.error = ""; input.value = "";
-    renderChat(); input.focus();
-  };
-  benchmarkChoice.addEventListener("change", suggest);
-  aiForm.onchange = () => {
-    const { app_data, web_research, deep_research } = aiForm.elements;
-    $("#ph-public", aiForm).hidden = !web_research.checked;
-    $("#ph-ai-mode", box).textContent = deep_research.checked ? "Deep" : app_data.checked || web_research.checked ? "Assistant" : "Quick";
-  };
-  aiForm.onsubmit = async (e) => {
-    e.preventDefault();
-    const fields = aiForm.elements, question = input.value.trim();
-    if (!question || conversation.pending) return;
-    const use_app_data = fields.app_data.checked, use_web_research = fields.web_research.checked, deep_research = fields.deep_research.checked;
-    conversation.pending = { question, deep: deep_research }; conversation.error = "";
-    input.value = ""; renderChat();
-    try {
+    ],
+    context: (question) => {
       const askedDays = [...new Set(question.match(/\b\d{4}-\d{2}-\d{2}\b/g) || [])].slice(0, 2);
-      const res = await api.portfolioAsk(id, { question, use_app_data, use_web_research, deep_research,
-        conversation: conversation.turns.map(({ question, answer }) => ({ question, answer })),
-        context: JSON.stringify({ metrics: [...metrics], range: activeRange, benchmark: benchmarkChoice.value || null,
-          primary: data ? quickFacts(name, data, snapshotData, askedDays) : { name }, comparison: peerData && quickFacts(peer()?.name, peerData, peerSnapshot, askedDays) }) });
-      conversation.turns.push({ question, answer: res.answer, model: res.model, research: res.public_research, lookups: res.app_lookups });
-    } catch (error) {
-      conversation.error = error.message;
-      if (!input.value) input.value = question;
-    } finally {
-      conversation.pending = null;
-      conversation.onchange?.();
-    }
-  };
-  renderChat();
+      return { metrics: [...metrics], range: activeRange, benchmark: benchmarkChoice.value || null,
+        primary: data ? quickFacts(name, data, snapshotData, askedDays) : { name },
+        comparison: peerData && quickFacts(peer()?.name, peerData, peerSnapshot, askedDays) };
+    },
+  });
+  benchmarkChoice.addEventListener("change", chat.suggest);
   const performance = holdingsPerformance(box, id, name, selectDay);
   mountHistoryChart(chart, selectDay).then((mounted) => {
     if (destroyed) { mounted?.destroy(); return; }
@@ -506,7 +418,7 @@ function historyCard(box, portfolio) {
     paintChart();
   }).catch((e) => { if (!destroyed) chart.textContent = e.message; });
   paintChart(); load();
-  return () => { destroyed = true; delete conversation.onchange; widget?.destroy(); performance.destroy(); };
+  return () => { destroyed = true; chat.destroy(); widget?.destroy(); performance.destroy(); };
 }
 
 function holdingsPerformance(box, id, name, selectDay) {

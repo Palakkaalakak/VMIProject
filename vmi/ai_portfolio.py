@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import select
 
-from vmi import store
+from vmi import ai_workflows, store
 from vmi.api.jsonsafe import clean
 from vmi.data.market_hours import ET
 
@@ -20,22 +20,26 @@ SECTIONS = (
     "portfolios", "holdings", "trades", "audit", "snapshot", "performance", "review", "plans",
     "watchlists", "alerts", "touches", "scanner", "option_book", "option_chain", "analysis",
     "fundamentals", "quote", "prices", "judgements", "rules", "composition", "deposits", "daily_marks",
-    "history", "saved_scans", "scan_status", "run_scanner", "course",
+    "history", "saved_scans", "scan_status", "run_scanner", "course", *ai_workflows.SECTIONS,
 )
 TOOL = {"type": "function", "function": {
     "name": "read_app_data",
-    "description": "Research VMI data in the signed-in workspace. Portfolio ID defaults to the active portfolio. "
+    "description": "Read or run VMI workflows in the signed-in workspace. If no portfolio is selected, call portfolios to find IDs. "
                    "Use record_id for a watchlist, saved scanner run or option capture. "
                    "Use an ISO date/time for snapshot, dates for trade or performance ranges, and ticker for market data. Course accepts a topic query or excerpt record_id. "
-                   "run_scanner starts one bounded list scan; retrieve results with scanner and its run ID. "
-                   "analysis accepts view for detailed reports (steps, valuation, technicals, metrics, estimates, data).",
+                   "run_scanner starts one bounded list or S&P 500 scan; retrieve results with scanner and its run ID. "
+                   "analysis runs the Analysis tab; analyse_batch compares up to five tickers. company_overview takes query=statements/trends/metrics/snapshot/dividends/earnings. "
+                   "Run valuation_preview, position_sizing, trade_what_if, option_scan or option_payoff for simulations without trading. "
+                   "For accepted inputs, call tool_inputs with view set to the section name. Use view for a result path and offset to paginate.",
     "parameters": {"type": "object", "properties": {
-        "query": {"type": "string", "maxLength": 240, "description": "Course topic, lesson title or keywords."},
+        "query": {"type": "string", "maxLength": 240, "description": "Course topic, company_overview tab, heatmap metric, or tool_inputs schema path."},
         "view": {"type": "string", "maxLength": 100, "description": "Analysis report path (e.g. valuation.methods), fundamentals path (e.g. annual.revenue), or composition grouping."},
-        "symbols": {"type": "string", "maxLength": 210, "description": "For run_scanner: up to ten comma-separated public tickers."},
+        "symbols": {"type": "string", "maxLength": 210, "description": "Comma-separated tickers: up to ten for run_scanner or five for analyse_batch."},
         "preset": {"type": "string", "maxLength": 32, "description": "For run_scanner: scanner preset key. Defaults to current."},
         "section": {"type": "string", "enum": list(SECTIONS)},
         "portfolio_id": {"type": "integer", "minimum": 1},
+        "period": {"type": "string", "enum": ["annual", "quarterly"]},
+        "inputs": {"type": "object", "description": "Workflow options: analysis modes, valuation assumptions (rates as decimals), option scan filters, chart interval or simulation inputs. Use tool_inputs for the schema."},
         "benchmark": {"type": "string", "enum": ["SPY", "QQQ", "VTI"],
                       "description": "For performance: compare with the benchmark in the same date range."},
         "record_id": {"type": "integer", "minimum": 1},
@@ -69,10 +73,20 @@ _BENCHMARK_HOSTS = {"www.sec.gov", "www.ishares.com", "www.spglobal.com", "www.i
                     "institutional.vanguard.com", "www.ssga.com", "www.ssga-funds.com", "www.nasdaq.com", "indexes.nasdaqomx.com"}
 
 
-def assistant_tools(pid: int, *, app_data: bool, web_research: bool, deep: bool = False):
+def assistant_tools(pid: int | None, *, app_data: bool, web_research: bool, deep: bool = False, start_scans: bool = False):
     """Grant only requested capabilities and record the lookups the model actually makes."""
-    tools = ([TOOL] if app_data else []) + (([WEB_SEARCH, READ_BENCHMARK_SOURCE] if deep else [WEB_SEARCH]) if web_research else [])
-    app_run, app_lookups = runner(pid, enabled=app_data, max_calls=18 if deep else 8)
+    tools = []
+    if app_data:
+        if start_scans:
+            tools.append(TOOL)
+        else:
+            from copy import deepcopy
+            tool = deepcopy(TOOL)
+            tool["function"]["parameters"]["properties"]["section"]["enum"].remove("run_scanner")
+            tools.append(tool)
+    if web_research:
+        tools.extend([WEB_SEARCH, READ_BENCHMARK_SOURCE] if deep else [WEB_SEARCH])
+    app_run, app_lookups = runner(pid, enabled=app_data, max_calls=24 if deep else 8, start_scans=start_scans)
     searches: list[dict] = []
     seen: set[str] = set()
     read_sources: set[tuple] = set()
@@ -244,11 +258,23 @@ def _records(model, offset, *conditions, order=None, omit=()):
     return {"offset": offset, "rows": rows[:8], "next_offset": offset + 8 if len(rows) > 8 else None}
 
 
-def _analysis(symbol):
-    from vmi.analysis.pipeline import analyse_ticker
-    from vmi.settings import snapshot
+def _analysis(symbol, technicals=True, ten_year_only=False, normalise=None):
+    from vmi.api.app import analyse
 
-    return analyse_ticker(symbol, overrides=store.get_override(symbol), rules=snapshot({}))
+    return analyse(symbol, technicals, ten_year_only, normalise)
+
+
+def _symbols(value, limit):
+    symbols = list(dict.fromkeys(s.strip().upper() for s in value.split(",")))
+    if not 1 <= len(symbols) <= limit or not all(_SYMBOL.fullmatch(s) for s in symbols):
+        raise ValueError(f"Supply one to {limit} valid comma-separated tickers.")
+    return symbols
+
+
+def _analysis_summary(result, symbol):
+    fields = ("ticker", "name", "price", "intrinsic_value", "margin_of_safety", "sector", "industry", "category", "moat_reviewed", "vmi_pass", "error")
+    return {"ticker": symbol, **{k: result[k] for k in fields if k in result},
+            "steps": [{k: step.get(k) for k in ("title", "step", "passed")} for step in result.get("steps", [])]}
 
 
 def _drill(data, path):
@@ -270,7 +296,7 @@ def _detail(data, offset, size=4):
     return _page(data, offset, size) if isinstance(data, list) else data
 
 
-def read(default_pid: int, args: dict, *, analyse=_analysis):
+def read(default_pid: int | None, args: dict, *, analyse=_analysis, cache=None):
     from vmi.paper import engine, journal
 
     section = args["section"]
@@ -284,6 +310,12 @@ def read(default_pid: int, args: dict, *, analyse=_analysis):
     end = date.fromisoformat(args["end"]) if args.get("end") else None
     if start and end and start > end:
         raise ValueError("Start must be on or before end.")
+    if section in ai_workflows.SECTIONS:
+        return ai_workflows.execute(section, pid, symbol, args, analyse, page=_page, drill=_drill,
+                                    detail=_detail, summary=_analysis_summary, symbols=_symbols, cache={} if cache is None else cache)
+    if pid is None and section in {"holdings", "composition", "trades", "audit", "deposits", "daily_marks",
+                                    "snapshot", "performance", "history", "review", "plans"}:
+        raise ValueError("Use portfolios to find a portfolio ID, then supply portfolio_id.")
     if section == "course":
         return course_evidence(args.get("query", ""), record=record, offset=offset, limit=1)
     if section == "portfolios":
@@ -396,12 +428,26 @@ def read(default_pid: int, args: dict, *, analyse=_analysis):
         if section == "scan_status":
             return funnel.status_dict()
         if section == "run_scanner":
-            symbols = list(dict.fromkeys(s.strip().upper() for s in args.get("symbols", "").split(",")))
+            inputs = ai_workflows.StockScanInputs.model_validate(args.get("inputs", {}))
             preset = args.get("preset", "current")
-            if not 1 <= len(symbols) <= 10 or not all(_SYMBOL.fullmatch(s) for s in symbols) or preset not in presets.PRESETS:
-                raise ValueError("Supply one to ten valid tickers and a known preset.")
-            return funnel.start_background({"universe": "list", "symbols": symbols, "preset": preset,
-                                            "deep_limit": len(symbols), "workers": 2})
+            if preset not in presets.PRESETS:
+                raise ValueError("Choose a known preset from scanner_presets.")
+            symbols = []
+            if inputs.universe == "list":
+                if record:
+                    from vmi.watchlist.service import get
+                    items = get(record)["items"]
+                    if len(items) > 30:
+                        raise ValueError("This watchlist is too large; supply up to ten tickers explicitly.")
+                    symbols = _symbols(",".join(item["symbol"] for item in items), 30)
+                else:
+                    symbols = _symbols(args.get("symbols", ""), 10)
+            elif record or args.get("symbols"):
+                raise ValueError("A watchlist or ticker list cannot be combined with the S&P 500 universe.")
+            params = inputs.model_dump(exclude_unset=True, exclude_none=True, exclude={"universe", "deep_limit"})
+            ceiling = len(symbols) if inputs.universe == "list" else 30
+            return funnel.start_background({"universe": inputs.universe, "symbols": symbols, "preset": preset,
+                                            "deep_limit": min(inputs.deep_limit or ceiling, ceiling), "workers": 2, **params})
 
         result = funnel.latest_results(record)
         rows = [r for r in (result.pop("results") or []) if not symbol or symbol in (r.get("ticker"), r.get("symbol"))]
@@ -414,7 +460,7 @@ def read(default_pid: int, args: dict, *, analyse=_analysis):
         if record:
             capture = book.get(record)
             return {"record_id": record, "detail": _detail(_drill(capture, args["view"]), offset)} if args.get("view") else capture
-        where = [store.OptionSnapshot.portfolio_id == pid]
+        where = [store.OptionSnapshot.portfolio_id == pid] if pid is not None else []
         if symbol:
             where.append(store.OptionSnapshot.symbol == symbol)
         return _records(store.OptionSnapshot, offset, *where, omit=("result",))
@@ -432,15 +478,13 @@ def read(default_pid: int, args: dict, *, analyse=_analysis):
         result = chain(symbol, expiry=end.strftime("%Y%m%d") if end else None, width=0.10)
         return {**result, "rows": _page(result["rows"], offset, 4)}
     if section == "analysis":
-        result = analyse(symbol)
+        mode = ai_workflows.AnalysisMode.model_validate(args.get("inputs", {}))
+        result = analyse(symbol, mode.technicals, mode.ten_year_only, mode.normalise)
         view = args.get("view")
         if view:
-            if view.split(".")[0] not in {"steps", "valuation", "technicals", "metrics", "estimates", "data", "volatility", "iv_confidence", "screen_evidence", "overrides_applied"}:
-                raise ValueError("Choose an available analysis view.")
             return {"ticker": symbol, "view": view, "detail": _detail(_drill(result, view), offset, 2)}
-        return {**{k: result[k] for k in ("ticker", "name", "price", "intrinsic_value", "sector", "industry", "category", "moat_reviewed", "vmi_pass", "error") if k in result},
-                "steps": [{k: step.get(k) for k in ("title", "step", "passed")} for step in result.get("steps", [])],
-                "available_views": "steps, valuation, technicals, metrics, estimates, data, volatility, iv_confidence, screen_evidence, overrides_applied"}
+        summary = _analysis_summary(result, symbol)
+        return {**summary, "mode": result.get("mode"), "available_views": [key for key in result if key not in summary]}
     if section == "fundamentals":
         from vmi.data.fundamentals import resolve
 
@@ -472,20 +516,21 @@ def read(default_pid: int, args: dict, *, analyse=_analysis):
 
 
 def _compact(value, depth=0):
-    if depth > 6:
+    if depth > 8:
         return "[nested detail omitted]"
     if isinstance(value, dict):
         return {k: _compact(v, depth + 1) for k, v in list(value.items())[:30]}
     if isinstance(value, (list, tuple)):
-        return [_compact(v, depth + 1) for v in value[:8]]
+        return [_compact(v, depth + 1) for v in value[:12]]
     return value[:280] if isinstance(value, str) else value
 
 
-def runner(pid: int, *, enabled: bool = True, max_calls: int = 5):
+def runner(pid: int | None, *, enabled: bool = True, max_calls: int = 5, start_scans: bool = True):
     used: list[dict] = []
     seen: set[str] = set()
     scan_started = False
-    analyse = lru_cache(maxsize=8)(_analysis)
+    analyse = lru_cache(maxsize=12)(_analysis)
+    workflow_cache = {}
 
     def run(name: str, args) -> str:
         nonlocal scan_started
@@ -493,7 +538,7 @@ def runner(pid: int, *, enabled: bool = True, max_calls: int = 5):
             return "Refused: this tool is not enabled."
         if isinstance(args, str):
             try:
-                args = json.loads(args)
+                args = json.loads(args) if len(args) <= 4000 else None
             except (ValueError, RecursionError):
                 return "Invalid arguments."
         properties = TOOL["function"]["parameters"]["properties"]
@@ -506,9 +551,17 @@ def runner(pid: int, *, enabled: bool = True, max_calls: int = 5):
             if spec["type"] == "integer":
                 if type(value) is not int or not spec["minimum"] <= value <= spec.get("maximum", 2**63 - 1):
                     return "Invalid ID or offset."
-            elif not isinstance(value, str) or len(value) > spec.get("maxLength", 40):
+            elif spec["type"] == "object":
+                try:
+                    if not isinstance(value, dict) or len(json.dumps(value, allow_nan=False)) > 2000:
+                        return "Invalid workflow inputs."
+                except (TypeError, ValueError, RecursionError):
+                    return "Invalid workflow inputs."
+            elif not isinstance(value, str) or len(value) > spec.get("maxLength", 40) or ("enum" in spec and value not in spec["enum"]):
                 return "Invalid text argument."
         section = args["section"]
+        if section == "run_scanner" and not start_scans:
+            return "Refused: enable Start background stock scans for this turn to launch a scan."
         if section == "run_scanner" and scan_started:
             return "One new scanner run per question. Use scanner with the returned run ID to read results."
         key = json.dumps(args, sort_keys=True)
@@ -517,9 +570,9 @@ def runner(pid: int, *, enabled: bool = True, max_calls: int = 5):
         if len(used) >= max_calls:
             return "Lookup budget exhausted. Answer from the evidence already returned."
         try:
-            result = clean(read(pid, args, analyse=analyse))
+            result = clean(read(pid, args, analyse=analyse, cache=workflow_cache))
             scan_started = scan_started or section == "run_scanner"
-            text = json.dumps(result if section == "course" else _compact(result), ensure_ascii=False, default=str, separators=(",", ":"))
+            text = json.dumps(result if section in {"course", "tool_inputs"} else _compact(result), ensure_ascii=False, default=str, separators=(",", ":"))
             if len(text) > 3850 and isinstance(result, dict):
                 page = next((p for p in [result, *result.values()] if isinstance(p, dict) and
                              isinstance(p.get("rows"), list) and "offset" in p and "next_offset" in p), None)
@@ -530,7 +583,7 @@ def runner(pid: int, *, enabled: bool = True, max_calls: int = 5):
             if len(text) > 3850:
                 text = json.dumps({"excerpt": text[:1800], "truncated": True,
                                    "hint": "Narrow by ticker, date, record_id, offset or view."}, ensure_ascii=False)
-            used.append({**args, "status": "read"})
+            used.append({**args, "status": "started", "run_id": result.get("run_id")} if section == "run_scanner" else {**args, "status": "read"})
         except Exception:
             text = "Lookup unavailable. Check the ticker, ID or date and try a narrower query."
             used.append({**args, "status": "unavailable"})

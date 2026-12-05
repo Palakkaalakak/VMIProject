@@ -55,6 +55,12 @@ and can be triggered from **Admin → Sync now**. Keep one writer per workspace;
 rather than overwritten. If the repository is public, anyone can see the unencrypted fundamentals cache and the filenames
 of encrypted backups, which can include VMI usernames. Only share market data your provider agreement permits.
 
+## AI Assistant and saved chats
+
+Open **AI Assistant** from the navigation, or **Ask local AI** in Portfolio History to include the displayed chart as context. A tool-capable local model can run the same company analysis as the Analysis tab, compare up to five stocks, inspect statement and valuation inputs, test alternative valuations, screen options, recalculate option payoffs, run portfolio what-ifs, and inspect watchlist, chart, heatmap, and portfolio data. For example, ask it to analyse MSFT and GOOGL, compare their weakest VMI checks, and rerun a valuation under a lower growth assumption. Use **Deep analysis** for more lookups. Background stock scans require their own per-question toggle; the assistant cannot place orders, save valuation overrides, or edit workspace settings. Public web research is off by default.
+
+Use **Save to GitHub** after an answer to keep the conversation and its source/lookup notes. On another VMI installation connected to the same repository and recovery key, sign in to the same account and workspace and choose **Saved chats → Open**. Saving updates the open chat; use **Save as copy** to keep a separate version. A stale revision cannot overwrite a newer save. Unsaved drafts live only in the current browser session, and saving requires GitHub to be reachable. The repository stores encrypted transcripts, not plaintext; these are accessible to anyone with the team recovery key and the corresponding backup file. Removal hides the chat from the library but does not purge its encrypted copies from Git history.
+
 ## Features (status)
 
 | Area | Status | Where |

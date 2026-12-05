@@ -19,6 +19,7 @@ const ROUTES = {
   optionbook: { load: () => import("./views/optionbook.js"), param: "id" },
   plans: { load: () => import("./views/plans.js"), param: "id" },
   alerts: { load: () => import("./views/alerts.js") },
+  assistant: { load: () => import("./views/assistant.js") },
   "ai-settings": { load: () => import("./views/ai_settings.js") },
   admin: { load: () => import("./views/admin.js") },
   settings: { load: () => import("./views/settings.js") },
@@ -178,6 +179,7 @@ async function enter(user) {
   account = user;
   lastAlertId = 0;
   alertsInitialized = false;
+  document.body.dataset.user = user.username;
   document.body.dataset.workspace = user.workspace;
   $("#account-label").textContent = user.username === user.workspace ? user.username : `${user.username} · ${user.workspace}`;
   $("#mode-btn").hidden = !user.admin;

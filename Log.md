@@ -1162,3 +1162,9 @@ See `git log`, `docs/CALIBRATION.md` (valuation calibration history) and `docs/G
   correction through ledger replay. A negative-cash override now requires admin; ordinary valid ledger edits still work.
 - `Learning_doc.md` consolidates source contracts, dated findings, provider fallbacks, math and bookkeeping invariants,
   pitfalls, testing, architecture and migration notes for future market apps.
+
+## 2026-12-05 — Workspace AI workflows and cross-device chat library
+
+- Added the AI Assistant navigation tab and shared the chat panel with Portfolio History. The local model can run company analysis (including five-ticker batches and per-run rules), then use the returned report to drill into checks, valuation, statements, earnings, dividends and other evidence. It can also simulate valuations, sizing, trade reviews and option payoffs; run option scans; inspect watchlists, charts and the heatmap; and use existing portfolio, course and scanner data. An explicit per-turn opt-in is required to start a bounded background stock scan. No paper orders, settings edits, or arbitrary API calls are exposed.
+- Added explicit chat saves encrypted with the existing VMI recovery key, in a dedicated GitHub Contents record per VMI login/workspace. GitHub blob SHA and per-chat revision checks prevent stale overwrites. The library can reopen, continue, copy or remove saved transcripts from either device. Removal is not deletion from Git history.
+- Main components: `vmi/ai_workflows.py`, `vmi/ai_portfolio.py`, `vmi/ai_chats.py`, API routes in `vmi/api/app.py`, and `static/js/views/assistant.js`. Reused the existing Analysis/Options/Portfolio handlers and the app's GitHub transport (`entry` with raw revision and `write` with the previous blob SHA); tested with mocked GitHub Contents responses and a tool-calling local model. No live GPU or market-data provider test performed in the sandbox.

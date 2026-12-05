@@ -496,7 +496,7 @@ def trades(pid: int, limit: int = 200) -> list[dict]:
 
 
 def size_for(pid: int, symbol: str, multiplier: float = 1.0, price: float | None = None,
-             as_of: str | None = None) -> dict:
+             as_of: str | None = None, *, settle: bool = True) -> dict:
     """Auto order sizing per VMI rules, using historical balances for a backdated order."""
     from vmi.paper import autotrade
 
@@ -508,7 +508,7 @@ def size_for(pid: int, symbol: str, multiplier: float = 1.0, price: float | None
             summ["target_positions"] = ledger._portfolio(s, pid).target_positions
         price = price or next((p["price"] for p in summ["positions"] if p["key"] == symbol.upper()), 0)
     else:
-        summ = summary(pid)
+        summ = summary(pid, settle=settle)
         price = price or market.last_price(symbol) or 0       # an explicit price (the admin order form) beats the live quote
     cur = sum(r["market_value"] for r in summ["positions"] if r["symbol"] == symbol.upper() and r["sec_type"] == "STK")
     cfg = autotrade.settings(pid)

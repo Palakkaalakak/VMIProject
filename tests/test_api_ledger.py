@@ -494,3 +494,74 @@ def test_assistant_searches_analysis_and_runs_only_one_bounded_scan(temp_db, mon
     assert "One new" in app("run_scanner", symbols="CCC")
     assert scans == [{"universe": "list", "symbols": ["AAA", "BBB"], "preset": "current", "deep_limit": 2, "workers": 2}]
     assert json.loads(app("scanner", record_id=42))["rows"] == [{"symbol": "AAA"}]
+
+
+def test_general_assistant_runs_batch_and_uses_evidence_for_followup_workflow(client, monkeypatch):
+    import json
+    from vmi import ai_helper, ai_runtime
+    from vmi.api import app as api
+
+    calls = []
+
+    def analyse(symbol, technicals, ten_year_only, normalise):
+        calls.append((symbol, technicals, ten_year_only, normalise))
+        return {"ticker": symbol, "intrinsic_value": 150, "valuation": {"selected": "DCF"}}
+
+    def preview(symbol, body):
+        assert symbol == "ABC" and body.growth == 0.08 and body.discount_rate == 0.1
+        return {"symbol": symbol, "intrinsic_value": 123}
+
+    monkeypatch.setattr(api, "analyse", analyse)
+    monkeypatch.setattr(api, "valuation_preview", preview)
+    monkeypatch.setattr(ai_helper, "status", lambda *, local_only: {"backend": "builtin", "model": "test"})
+    monkeypatch.setattr(ai_runtime, "ensure_running", lambda: "mock-local")
+
+    def tool(section, **args):
+        return {"tool_calls": [{"id": section, "type": "function", "function": {"name": "read_app_data",
+                                                                               "arguments": {"section": section, **args}}}]}
+
+    def model(_base, body, _timeout):
+        evidence = [json.loads(msg["content"]) for msg in body["messages"] if msg["role"] == "tool"]
+        if not evidence:
+            return tool("analyse_batch", symbols="ABC, XYZ", inputs={"ten_year_only": True})
+        if len(evidence) == 1:
+            assert [row["intrinsic_value"] for row in evidence[0]["rows"]] == [150, 150]
+            return tool("analysis", ticker="ABC", view="valuation.selected", inputs={"ten_year_only": True})
+        if len(evidence) == 2:
+            assert evidence[1]["detail"] == "DCF"
+            return tool("valuation_preview", ticker="ABC", inputs={"growth": 0.08, "discount_rate": 0.1})
+        assert evidence[2]["intrinsic_value"] == 123
+        return {"content": "The revised intrinsic value is $123."}
+
+    monkeypatch.setattr(ai_runtime, "_post_chat", model)
+    res = client.post("/api/ai/ask", json={"question": "Compare ABC and XYZ and revalue ABC conservatively.", "use_app_data": True})
+    assert res.status_code == 200, res.text
+    assert "$123" in res.json()["answer"]
+    assert calls == [("ABC", True, True, None), ("XYZ", True, True, None)]
+    assert [row["section"] for row in res.json()["app_lookups"]] == ["analyse_batch", "analysis", "valuation_preview"]
+
+
+def test_assistant_option_workflow_validates_paginates_and_refuses_ungranted_scans(temp_db, monkeypatch):
+    import json
+    from vmi import ai_portfolio
+    from vmi.api import app as api
+    from vmi.scanner import funnel
+
+    calls = []
+
+    def screen(symbol, req):
+        calls.append((symbol, req.strategy, req.filters.min_dte))
+        return {"picks": [{"strike": 100 + i} for i in range(7)], "expiry": "20270108"}
+
+    monkeypatch.setattr(api, "opt_scan", screen)
+    monkeypatch.setattr(funnel, "start_background", lambda _: pytest.fail("background scans require explicit consent"))
+    _, run, _ = ai_portfolio.assistant_tools(None, app_data=True, web_research=False)
+    assert "Refused" in run("read_app_data", {"section": "run_scanner", "symbols": "ABC"})
+    bad = {"section": "option_scan", "ticker": "ABC", "inputs": {"strategy": "SELL EVERYTHING"}}
+    assert "unavailable" in run("read_app_data", bad)
+    args = {**bad, "inputs": {"strategy": "CSP", "preset": "flexible", "filters": {"min_dte": 14}}}
+    first = json.loads(run("read_app_data", args))
+    assert first["picks"]["next_offset"] == 5
+    rest = json.loads(run("read_app_data", {**args, "offset": 5}))
+    assert rest["picks"]["rows"] == [{"strike": 105}, {"strike": 106}]
+    assert calls == [("ABC", "CSP", 14)]

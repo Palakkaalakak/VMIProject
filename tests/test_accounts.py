@@ -343,3 +343,48 @@ def test_targeted_admin_session_copy_and_ledger_override(tmp_path, monkeypatch, 
     portfolios = {p["name"] for p in bob.get("/api/portfolios").json()}
     assert "alice-portfolio" in portfolios and "bob-portfolio" not in portfolios
     assert bob.get(f"/api/portfolios/{pid}/verify").json()["cash_replay"] == 30
+
+
+def test_ai_chats_sync_encrypted_across_installations_with_revision_and_scope(tmp_path, monkeypatch, remote_repo):
+    from vmi.api.accounts import COOKIE
+
+    files, _ = remote_repo
+    one = Accounts(Settings(data_dir=tmp_path / "one"))
+    first = local_client(one, monkeypatch)
+    setup = setup_body()
+    assert first.get("/api/ai/chats").status_code == 401
+    assert first.post("/api/auth/setup/admin", json=setup).status_code == 201
+    path = "/api/ai/chats"
+    transcript = {"turns": [{"question": "Private valuation question", "answer": "Detailed reply", "model": "test-local",
+                             "lookups": [{"section": "analysis", "ticker": "AAPL"}]}]}
+    saved = first.post(path, json=transcript)
+    assert saved.status_code == 201, saved.text
+    saved = saved.json()
+    chat_path = f"{path}/{saved['id']}"
+    encrypted = next(payload for name, (_, payload) in files.items() if name.startswith("chats/"))
+    assert b"Private valuation question" not in encrypted
+    assert b"Private valuation question" in one.cipher.decrypt(encrypted)
+
+    two = Accounts(Settings(data_dir=tmp_path / "two"))
+    two.join(setup["token"], setup["recovery_key"])
+    second = local_client(two, monkeypatch)
+    second.cookies.set(COOKIE, two.issue("admin"))
+    listed = second.get(path).json()
+    assert listed[0]["id"] == saved["id"] and "turns" not in listed[0]
+    assert second.get(chat_path).json()["turns"] == transcript["turns"]
+    updated = second.put(chat_path, json={**transcript, "revision": saved["revision"]}).json()
+    assert updated["revision"] != saved["revision"]
+    assert second.put(chat_path, json={**transcript, "revision": saved["revision"]}).status_code == 409
+    for actor, workspace in [("member", "member"), ("admin", "member")]:
+        second.cookies.set(COOKIE, two.issue(actor, workspace))
+        assert second.get(path).json() == []
+        assert second.get(chat_path).status_code == 404
+        assert second.delete(chat_path, params={"revision": updated["revision"]}).status_code == 404
+
+    second.cookies.set(COOKIE, two.issue("admin"))
+    two.github.client.headers["Authorization"] = "Bearer test_expired_after_lookup"
+    assert second.get(path).status_code == 503
+    assert second.get("/api/auth/me").status_code == 200
+    two.github.client.headers["Authorization"] = "Bearer test_token"
+    assert second.delete(chat_path, params={"revision": updated["revision"]}).status_code == 204
+    assert second.get(path).json() == []

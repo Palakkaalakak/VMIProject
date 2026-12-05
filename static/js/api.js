@@ -135,6 +135,13 @@ export const api = {
   portfolioHistory: (id, params) => request("GET", `/api/portfolios/${id}/history${qs(params)}`),
   portfolioPerformance: (id, params) => request("GET", `/api/portfolios/${id}/history/performance${qs(params)}`),
   portfolioReportUrl: (id, params) => `/api/portfolios/${id}/history/report${qs(params)}`,
+  askAi: (body) => request("POST", "/api/ai/ask", body),
+  aiChats: () => request("GET", "/api/ai/chats"),
+  aiChat: (id) => request("GET", `/api/ai/chats/${encodeURIComponent(id)}`),
+  saveAiChat: (chat, body, portfolio_id) => chat
+    ? request("PUT", `/api/ai/chats/${encodeURIComponent(chat.id)}`, { ...body, revision: chat.revision })
+    : request("POST", `/api/ai/chats${qs({ portfolio_id })}`, body),
+  deleteAiChat: (chat) => request("DELETE", `/api/ai/chats/${encodeURIComponent(chat.id)}${qs({ revision: chat.revision })}`),
   portfolioAsk: (id, body) => request("POST", `/api/portfolios/${id}/history/ask`, body),
   portfolioSnapshot: (id, at) => request("GET", `/api/portfolios/${id}/history/as-of${qs({ at })}`),
   portfolioHistoryCsv: (id, params) => request("GET", `/api/portfolios/${id}/history/csv${qs(params)}`),
