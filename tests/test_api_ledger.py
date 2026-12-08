@@ -393,7 +393,7 @@ def test_portfolio_assistant_tool_dispatch_is_bounded(temp_db, monkeypatch):
     assert "Already" in app_only("read_app_data", {"section": "portfolios"})
     for section in ("deposits", "daily_marks", "saved_scans"):
         assert '"rows":[]' in app_only("read_app_data", {"section": section})
-    assert "exhausted" in app_only("read_app_data", {"section": "rules"})
+    assert "exhausted" not in app_only("read_app_data", {"section": "rules"})          # no small lookup budget
 
 
 def test_deep_research_reads_only_approved_benchmark_sources(monkeypatch):
