@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
+from types import SimpleNamespace
 
 from vmi import store
 from vmi.data.models import Quote
@@ -206,6 +207,32 @@ def test_backdate_fills_distinct_levels_and_repeats_only_after_configured_wait(p
         ("2026-11-16", 95), ("2026-11-18", 85)]
     assert "same-tranche cooldown" in result["reasons"]["AAA"][0]
     assert autotrade.backdate(pid, 10, **kwargs)["buys"] == 0
+
+
+@pytest.mark.parametrize("mode", ["additive", "update", "full"])
+def test_first_tranche_twice(pid, mode):
+    autotrade.update_settings(pid, {"tranche_cooldown_days": 0, "first_tranche_twice": True})
+    autotrade.upsert_plan(pid, "AAA", auto=True, allocation=20_000, buy_levels=[{"price": 95, "fraction": .1}])
+    bars = pd.DataFrame([{"open": 94, "high": 94, "low": 93}] * 4,
+                        index=["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19"])
+    kwargs = dict(mode=mode, now=datetime(2026, 11, 20, 18, tzinfo=timezone.utc), history_fn=lambda _: bars)
+    assert autotrade.backdate(pid, 10, **kwargs)["buys"] == 2
+    assert autotrade.backdate(pid, 10, **kwargs)["buys"] == 0
+    assert autotrade.get_plans(pid)[0]["buy_levels"][0]["used_up"]
+    assert autotrade.run(pid, quote_fn=quote(94), history_fn=no_history, in_session=lambda: True) == []
+
+
+def test_first_tranche_count_resets_on_full_exit():
+    levels = [{"price": 95}, {"price": 85}]
+    cfg = {**autotrade.DEFAULTS, "first_tranche_twice": True}
+    trade = lambda i, side, qty: SimpleNamespace(id=i, side=side, qty=qty, kind="fill", mid=94, price=94, context=None,
+                                                 ts=datetime(2026, 11, i, 15, tzinfo=timezone.utc))
+    buys = [trade(2, "BUY", 1), trade(3, "BUY", 1)]
+    day = datetime(2026, 11, 30).date()
+    assert autotrade._BuyCooldown(levels, buys, cfg).blocks(95, day)
+    assert not autotrade._BuyCooldown(levels, buys, cfg).blocks(85, day)
+    assert autotrade._BuyCooldown(levels, buys + [trade(4, "SELL", 1)], cfg).blocks(95, day)
+    assert not autotrade._BuyCooldown(levels, buys + [trade(4, "SELL", 2)], cfg).blocks(95, day)
 
 
 def test_second_last_tranche_has_its_own_wait(pid):

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import math
 import threading
-from bisect import bisect_right
+from bisect import bisect_right, insort
 from collections import defaultdict
 from vmi.workspaces import WorkspaceExecutor
 from datetime import date, datetime, time as dtime, timedelta, timezone
@@ -41,7 +41,7 @@ DEFAULTS: dict[str, Any] = {"sizing_mode": None, "watchlist_id": None, "manual_a
                             "tranches": RULES.portfolio.tranches, "dynamic_tranches": RULES.portfolio.dynamic_tranches, "auto_trade": False, "market_hours_only": True,
                             "backfill": True, "fill_tolerance": 0.0, "alert_tolerance": RULES.technical.near_level_pct,
                             "max_backfill_days": 120,
-                            "tranche_cooldown_days": 3, "second_last_cooldown_days": None, "option_alerts": False, "option_alert_watchlist_id": None}
+                            "tranche_cooldown_days": 3, "second_last_cooldown_days": None, "first_tranche_twice": False, "option_alerts": False, "option_alert_watchlist_id": None}
 SIZING_MODES = ("watchlist", "target", "manual")
 OPEN = ("pending", "alerted", "scheduled")
 MIN_ORDER = 25.0
@@ -80,6 +80,8 @@ def update_settings(pid: int, changes: dict) -> dict:
     days = changes.get("second_last_cooldown_days")  # None follows the normal wait
     if days is not None and (type(days) is not int or not 0 <= days <= 30):
         raise PlanError("second-last tranche cooldown must be a whole number from 0 to 30")
+    if type(changes.get("first_tranche_twice", False)) is not bool:
+        raise PlanError("first-tranche limit must be true or false")
     if target is not None and (type(target) is not int or target <= 0):
         raise PlanError("target positions must be a positive whole number")
     bad = set(changes) - set(DEFAULTS)
@@ -214,10 +216,19 @@ def get_plans(pid: int) -> list[dict]:
     from vmi.paper import engine
 
     full = {r["symbol"] for r in engine.summary(pid, quotes=False, settle=False)["positions"] if r.get("position_full")}
+    cfg = settings(pid)
+    today = datetime.now(ET).date()
     with store.session() as s:
-        return [{**store.to_dict(p), "position_full": p.symbol in full}
-                for p in s.scalars(select(store.TranchePlan).where(store.TranchePlan.portfolio_id == pid)
-                                   .order_by(store.TranchePlan.symbol))]
+        out = [{**store.to_dict(p), "position_full": p.symbol in full}
+               for p in s.scalars(select(store.TranchePlan).where(store.TranchePlan.portfolio_id == pid)
+                                  .order_by(store.TranchePlan.symbol))]
+        for plan in out if cfg["first_tranche_twice"] else []:
+            levels = plan["buy_levels"] or []
+            if levels:
+                used = _BuyCooldown(levels, s.scalars(_stock_trades(pid, [plan["symbol"]])), cfg).first_used(today)
+                top = max(l["price"] for l in levels)
+                plan["buy_levels"] = [{**l, "used_up": True} if l["price"] == top and used >= 2 else l for l in levels]
+    return out
 
 
 def delete_plan(pid: int, symbol: str) -> None:
@@ -766,6 +777,8 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
                     qty = round(holdings.at(st["sym"], end_of_day) * lvl["fraction"], 4)
                     if qty > 0:
                         fill(st, i, "SELL", day, bar, trig, qty, {}, lvl)
+                        if holdings.at(st["sym"], end_of_day) <= 1e-6:
+                            st["cooldown"].exit(datetime.combine(day, dtime(23, 58), ET))
                 except ledger.LedgerError as exc:
                     _reason(out, st["sym"], f"{day}: sell {trig:.2f} rejected: {exc}"[:250])
                 except Exception as exc:
@@ -867,13 +880,31 @@ class _BuyCooldown:
         self.late_days = self.days if late is None else late
         self.by_price: dict[float, set[date]] = defaultdict(set)
         self.paid: list[tuple[date, float]] = []
-        for trade in trades:
+        self.capped = cfg["first_tranche_twice"]
+        self.first_buys: list[str] = []  # first-tranche buy times
+        self.exits: list[str] = []       # times the position went flat, sorted
+        held = 0.0
+        for trade in sorted(trades, key=lambda t: (ledger._ts(t.ts), t.id)):
+            before, held = held, held + (trade.qty if trade.side == "BUY" else -trade.qty)
+            if before > 1e-6 and held <= 1e-6:
+                self.exits.append(ledger._ts(trade.ts))
             if trade.side == "BUY" and (trade.kind or "fill") == "fill":
                 idx = _buy_level_index(levels, trade)
                 day = datetime.fromisoformat(ledger._ts(trade.ts)).astimezone(ET).date()
-                self.record(levels[idx]["price"] if idx is not None else None, day, trade.mid or trade.price)
+                self.record(levels[idx]["price"] if idx is not None else None, day, trade.mid or trade.price,
+                            ledger._ts(trade.ts))
 
-    def record(self, level: float | None, day: date, paid: float) -> None:
+    def exit(self, when: datetime) -> None:
+        insort(self.exits, ledger._ts(when))
+
+    def first_used(self, day: date) -> int:
+        """First-tranche buys in the position that is open on `day`."""
+        position = bisect_right(self.exits, ledger._ts(datetime.combine(day, dtime(23, 59), ET)))
+        return sum(bisect_right(self.exits, t) == position for t in self.first_buys)
+
+    def record(self, level: float | None, day: date, paid: float, when: str | None = None) -> None:
+        if self.prices and level == self.prices[-1]:
+            self.first_buys.append(when or ledger._ts(datetime.combine(day, dtime(23, 59), ET)))
         if level is not None:
             self.by_price[level].add(day)
         self.paid.append((day, paid))
@@ -881,6 +912,8 @@ class _BuyCooldown:
     def blocks(self, price: float, day: date) -> bool:
         from numpy import busday_count
 
+        if self.capped and price == self.prices[-1] and self.first_used(day) >= 2:
+            return True
         # Also protect later fills during recovery: inserting an order cannot violate their wait.
         # Daily bars know only one touch per level/session, even with a zero-day cooldown.
         days = self.late_days if price == self.second_last else self.days
@@ -927,7 +960,10 @@ def buy_manual_tranche(pid: int, symbol: str, multiplier: float, note: str, fees
                 level = levels[idx]
                 cooldown = _BuyCooldown(levels, s.scalars(_stock_trades(pid, [sym])), cfg)
                 if cooldown.blocks(level["price"], now.astimezone(ET).date()):
-                    raise PlanError(f"Buy level ${level['price']:g} is on its same-tranche cooldown")
+                    raise PlanError(f"Buy level ${level['price']:g} is on its same-tranche cooldown" if not (
+                        cooldown.capped and level["price"] == cooldown.prices[-1]
+                        and cooldown.first_used(now.astimezone(ET).date()) >= 2) else
+                        f"Buy level ${level['price']:g} has been used 2 of 2 times")
                 dollars, alloc, why = _buy_amount(pid, plan, level, px, _equity(pid), cfg, _invested(pid, sym))
                 if why:
                     raise PlanError(why)
@@ -1035,6 +1071,8 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
                         tid = _fill_backfill(pid, plan, i, "SELL", day, float(bar["open"]), trig, qty, {}, True)
                         done(lvl, "filled", trade_id=tid, filled_at=str(day), fill_price=max(trig, float(bar["open"])))
                         _alert(pid, sym, "tranche_filled", f"{sym} sell level {trig:.2f} back-filled on {day}.", trig)
+                        if held - qty <= 1e-6:
+                            cooldown.exit(datetime.combine(day, dtime(23, 59, 30), ET))
                         events.append({"symbol": sym, "event": "backfill_sell", "day": str(day), "trade_id": tid})
 
         # ---- 2. live price

@@ -55,6 +55,7 @@ async function draw(root, id) {
           <label>Live checks during regular hours only <select name="market_hours_only"><option value="true" ${c.market_hours_only ? "selected" : ""}>Yes</option><option value="false" ${c.market_hours_only ? "" : "selected"}>No</option></select></label>
           <label>Weekdays between buys at the same tranche <input name="tranche_cooldown_days" type="number" min="0" max="30" required value="${c.tranche_cooldown_days ?? 3}"><small>0 allows buys on consecutive sessions. The same level can fill at most once per session.</small></label>
           <label>Weekdays between buys at the second-last tranche <input name="second_last_cooldown_days" type="number" min="0" max="30" value="${c.second_last_cooldown_days ?? ""}"><small>Blank uses the wait above. Applies to each stock's second-lowest buy level (3rd of 4, 4th of 5).</small></label>
+          <label><input name="first_tranche_twice" type="checkbox" ${c.first_tranche_twice ? "checked" : ""}> Fill the first tranche only twice<small>Each stock's highest buy level can be bought at most 2 times until the position is fully sold.</small></label>
           <label>Recover offline fills routinely <select name="backfill"><option value="true" ${c.backfill ? "selected" : ""}>Yes (backdated)</option><option value="false" ${c.backfill ? "" : "selected"}>No</option></select></label>
         </div></fieldset>
         <button class="primary">Save defaults</button>
@@ -122,7 +123,7 @@ async function draw(root, id) {
       await api.savePfSettings(id, { auto_trade: f.auto_trade.value === "true", sizing_mode: f.sizing_mode.value, watchlist_id: num(f.watchlist_id.value),
         ...(f.manual_allocation.disabled ? {} : { manual_allocation: num(f.manual_allocation.value) }),
         ...(f.target_positions.disabled ? {} : { target_positions: +f.target_positions.value }),
-        tranches: +f.tranches.value, dynamic_tranches: f.dynamic_tranches.value === "true", market_hours_only: f.market_hours_only.value === "true", backfill: f.backfill.value === "true", tranche_cooldown_days: +f.tranche_cooldown_days.value, second_last_cooldown_days: f.second_last_cooldown_days.value === "" ? null : +f.second_last_cooldown_days.value });
+        tranches: +f.tranches.value, dynamic_tranches: f.dynamic_tranches.value === "true", market_hours_only: f.market_hours_only.value === "true", backfill: f.backfill.value === "true", first_tranche_twice: f.first_tranche_twice.checked, tranche_cooldown_days: +f.tranche_cooldown_days.value, second_last_cooldown_days: f.second_last_cooldown_days.value === "" ? null : +f.second_last_cooldown_days.value });
       toast("Defaults saved", "ok"); await draw(root, id);
     });
   });
@@ -233,7 +234,7 @@ function showBackdate(r) {
 }
 
 const COLOR = { filled: "pos", skipped: "muted", alerted: "", pending: "", scheduled: "" };
-const levels = (ls, side, full) => (ls || []).map((l) => { const off = full && l.status !== "filled"; const html = `<span class="small ${COLOR[l.status] || ""}" title="${esc(l.note || "")}">${l.price != null ? fmt.money(l.price) : `IV+${(l.over_iv * 100).toFixed(0)}%`} × ${(l.fraction * 100).toFixed(0)}% <i>${off ? "position full" : esc(l.status)}${!off && l.fill_after ? " " + esc(l.fill_after) : ""}</i></span>`; return off ? `<s class="muted">${html}</s>` : html; }).join("<br>") || "<span class='muted'>—</span>";
+const levels = (ls, side, full) => (ls || []).map((l) => { const off = full && l.status !== "filled"; const html = `<span class="small ${COLOR[l.status] || ""}" title="${esc(l.note || "")}">${l.price != null ? fmt.money(l.price) : `IV+${(l.over_iv * 100).toFixed(0)}%`} × ${(l.fraction * 100).toFixed(0)}% <i>${off ? "position full" : l.used_up ? "used 2 of 2" : esc(l.status)}${!off && l.fill_after ? " " + esc(l.fill_after) : ""}</i></span>`; return off ? `<s class="muted">${html}</s>` : html; }).join("<br>") || "<span class='muted'>—</span>";
 
 // one level per line: "price fraction" or for sells "+50% fraction" (percent over the plan's IV)
 const toText = (ls) => (ls || []).map((l) => `${l.price != null ? l.price : "+" + l.over_iv * 100 + "%"} ${l.fraction}`).join("\n");
