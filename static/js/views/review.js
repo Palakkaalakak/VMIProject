@@ -4,6 +4,7 @@
 import { api } from "../api.js";
 import { $, esc, fmt, loading, run, table, signClass } from "../ui.js";
 import { lineChart } from "../charts.js";
+import { mountMargin } from "./margin_whatif.js";
 import { refreshPortfolios, state } from "../state.js";
 
 const WHAT_IFS = {
@@ -37,12 +38,14 @@ export async function render(root, params = {}) {
     <section class="card"><h3>Behaviour flags</h3>${flags(s.flags)}</section>
     <section class="card"><h3>Equity curve</h3><div id="rv-curve"></div></section>
     <section class="card"><h3>What if…</h3>${whatIfForm()}<div id="rv-wi" class="muted small">Pick a scenario and run it.</div></section>
+    <section class="card" id="rv-margin"></section>
     <section class="card"><h3>Breakdowns</h3><div id="rv-groups"></div></section>
     <section class="card"><h3>Every lot (FIFO)</h3><div id="rv-lots"></div></section>`;
   if (curve?.points?.length) {
     $("#rv-curve", root).innerHTML = `<p class="small muted">${esc(curve.source)} · max drawdown ${fmt.pct(curve.max_drawdown)}</p>` +
       lineChart({ series: [{ name: "Equity $", xs: curve.points.map((_, i) => i), ys: curve.points.map((p) => p.equity) }], zero: false, xLabel: `${curve.points[0].day} → ${curve.points.at(-1).day}`, fmtX: (v) => curve.points[Math.round(v)]?.day.slice(2) || "" });
   } else $("#rv-curve", root).innerHTML = `<p class="muted">Not enough history yet.</p>`;
+  mountMargin($("#rv-margin", root), id);
   groups($("#rv-groups", root), s.breakdowns);
   $("#rv-lots", root).appendChild(table(LOT_COLS, s.lots, { initialSort: { key: "entry_ts", desc: true }, empty: "No lots yet." }));
   const form = $("#rv-wif", root);
