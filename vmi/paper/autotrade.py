@@ -41,7 +41,7 @@ DEFAULTS: dict[str, Any] = {"sizing_mode": None, "watchlist_id": None, "manual_a
                             "tranches": RULES.portfolio.tranches, "dynamic_tranches": RULES.portfolio.dynamic_tranches, "auto_trade": False, "market_hours_only": True,
                             "backfill": True, "fill_tolerance": 0.0, "alert_tolerance": RULES.technical.near_level_pct,
                             "max_backfill_days": 120,
-                            "tranche_cooldown_days": 3, "option_alerts": False, "option_alert_watchlist_id": None}
+                            "tranche_cooldown_days": 3, "second_last_cooldown_days": None, "option_alerts": False, "option_alert_watchlist_id": None}
 SIZING_MODES = ("watchlist", "target", "manual")
 OPEN = ("pending", "alerted", "scheduled")
 MAX_BACKDATE_DAYS = 1096  # three calendar years, including a possible leap day
@@ -76,6 +76,9 @@ def update_settings(pid: int, changes: dict) -> dict:
         days = changes["tranche_cooldown_days"]
         if type(days) is not int or not 0 <= days <= 30:
             raise PlanError("same-tranche cooldown must be a whole number from 0 to 30")
+    days = changes.get("second_last_cooldown_days")  # None follows the normal wait
+    if days is not None and (type(days) is not int or not 0 <= days <= 30):
+        raise PlanError("second-last tranche cooldown must be a whole number from 0 to 30")
     if target is not None and (type(target) is not int or target <= 0):
         raise PlanError("target positions must be a positive whole number")
     bad = set(changes) - set(DEFAULTS)
@@ -672,7 +675,7 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
             if buys and plan.status == "done":
                 plan.status = "active"
             states.append({"id": plan.id, "plan": plan, "sym": plan.symbol, "buys": buys,
-                           "cooldown": _BuyCooldown(buys, trades_by_symbol[plan.symbol], cfg["tranche_cooldown_days"]),
+                           "cooldown": _BuyCooldown(buys, trades_by_symbol[plan.symbol], cfg),
                            "sells": [dict(l) for l in sells], "bars": {}, "fills": 0, "allocations": {}})
         s.commit()
 
@@ -831,8 +834,12 @@ def _nearest_buy_level(levels: list[dict], price: float) -> int | None:
 
 
 class _BuyCooldown:
-    def __init__(self, levels: list[dict], trades, days: int):
-        self.days = days
+    def __init__(self, levels: list[dict], trades, cfg: dict):
+        self.days = cfg["tranche_cooldown_days"]
+        prices = sorted(l["price"] for l in levels)
+        self.second_last = prices[1] if len(prices) > 1 else None  # tranches fill from the highest price down
+        late = cfg["second_last_cooldown_days"]
+        self.late_days = self.days if late is None else late
         self.by_price: dict[float, set[date]] = defaultdict(set)
         for trade in trades:
             if trade.side == "BUY" and (trade.kind or "fill") == "fill":
@@ -849,8 +856,9 @@ class _BuyCooldown:
 
         # Also protect later fills during recovery: inserting an order cannot violate their wait.
         # Daily bars know only one touch per level/session, even with a zero-day cooldown.
-        return any(other == day or (abs((other - day).days) <= 2 * self.days + 2
-                                     and busday_count(min(other, day), max(other, day)) < self.days)
+        days = self.late_days if price == self.second_last else self.days
+        return any(other == day or (abs((other - day).days) <= 2 * days + 2
+                                     and busday_count(min(other, day), max(other, day)) < days)
                    for other in self.by_price[price])
 
 
@@ -882,7 +890,7 @@ def buy_manual_tranche(pid: int, symbol: str, multiplier: float, note: str, fees
             if idx is not None:
                 cfg = settings(pid)
                 level = levels[idx]
-                cooldown = _BuyCooldown(levels, s.scalars(_stock_trades(pid, [sym])), cfg["tranche_cooldown_days"])
+                cooldown = _BuyCooldown(levels, s.scalars(_stock_trades(pid, [sym])), cfg)
                 if cooldown.blocks(level["price"], now.astimezone(ET).date()):
                     raise PlanError(f"Buy level ${level['price']:g} is on its same-tranche cooldown")
                 dollars, alloc, why = _buy_amount(pid, plan, level, px, _equity(pid), cfg, _held(pid, sym))
@@ -912,7 +920,7 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
         buys, sells = [dict(l) for l in plan.buy_levels or []], [dict(l) for l in plan.sell_levels or []]
         iv = plan.intrinsic_value
         _clear_legacy_schedules(buys)
-        cooldown = _BuyCooldown(buys, s.scalars(_stock_trades(pid, [sym])) if buys else (), cfg["tranche_cooldown_days"])
+        cooldown = _BuyCooldown(buys, s.scalars(_stock_trades(pid, [sym])) if buys else (), cfg)
         if buys and plan.status == "done":
             plan.status = "active"
 

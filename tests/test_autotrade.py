@@ -208,6 +208,17 @@ def test_backdate_fills_distinct_levels_and_repeats_only_after_configured_wait(p
     assert autotrade.backdate(pid, 10, **kwargs)["buys"] == 0
 
 
+def test_second_last_tranche_has_its_own_wait(pid):
+    autotrade.update_settings(pid, {"tranche_cooldown_days": 1, "second_last_cooldown_days": 3})
+    autotrade.upsert_plan(pid, "AAA", auto=True, allocation=20_000, buy_levels=[
+        {"price": p, "fraction": .1} for p in (95, 85, 75)])
+    bars = pd.DataFrame([{"open": 70, "high": 72, "low": 69}] * 3,
+                        index=["2026-11-16", "2026-11-17", "2026-11-18"])
+    result = autotrade.backdate(pid, 10, mode="additive", now=datetime(2026, 11, 19, 18, tzinfo=timezone.utc),
+                                history_fn=lambda _: bars)
+    assert [e["level"] for e in result["events"]] == [95, 85, 75, 95, 75, 95, 75]
+
+
 def test_paused_plan_stays_out_of_live_and_recovery_until_resumed(pid):
     autotrade.upsert_plan(pid, "AAA", auto=True, buy_levels=[95])
     paused = autotrade.upsert_plan(pid, "AAA", status="paused")
