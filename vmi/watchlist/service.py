@@ -129,25 +129,32 @@ def remove_item(wid: int, symbol: str) -> None:
             s.commit()
 
 
-def parse_import(text: str) -> list[dict]:
-    """→ [{symbol, iv, supports}] from any supported format."""
+def parse_import(text: str, bad: list[str] | None = None) -> list[dict]:
+    """→ [{symbol, iv, supports}] from any supported format. Unreadable rows are skipped and described in `bad`."""
+    bad = [] if bad is None else bad
     rows: list[dict] = []
-    text = text.strip()
+    text = text.lstrip("\ufeff").strip()
     if not text:
         return rows
-    first = text.splitlines()[0].lower()
-    if "symbol" in first and ("," in first or "\t" in first):
-        rdr = csv.DictReader(io.StringIO(text), dialect="excel-tab" if "\t" in first else "excel")
+    first = text.splitlines()[0]
+    delim = "\t" if "\t" in first else ","
+    if {h.strip().strip('"').lower() for h in first.split(delim)} & {"symbol", "ticker"}:
+        rdr = csv.DictReader(io.StringIO(text), delimiter=delim)
         for r in rdr:
             r = {k.strip().lower(): (v or "").strip() for k, v in r.items() if k}
-            sym = _clean_symbol(r.get("symbol") or r.get("ticker") or "")
-            if not sym:
+            if not any(r.values()):
                 continue
+            sym = _clean_symbol(r.get("symbol") or r.get("ticker") or "")
             iv = r.get("iv") or r.get("intrinsic_value") or r.get("intrinsic value")
-            sup = re.split(r"[;\s/]+", r.get("supports") or r.get("buy_levels") or "")
-            rows.append({"symbol": sym, "iv": float(iv) if iv else None,
-                         "supports": [float(x) for x in sup if re.match(r"^\d+(\.\d+)?$", x)]})
+            sup = [x for x in re.split(r"[;\s/]+", r.get("supports") or r.get("buy_levels") or "") if x]
+            try:
+                if not sym:
+                    raise ValueError("bad symbol")
+                rows.append({"symbol": sym, "iv": float(iv) if iv else None, "supports": [float(x) for x in sup]})
+            except ValueError as exc:
+                bad.append(f"line {rdr.line_num}: {r.get('symbol') or r.get('ticker') or '?'} ({exc})")
         return rows
+    # ";" separates entries in plain lists
     for line in text.replace(";", "\n").splitlines():
         line = line.strip().strip('"')
         if not line or line.startswith("#"):
@@ -155,31 +162,104 @@ def parse_import(text: str) -> list[dict]:
         if "|" in line:
             parts = line.split("|")
             sym = _clean_symbol(parts[0])
-            if not sym:
-                continue
-            sup = [float(x) for x in (parts[1].split(",") if len(parts) > 1 else []) if x.strip()]
-            iv = float(parts[2]) if len(parts) > 2 and parts[2].strip() else None
-            rows.append({"symbol": sym, "iv": iv, "supports": sup})
+            try:
+                if not sym:
+                    raise ValueError("bad symbol")
+                sup = [float(x) for x in (parts[1].split(",") if len(parts) > 1 else []) if x.strip()]
+                iv = float(parts[2]) if len(parts) > 2 and parts[2].strip() else None
+                rows.append({"symbol": sym, "iv": iv, "supports": sup})
+            except ValueError as exc:
+                bad.append(f"{line} ({exc})")
         else:
             for tok in re.split(r"[,\s]+", line):
                 sym = _clean_symbol(tok)
                 if sym:
                     rows.append({"symbol": sym, "iv": None, "supports": []})
+                elif tok:
+                    bad.append(f"{tok} (bad symbol)")
     return rows
 
 
-def import_text(wid: int, text: str, auto_fill: bool = False) -> dict:
-    rows = parse_import(text)
+def _merge(wid: int, symbol: str, update: bool, iv: float | None = None, supports: list[float] | None = None,
+           notes: str | None = None, iv_source: str | None = None, stage: str | None = None,
+           add_missing: bool = True) -> str:
+    """Add or update one item from an import / copy → "added" | "updated" | "skipped". Blanks never erase, and values
+    that did not change are left alone (keeps iv_source and the already-alerted levels). `stage` is for new items only."""
+    with store.session() as s:
+        it = s.scalar(select(store.WatchItem).where(store.WatchItem.watchlist_id == wid, store.WatchItem.symbol == symbol))
+        have = None if it is None else store.to_dict(it)
+    if (have is None and not add_missing) or (have is not None and not update):
+        return "skipped"
+    supports = supports or None
+    notes = notes or None
+    if have is not None:
+        stage = None
+        if iv == have["intrinsic_value"] and iv_source in (None, have["iv_source"]):
+            iv = None
+        if supports and sorted({round(float(x), 4) for x in supports if x}, reverse=True) == have["supports"]:
+            supports = None
+        if notes == have["notes"]:
+            notes = None
+        if iv is None and supports is None and notes is None:
+            return "skipped"
+    upsert_item(wid, symbol, iv, supports, notes, iv_source, stage)
+    return "added" if have is None else "updated"
+
+
+def import_text(wid: int, text: str, auto_fill: bool = False, update: bool = True) -> dict:
+    bad: list[str] = []
+    rows = parse_import(text, bad)
+    out: dict = {"added": [], "updated": [], "skipped": []}
     for r in rows:
-        upsert_item(wid, r["symbol"], r["iv"], r["supports"] or None)
+        out[_merge(wid, r["symbol"], update, r["iv"], r["supports"])].append(r["symbol"])
     if auto_fill:
+        touched = set(out["added"] + out["updated"])
         for r in rows:
-            if r["iv"] is None or not r["supports"]:
+            if r["symbol"] in touched and (r["iv"] is None or not r["supports"]):
                 try:
                     autofill(wid, r["symbol"], only_missing=True)
                 except Exception as exc:
                     log.info("autofill %s failed: %s", r["symbol"], exc)
-    return {"imported": len(rows), "symbols": [r["symbol"] for r in rows]}
+    return {"imported": len(out["added"]) + len(out["updated"]), "symbols": [r["symbol"] for r in rows], **out, "bad": bad}
+
+
+# --------------------------------------------------------------------------------------- copy
+COPY_FIELDS = ("iv", "supports", "notes")
+
+
+def copy_from(wid: int, source_id: int, symbols: list[str] | None = None, fields: list[str] | None = None,
+              update: bool = False, add_missing: bool = True) -> dict:
+    """Copy stocks from another watchlist. symbols / fields None = all. New items keep the source's review stage."""
+    if wid == source_id:
+        raise ValueError("pick a different source watchlist")
+    fields = COPY_FIELDS if fields is None else fields
+    wanted = None if symbols is None else {x.upper() for x in symbols}
+    with store.session() as s:
+        src = s.get(store.Watchlist, source_id)
+        if not src or not s.get(store.Watchlist, wid):
+            raise ValueError("watchlist not found")
+        items = [store.to_dict(i) for i in src.items if wanted is None or i.symbol in wanted]
+    out: dict = {"added": [], "updated": [], "skipped": []}
+    for i in items:
+        iv = i["intrinsic_value"] if "iv" in fields else None
+        result = _merge(wid, i["symbol"], update, iv, i["supports"] if "supports" in fields else None,
+                        i["notes"] if "notes" in fields else None, i["iv_source"] if iv is not None else None,
+                        i["stage"], add_missing)
+        out[result].append(i["symbol"])
+    return out
+
+
+def duplicate(wid: int, name: str) -> dict:
+    """New watchlist with every item of `wid`."""
+    name_ = name.strip()
+    if not name_:
+        raise ValueError("name required")
+    with store.session() as s:
+        if not s.get(store.Watchlist, wid):
+            raise ValueError("watchlist not found")
+    new = create(name_)
+    copy_from(new["id"], wid)
+    return new
 
 
 def autofill(wid: int, symbol: str, only_missing: bool = False) -> dict:

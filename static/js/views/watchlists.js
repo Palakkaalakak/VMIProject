@@ -34,8 +34,10 @@ async function detail(box, id) {
         <input name="supports" placeholder="Supports e.g. 513,466,419">
         <button class="primary">Add / update</button>
         <span class="spacer"></span>
-        <button type="button" id="wl-import" class="secondary">Import…</button>
+        <button type="button" id="wl-import" class="secondary">Import CSV…</button>
         <button type="button" id="wl-export" class="secondary" title="Download this watchlist as a CSV (symbol, iv, supports) that Import reads back">Export CSV</button>
+        <button type="button" id="wl-copy" class="secondary" title="Copy stocks, supports, IV or notes from another watchlist">Copy from…</button>
+        <button type="button" id="wl-dup" class="secondary" title="Copy this whole watchlist into a new one">Duplicate list</button>
         <button type="button" id="wl-check" class="secondary">Check prices now</button>
         <button type="button" id="wl-scan" class="secondary">Run VMI scan on list</button>
         <button type="button" id="wl-stats" class="secondary">Watchlist stats</button>
@@ -108,6 +110,15 @@ async function detail(box, id) {
     });
   });
   $("#wl-import", box).addEventListener("click", () => importDialog(id, refresh));
+  $("#wl-copy", box).addEventListener("click", (e) => run(e.target, () => copyDialog(id, refresh)));
+  $("#wl-dup", box).addEventListener("click", (e) => {
+    const name = prompt("Name for the copy", `${w.name} copy`)?.trim();
+    if (name) run(e.target, async () => {
+      const n = await api.duplicateList(id, name);
+      saveCols(n.id, loadCols(id));
+      toast(`Duplicated into ${n.name}`, "ok"); location.hash = `#/watchlists/${n.id}`;
+    });
+  });
   $("#wl-export", box).addEventListener("click", async () => {
     const w = await api.watchlist(id);
     const csv = ["symbol,iv,supports", ...(w.items || []).map((i) => `${i.symbol},${i.intrinsic_value ?? ""},${(i.supports || []).join(";")}`)].join("\n") + "\n";
@@ -132,12 +143,53 @@ function importDialog(id, done) {
   const m = modal("Import watchlist", `
     <p class="small muted">Formats: <code>MSFT|513,466,419|570.31</code> (Adam's), CSV/TSV with a <code>symbol</code> header
       (optional <code>iv</code>, <code>supports</code>), or a TradingView export / plain list (<code>NASDAQ:MSFT, AAPL …</code>).</p>
+    <input type="file" id="imp-file" accept=".csv,.tsv,.txt">
     <textarea id="imp-text" rows="12" placeholder="Paste here"></textarea>
     <label class="check"><input type="checkbox" id="imp-auto" checked> auto-fill missing IV / levels from analysis (slower)</label>
+    <label class="check">Stocks already in this list <select id="imp-existing"><option value="update">update (blanks keep current values)</option><option value="skip">skip</option></select></label>
     <button id="imp-go" class="primary">Import</button>`);
+  $("#imp-file", m.el).addEventListener("change", async (e) => { if (e.target.files[0]) $("#imp-text", m.el).value = await e.target.files[0].text(); });
   $("#imp-go", m.el).addEventListener("click", (e) => run(e.target, async () => {
-    const r = await api.importList(id, $("#imp-text", m.el).value, $("#imp-auto", m.el).checked);
-    toast(`Imported ${r.imported} symbols`, "ok"); m.close(); done();
+    const r = await api.importList(id, $("#imp-text", m.el).value, $("#imp-auto", m.el).checked, $("#imp-existing", m.el).value === "update");
+    report(r); m.close(); done();
+  }));
+}
+
+function report(r) {
+  const bad = r.bad || [];
+  toast(`Added ${r.added.length}, updated ${r.updated.length}, skipped ${r.skipped.length}${bad.length ? `, bad rows ${bad.length}: ${bad.slice(0, 5).join("; ")}` : ""}`, bad.length ? "error" : "ok", 8000);
+}
+
+async function copyDialog(id, done) {
+  const others = (await api.watchlists()).filter((l) => l.id !== id);
+  if (!others.length) return toast("There is no other watchlist to copy from", "error");
+  const check = (attr, label) => `<label class="check"><input type="checkbox" ${attr} checked> ${label}</label>`;
+  const m = modal("Copy from another watchlist", `
+    <label>Source <select id="cp-src">${others.map((l) => `<option value="${l.id}">${esc(l.name)}</option>`).join("")}</select></label>
+    <div class="inline">${check('id="cp-add"', "stocks (add missing ones)")} ${check('data-field="supports"', "supports")} ${check('data-field="iv"', "intrinsic value")} ${check('data-field="notes"', "notes")}</div>
+    ${check('id="cp-all"', "<b>all stocks</b>")}
+    <div id="cp-syms" class="inline"></div>
+    <label class="check">Stocks already in this list <select id="cp-existing"><option value="skip">skip</option><option value="update">update (blanks keep current values)</option></select></label>
+    <button id="cp-go" class="primary">Copy</button>`);
+  const all = $("#cp-all", m.el), syms = () => [...m.el.querySelectorAll("[data-sym]")];
+  const load = async () => {
+    const src = await api.watchlist(+$("#cp-src", m.el).value);
+    $("#cp-syms", m.el).innerHTML = (src.items || []).map((i) => check(`data-sym="${esc(i.symbol)}"`, esc(i.symbol))).join(" ");
+    all.checked = true;
+  };
+  $("#cp-src", m.el).addEventListener("change", load);
+  all.addEventListener("change", () => syms().forEach((c) => { c.checked = all.checked; }));
+  $("#cp-syms", m.el).addEventListener("change", () => { all.checked = syms().every((c) => c.checked); });
+  await load();
+  $("#cp-go", m.el).addEventListener("click", (e) => run(e.target, async () => {
+    const r = await api.copyList(id, {
+      source_id: +$("#cp-src", m.el).value,
+      symbols: all.checked ? null : syms().filter((c) => c.checked).map((c) => c.dataset.sym),
+      fields: [...m.el.querySelectorAll("[data-field]:checked")].map((c) => c.dataset.field),
+      update: $("#cp-existing", m.el).value === "update",
+      add_missing: $("#cp-add", m.el).checked,
+    });
+    report(r); m.close(); done();
   }));
 }
 

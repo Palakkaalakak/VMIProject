@@ -1370,6 +1370,27 @@ class ItemIn(BaseModel):
 class ImportIn(BaseModel):
     text: str
     auto_fill: bool = False
+    update: bool = True
+
+
+class CopyIn(BaseModel):
+    source_id: int
+    symbols: list[str] | None = None
+    fields: list[str] | None = None
+    update: bool = False
+    add_missing: bool = True
+
+
+@wr.post("/{wid}/copy")
+def wl_copy(wid: int, body: CopyIn):
+    from vmi.watchlist import service
+    return service.copy_from(wid, body.source_id, body.symbols, body.fields, body.update, body.add_missing)
+
+
+@wr.post("/{wid}/duplicate")
+def wl_duplicate(wid: int, body: WatchlistIn):
+    from vmi.watchlist import service
+    return service.duplicate(wid, body.name)
 
 
 @wr.get("")
@@ -1458,7 +1479,7 @@ def wl_stats(wid: int, threshold: float = 0.15):
 @wr.post("/{wid}/import")
 def wl_import(wid: int, body: ImportIn):
     from vmi.watchlist import service
-    return service.import_text(wid, body.text, body.auto_fill)
+    return service.import_text(wid, body.text, body.auto_fill, body.update)
 
 
 @wr.post("/{wid}/scan")
