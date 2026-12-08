@@ -98,6 +98,11 @@ def snapshot(equity: float, positions: list[dict], leverage: float, *, overrides
             "liquidation_drop": drop, "positions": rows, "stress": stress, "note": NOTE}
 
 
+def cagr(nav: float, days: list[str]) -> float | None:
+    years = (date.fromisoformat(days[-1]) - date.fromisoformat(days[0])).days / 365.2425
+    return max(0.0, nav) ** (1 / years) - 1 if years >= 1 else None
+
+
 def replay(starting_cash: float, rows: list, days: list[str], bars: dict, leverage: float, *,
            option_values: dict | None = None, overrides: dict | None = None, initial: float = INITIAL,
            maintenance: float = MAINTENANCE, **rate) -> dict:
@@ -133,12 +138,15 @@ def replay(starting_cash: float, rows: list, days: list[str], bars: dict, levera
 
     events, points, accrued, interest, reduced = [], [], 0.0, 0.0, 0
     blown, previous, nav, peak, options = None, opening, 1.0, 1.0, opening_options
+    closest, borrowed = None, {"date": days[0], "amount": max(0.0, -cash)}
 
     def equity(px):
         return cash - accrued + options + sum(q * px[s] for s, q in qty.items())
 
     def check(day, px, when):
-        nonlocal cash, blown
+        nonlocal cash, blown, closest
+        if blown:
+            return
         debit = accrued - cash
         if debit <= 1e-9:
             return
@@ -146,6 +154,11 @@ def replay(starting_cash: float, rows: list, days: list[str], bars: dict, levera
         own_equity = total - options
         required = sum(q * px[s] * req(s)[1] for s, q in qty.items())
         wiped = total <= 0 or total < MIN_EQUITY
+        gross = sum(q * px[s] for s, q in qty.items())
+        if gross > 0 and when != "gap open":        # further fall in all stocks before a forced sale
+            room = max(0.0, own_equity - required) / (gross - required) if gross > required else 0.0
+            if closest is None or room < closest["drop"]:
+                closest = {"date": day, "drop": room}
         if not wiped and own_equity >= required - 1e-6:
             return
         fraction = 1.0 if wiped or required <= 0 else min(1.0, 1 - own_equity / required)
@@ -169,21 +182,18 @@ def replay(starting_cash: float, rows: list, days: list[str], bars: dict, levera
         while i < len(rows) and rows[i][0].date().isoformat() <= day:
             due.append(rows[i][1])
             i += 1
-        if not blown:
-            if points and day[:7] != points[-1]["day"][:7]:     # interest posts monthly
-                cash -= accrued
-                accrued = 0.0
-            if today:
-                last.update({s: b[0] for s, b in today.items()})
-                check(day, last, "gap open")
+        if points and day[:7] != points[-1]["day"][:7]:     # interest posts monthly
+            cash -= accrued
+            accrued = 0.0
+        if today:
+            last.update({s: b[0] for s, b in today.items()})
+            check(day, last, "gap open")
         options = option_values.get(day, options)
         for row in due:
             before_cash = book.cash
             held = {p.symbol: p.qty for p in book.positions.values() if p.sec_type == "STK"}
             book.apply(row)
             deposits += row.get("deposit", 0.0)
-            if blown:
-                continue
             if "deposit" in row or row.get("sec_type") != "STK":
                 cash += book.cash - before_cash
                 continue
@@ -197,7 +207,7 @@ def replay(starting_cash: float, rows: list, days: list[str], bars: dict, levera
                 px = {**last, s: price}
                 free = equity(px) - options - sum(q * px[k] * req(k)[0] for k, q in qty.items())
                 allowed = max(0.0, free) / (req(s)[0] * price)
-                if equity(px) < MIN_EQUITY:
+                if blown or equity(px) < MIN_EQUITY:       # no more borrowing: cash only
                     allowed = max(0.0, cash - accrued) / price
                 size = min(want, allowed)
                 reduced += size < want - 1e-9
@@ -209,25 +219,28 @@ def replay(starting_cash: float, rows: list, days: list[str], bars: dict, levera
                 size = have * min(1.0, n / held[s])
                 qty[s] = have - size
                 cash += size * price - fees * size / n
-        if not blown:
-            if today:
-                last.update({s: b[1] for s, b in today.items()})
-                check(day, last, "daily low")
-                last.update({s: b[2] for s, b in today.items()})
-            if not blown:
-                check(day, last, "close")
-            if not blown:
-                charge = daily_interest(accrued - cash, **rate)
-                accrued += charge
-                interest += charge
-        end = blown["equity"] if blown else equity(last)
-        if (base := previous + (0.0 if blown and blown["date"] != day else deposits)) > 0:
+        if today:
+            last.update({s: b[1] for s, b in today.items()})
+            check(day, last, "daily low")
+            last.update({s: b[2] for s, b in today.items()})
+        check(day, last, "close")
+        if not blown:                                       # a remaining debt after a blow-out is frozen
+            debit = accrued - cash
+            if debit > borrowed["amount"]:
+                borrowed = {"date": day, "amount": debit}
+            charge = daily_interest(debit, **rate)
+            accrued += charge
+            interest += charge
+        end = equity(last)
+        if (base := previous + deposits) > 0:
             nav *= max(0.0, end) / base
         previous, peak = end, max(peak, nav)
         points.append({"day": day, "equity": end, "drawdown": 1 - nav / peak})
     return {"opening_equity": opening, "ending_equity": points[-1]["equity"], "return": nav - 1,
             "max_drawdown": max(p["drawdown"] for p in points), "interest": interest, "liquidations": events,
-            "blown": blown, "reduced_buys": reduced, "points": points}
+            "blown": blown, "reduced_buys": reduced, "points": points,
+            "closest_call": closest, "peak_borrowing": borrowed, "cagr": cagr(nav, days),
+            "liquidation_loss": sum(e["loss"] for e in events)}
 
 
 def what_if(pid: int, leverage: float = 2.0, start: date | None = None, end: date | None = None, *,
@@ -256,9 +269,17 @@ def what_if(pid: int, leverage: float = 2.0, start: date | None = None, end: dat
     if before:
         options["opening"] = sum(x["market_value"] for x in before["points"][-1]["positions"] if x["sec_type"] != "STK")
     levered = replay(port["starting_cash"], rows, days, bars, leverage, option_values=options, **args)
-    levered.pop("points")
-    return {"now": snapshot(now["equity"], now["positions"], leverage, **args), "replay": levered,
-            "unlevered": {"return": base["period_return"], "max_drawdown": base["max_drawdown"],
+    curve = levered.pop("points")
+    for point, mine in zip(curve, points):
+        point["unlevered"], point["unlevered_drawdown"] = mine["equity"], mine["drawdown"]
+    levels = []
+    for level in (1.25, 1.5, 1.75, 2.0):
+        r = replay(port["starting_cash"], rows, days, bars, level, option_values=options, **args)
+        levels.append({"leverage": level, "return": r["return"], "max_drawdown": r["max_drawdown"],
+                       "liquidations": len(r["liquidations"]), "blown": r["blown"]})
+    return {"now": snapshot(now["equity"], now["positions"], leverage, **args), "replay": levered, "curve": curve,
+            "levels": levels,
+            "unlevered": {"return": base["period_return"], "cagr": base["cagr"], "max_drawdown": base["max_drawdown"],
                           "ending_equity": points[-1]["equity"]},
             "start": days[0], "end": days[-1], "no_prices": sorted(s for s, b in bars.items() if not b),
             "note": NOTE}

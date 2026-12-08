@@ -1,6 +1,7 @@
 // View-only margin what-if (IBKR Reg T). Reads only; nothing is traded or saved.
 import { api } from "../api.js";
 import { $, esc, fmt, loading } from "../ui.js";
+import { lineChart } from "../charts.js";
 
 const kpi = (label, value, cls = "") => `<div class="kpi"><span>${label}</span><b class="${cls}">${value}</b></div>`;
 const pct = (x) => x == null ? "—" : fmt.pct(x, 1);
@@ -8,28 +9,52 @@ const table = (head, rows) => `<table class="compact"><thead><tr>${head.map((h) 
 const sold = (rows) => rows.map((s) => `${esc(s.symbol)} ${fmt.num(s.shares, 2)} @ ${fmt.money(s.price)}`).join(", ");
 const blownBanner = (title) => `<p class="neg" style="font-size:1.4em"><b>ACCOUNT BLOWN${title}</b></p>`;
 
-function show({ now: n, replay: r, unlevered: u, start, end, note, no_prices }) {
+const dead = (b) => `<b class="neg">ACCOUNT BLOWN IN SIM</b> <span class="small">${esc(b.date)}, debt owed ${fmt.money(b.debt)}</span>`;
+
+function show({ now: n, replay: r, unlevered: u, curve, levels, start, end, note, no_prices }) {
+  const count = r.liquidations.length;
+  const verdict = r.blown ? blownBanner(` on ${esc(r.blown.date)}: equity ${fmt.money(r.blown.equity)}, debt still owed ${fmt.money(r.blown.debt)}`)
+    : `<p class="${count ? "neg" : "pos"}" style="font-size:1.4em"><b>${count ? `LIQUIDATED ${count} time${count > 1 ? "s" : ""}, account survived` : "SURVIVED: never liquidated"}</b></p>`;
+  const time = (d) => Date.parse(d), day = (x) => new Date(x).toISOString().slice(0, 10), xs = curve.map((p) => time(p.day));
+  const marks = r.liquidations.map((e) => ({ x: time(e.date), label: count <= 6 ? "sold" : "" }));
+  if (r.blown) marks.push({ x: time(r.blown.date), label: "BLOWN" });
+  const chart = lineChart({ series: [{ name: "With margin", xs, ys: curve.map((p) => p.equity) }, { name: "Without margin", xs, ys: curve.map((p) => p.unlevered) }],
+    vlines: marks, zero: false, yLabel: "Account value ($)", fmtX: day, fmtY: (v) => fmt.money(v, 0) });
+
+  const moves = curve.slice(1).map((p, i) => ({ day: p.day, move: curve[i].equity > 0 ? p.equity / curve[i].equity - 1 : 0 }));
+  const worst = moves.reduce((a, b) => b.move < a.move ? b : a, { move: 0 });
+  const deepest = curve.reduce((a, b) => b.drawdown > a.drawdown ? b : a);
+  const moments = r.liquidations.map((e) => [e.date, `Forced sale (${e.when}), loss ${fmt.money(e.loss)}: ${sold(e.sold)}`]);
+  if (r.blown) moments.push([r.blown.date, "Account blown: no more borrowing"]);
+  if (worst.day) moments.push([worst.day, `Worst day: account value ${pct(worst.move)}`]);
+  if (deepest.drawdown > 0) moments.push([deepest.day, `Deepest drawdown: ${pct(-deepest.drawdown)} from the peak`]);
+  if (r.closest_call && !count) moments.push([r.closest_call.date, `Closest to a forced sale: a further ${pct(r.closest_call.drop)} fall would have triggered it`]);
+  if (r.peak_borrowing.amount > 0) moments.push([r.peak_borrowing.date, `Most borrowed: ${fmt.money(r.peak_borrowing.amount)}`]);
+  moments.sort((a, b) => a[0].localeCompare(b[0]));
+
   const today = n.error ? `<p class="small neg">${esc(n.error)}</p>` : `
     ${n.capped ? `<p class="small neg">Capped at the ${fmt.num(n.max_leverage, 2)}x allowed by the initial requirement.</p>` : ""}
     <div class="kpis">${kpi("Leverage (max)", `${fmt.num(n.leverage, 2)}x (${fmt.num(n.max_leverage, 2)}x)`)}${kpi("Stock exposure", fmt.money(n.gross))}
       ${kpi("Borrowed", fmt.money(n.borrowed))}${kpi("Buying power left", fmt.money(n.buying_power))}
-      ${kpi("Interest per day / year", `${fmt.money(n.interest_day)} / ${fmt.money(n.interest_year)}`)}${kpi("Excess liquidity", fmt.money(n.excess_liquidity))}
-      ${kpi("Market drop to liquidation", n.liquidation_drop == null ? "none (no loan)" : pct(n.liquidation_drop), "neg")}</div>
-    ${table(["Stock", "Price", "Shares", "Initial / maint.", "Liquidation price (all fall)", "Liquidation price (this one only)"],
+      ${kpi("Interest per day / year", `${fmt.money(n.interest_day)} / ${fmt.money(n.interest_year)}`)}${kpi("Spare margin", fmt.money(n.excess_liquidity))}
+      ${kpi("Fall that forces a sale", n.liquidation_drop == null ? "none (no loan)" : pct(n.liquidation_drop), "neg")}</div>
+    ${table(["If every stock falls", "Account value", "Liquidated?", "Blown?", "Forced sales", "Debt owed"], n.stress.map((s) => [pct(-s.drop), fmt.money(s.equity),
+      s.margin_call || s.blown ? `<b class="neg">Yes, ${fmt.money(s.sold_value)} sold</b>` : "No", s.blown ? `<b class="neg">YES</b>` : "No",
+      sold(s.sold) || "—", s.debt ? fmt.money(s.debt) : "—"]))}
+    ${table(["Stock", "Price", "Shares", "Initial / maint.", "Sale price if all fall", "Sale price if only this falls"],
       n.positions.map((p) => [esc(p.symbol), fmt.money(p.price), fmt.num(p.shares, 2), `${pct(p.initial)} / ${pct(p.maintenance)}`,
-        p.price_all_fall == null ? "—" : fmt.money(p.price_all_fall), p.price_alone == null ? "—" : fmt.money(p.price_alone)]))}
-    <h4>Stress test (every stock falls together)</h4>
-    ${table(["Drop", "Equity", "Return", "Result", "Forced sales", "Debt owed"], n.stress.map((s) => [pct(-s.drop), fmt.money(s.equity), pct(s.return),
-      s.blown ? `<b class="neg">ACCOUNT BLOWN</b>` : s.margin_call ? `<b class="neg">Forced liquidation ${fmt.money(s.sold_value)}</b>` : "OK",
-      sold(s.sold) || "—", s.debt ? fmt.money(s.debt) : "—"]))}`;
-  return `${today}
-    <h4>Historical replay ${esc(start)} to ${esc(end)}</h4>
-    ${r.blown ? blownBanner(` on ${esc(r.blown.date)}: equity ${fmt.money(r.blown.equity)}, debt still owed ${fmt.money(r.blown.debt)}`) : ""}
-    ${table(["", "Return", "Max drawdown", "Ending equity"], [["Levered", pct(r.return), pct(r.max_drawdown), fmt.money(r.ending_equity)],
-      ["Unlevered", pct(u.return), pct(u.max_drawdown), fmt.money(u.ending_equity)]])}
-    <p class="small">Interest paid or accrued ${fmt.money(r.interest)} · forced liquidations ${r.liquidations.length} · buys cut by margin limits ${r.reduced_buys}</p>
-    ${r.liquidations.length ? table(["Margin call date", "Trigger", "Sold", "Realised loss"],
-      r.liquidations.map((e) => [esc(e.date), esc(e.when), sold(e.sold), fmt.money(e.loss)])) : ""}
+        p.price_all_fall == null ? "—" : fmt.money(p.price_all_fall), p.price_alone == null ? "—" : fmt.money(p.price_alone)]))}`;
+
+  return `${verdict}<p class="small muted">${esc(start)} to ${esc(end)}</p>
+    ${table(["", "Total return", "CAGR (per year)", "Max drawdown", "Final value"], [["With margin", r.blown ? dead(r.blown) : pct(r.return), r.blown ? dead(r.blown) : pct(r.cagr), pct(r.max_drawdown), fmt.money(r.ending_equity)],
+      ["Without margin", pct(u.return), pct(u.cagr), pct(u.max_drawdown), fmt.money(u.ending_equity)]])}
+    <p class="small">Interest ${fmt.money(r.interest)} · losses from forced sales ${fmt.money(r.liquidation_loss)} · buys cut by margin limits ${r.reduced_buys}${r.cagr == null && !r.blown ? " · CAGR needs at least one year" : ""}</p>
+    ${chart}
+    <h4>Important moments</h4>${moments.length ? table(["Date", "What happened"], moments.map(([d, t]) => [esc(d), t])) : `<p class="small muted">None.</p>`}
+    <h4>Other leverage levels over the same history</h4>
+    ${table(["Leverage", "Blown?", "Forced sales", "Total return", "Max drawdown"], levels.map((l) => [`${l.leverage}x`,
+      l.blown ? `<b class="neg">YES, ${esc(l.blown.date)}</b>` : "No", l.liquidations, l.blown ? dead(l.blown) : pct(l.return), pct(l.max_drawdown)]))}
+    <h4>If the market fell from today</h4>${today}
     ${no_prices.length ? `<p class="small neg">No daily prices (trade price used, no breach checks): ${esc(no_prices.join(", "))}</p>` : ""}
     <p class="small muted">${esc(note)}</p>`;
 }
@@ -44,9 +69,11 @@ export function mountMargin(box, id) {
       <label>Plan <select name="plan"><option value="pro">IBKR Pro</option><option value="lite">IBKR Lite</option></select></label>
       <label>USD benchmark % <input name="benchmark" type="number" step="0.01" value="3.89"></label>
       <label>Flat rate % (optional) <input name="flat" type="number" min="0" step="0.01"></label>
+      <label>From <input name="start" type="date"></label>
+      <label>Through <input name="end" type="date"></label>
       <button class="secondary">Run</button>
     </form>
-    <p class="small muted">Today: stock exposure = leverage × equity in current weights. Replay: your trades at leverage × size over the history range above.
+    <p class="small muted">Today: stock exposure = leverage × equity in current weights. Replay: your trades at leverage × size over the dates chosen (blank = all history).
       IBKR's real requirement can be higher (volatile, concentrated, small-cap names) and differs by country of residence: check TWS and override.</p>
     <div data-out></div>`;
   const form = $("form", box), out = $("[data-out]", box);
@@ -58,7 +85,7 @@ export function mountMargin(box, id) {
       out.innerHTML = show(await api.marginWhatIf(id, {
         leverage: f.leverage.value, initial: share(f.initial.value), maintenance: share(f.maintenance.value),
         overrides: f.overrides.value, plan: f.plan.value, benchmark: share(f.benchmark.value), flat: share(f.flat.value),
-        start: document.querySelector('#pf-history [name="start"]')?.value, end: document.querySelector('#pf-history [name="end"]')?.value,
+        start: f.start.value, end: f.end.value,
       }));
     } catch (err) { out.innerHTML = `<p class="small neg">${esc(err.message)}</p>`; }
   };

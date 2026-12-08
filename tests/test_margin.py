@@ -65,3 +65,18 @@ def test_what_if_end_to_end_does_not_touch_ledger(temp_db, monkeypatch):
     monkeypatch.setattr(market, "history", lambda *a, **k: pd.DataFrame(columns=["open", "high", "low", "close"]))
     r = margin.what_if(pid, 2.0)
     assert r["replay"]["ending_equity"] == 10_000 and "error" in r["now"] and not engine.trades(pid)
+
+
+def test_replay_continues_after_liquidation_and_blow_out():
+    def buy(day, qty, price):
+        return (datetime(2026, 1, day, 10), {"key": "A", "symbol": "A", "sec_type": "STK", "side": "BUY", "qty": qty,
+                                             "price": price, "ts": f"2026-01-{day:02}T15:00:00", "fees": 0})
+    days = ["2026-01-05", "2026-01-06", "2026-01-07"]
+    bars = {"A": dict(zip(days, [(100, 100, 100), (90, 62, 80), (80, 80, 90)]))}
+    r = margin.replay(10_000, [buy(5, 100, 100.0), buy(7, 1, 80.0)], days, bars, 2.0)
+    assert len(r["liquidations"]) == 1 and r["blown"] is None and r["liquidation_loss"] > 0
+    assert r["ending_equity"] > r["points"][1]["equity"]          # reduced position still moves
+    bars["A"][days[1]] = (55, 55, 55)                              # equity 1,000: below the minimum
+    r = margin.replay(10_000, [buy(5, 100, 100.0), buy(7, 1, 80.0)], days, bars, 2.0)
+    assert r["blown"]["date"] == days[1] and len(r["liquidations"]) == 1
+    assert r["ending_equity"] > r["blown"]["equity"]               # remaining cash still buys, without margin
