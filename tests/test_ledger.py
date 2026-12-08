@@ -211,12 +211,12 @@ def test_deposit_reopens_only_equity_sized_allocation(pid):
     from vmi.paper import autotrade
 
     autotrade.update_settings(pid, {"target_positions": 10})
-    qty = 10
+    invested = 1000
     lvl = {"fraction": .25}
 
     def room():
         equity = engine.summary(pid, quotes=False)["equity"]
-        return autotrade._buy_amount(pid, None, lvl, 100, equity, autotrade.settings(pid), qty)[0]
+        return autotrade._buy_amount(pid, None, lvl, 100, equity, autotrade.settings(pid), invested)[0]
 
     assert room() == 0
     ledger.add_deposit(pid, 10_000)

@@ -407,10 +407,17 @@ def summary(pid: int, quotes: bool = True, *, settle: bool = True) -> dict[str, 
         for r in rows:
             r["weight"] = r["market_value"] / equity if equity else 0
         full_alloc = equity / max(1, p.target_positions)
+        from vmi.paper import autotrade
+        cfg = autotrade.settings(pid)
+        plans = {x.symbol: x for x in s.scalars(select(store.TranchePlan).where(store.TranchePlan.portfolio_id == pid))}
         for r in rows:
             if r["sec_type"] == "STK":
                 r["full_allocation"] = full_alloc
                 r["allocation_used"] = r["market_value"] / full_alloc if full_alloc else None
+                target = autotrade.full_allocation(pid, equity, plans.get(r["symbol"]), cfg)["full"]
+                r["position_full"] = autotrade.is_full(r["qty"] * r["avg_cost"], target)
+                if r["position_full"]:
+                    r["allocation_used"] = 1.0
         return {**store.to_dict(p), "equity": equity, "market_value": mv, "unrealized_pnl": unreal,
                 **_unrealized_return(paid_in, unreal, sum(r["price"] is None for r in rows), len(rows)),
                 "realized_pnl": realized, "total_return": investment_pnl / paid_in if paid_in else None,

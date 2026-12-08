@@ -574,7 +574,7 @@ const POS_COLS = [
   { key: "unrealized_pnl", label: "P&L", cls: "num", render: (r) => `<span class="${signClass(r.unrealized_pnl)}">${fmt.money(r.unrealized_pnl)}</span>` },
   { key: "return_pct", label: "Return", cls: "num", render: (r) => `<span class="${signClass(r.return_pct)}">${fmt.pct(r.return_pct)}</span>` },
   { key: "weight", label: "Weight", cls: "num", render: (r) => fmt.pct(r.weight) },
-  { key: "tranches_filled", label: "Tranches", cls: "num" },
+  { key: "tranches_filled", label: "Tranches", cls: "num", render: (r) => r.position_full ? "Full · 100%" : r.tranches_filled ?? "" },
   { key: "_act", label: "", render: (r) => r.sec_type === "STK" ? `<button class="small secondary" data-action="sellAll">Sell all</button>` : "" },
 ];
 

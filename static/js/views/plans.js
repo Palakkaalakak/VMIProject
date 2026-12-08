@@ -83,10 +83,10 @@ async function draw(root, id) {
   if (!c.auto_trade) bindEntryTiming($("#pl-entry-timing", root), id);
   $("#pl-table", root).appendChild(table([
     { key: "symbol", label: "Stock", render: (r) => `<a href="#/analysis/${esc(r.symbol)}"><b>${esc(r.symbol)}</b></a>` },
-    { key: "status", label: "Status" },
+    { key: "status", label: "Status", render: (r) => `${esc(r.status)}${r.position_full ? ` <b class="pos">· 100% filled</b>` : ""}` },
     { key: "auto", label: "Execution", render: (r) => `<b>${(r.auto ?? c.auto_trade) ? "Auto-fill" : "Alert only"}</b>${r.auto == null ? ` <span class="small muted">· default</span>` : ""}` },
     { key: "intrinsic_value", label: "IV", cls: "num", render: (r) => fmt.money(r.intrinsic_value) },
-    { key: "buy", label: "Buy levels", render: (r) => levels(r.buy_levels, "buy") },
+    { key: "buy", label: "Buy levels", render: (r) => levels(r.buy_levels, "buy", r.position_full) },
     { key: "sell", label: "Sell levels", render: (r) => levels(r.sell_levels, "sell") },
     { key: "last_checked", label: "Checked", render: (r) => esc(String(r.last_checked || "").slice(0, 16).replace("T", " ")) },
     { key: "_a", label: "", render: (r) => `<button class="small secondary" data-action="edit">Edit</button> <button class="small secondary" data-action="pause">${r.status === "paused" ? "Resume" : "Pause"}</button> <button class="small secondary" data-action="hist">History</button> <button class="small danger" data-action="del">Delete</button>` },
@@ -233,7 +233,7 @@ function showBackdate(r) {
 }
 
 const COLOR = { filled: "pos", skipped: "muted", alerted: "", pending: "", scheduled: "" };
-const levels = (ls, side) => (ls || []).map((l) => `<span class="small ${COLOR[l.status] || ""}" title="${esc(l.note || "")}">${l.price != null ? fmt.money(l.price) : `IV+${(l.over_iv * 100).toFixed(0)}%`} × ${(l.fraction * 100).toFixed(0)}% <i>${esc(l.status)}${l.fill_after ? " " + esc(l.fill_after) : ""}</i></span>`).join("<br>") || "<span class='muted'>—</span>";
+const levels = (ls, side, full) => (ls || []).map((l) => { const off = full && l.status !== "filled"; const html = `<span class="small ${COLOR[l.status] || ""}" title="${esc(l.note || "")}">${l.price != null ? fmt.money(l.price) : `IV+${(l.over_iv * 100).toFixed(0)}%`} × ${(l.fraction * 100).toFixed(0)}% <i>${off ? "position full" : esc(l.status)}${!off && l.fill_after ? " " + esc(l.fill_after) : ""}</i></span>`; return off ? `<s class="muted">${html}</s>` : html; }).join("<br>") || "<span class='muted'>—</span>";
 
 // one level per line: "price fraction" or for sells "+50% fraction" (percent over the plan's IV)
 const toText = (ls) => (ls || []).map((l) => `${l.price != null ? l.price : "+" + l.over_iv * 100 + "%"} ${l.fraction}`).join("\n");
