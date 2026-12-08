@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable
 
-from vmi import ai_pipeline as research
+from vmi import ai_pipeline as research, ai_queue
 from vmi import ai_runtime, ai_tools
 from vmi.ai_helper import plain
 from vmi.ai_settings import OverviewDepth
@@ -281,6 +281,7 @@ def _causes(f: Fundamentals, name: str, ticker: str, chat, reports: list[dict]) 
             if text:
                 sources.append((filing["url"], f"{filing['form']} for fiscal {year}, management discussion", text))
         words = " ".join(dict.fromkeys(c.split(":")[0].lower() for c in changes))
+        ai_queue.note(f"Searching for the causes of the changes in fiscal {year}")
         query = f"{name} {year} full year results {words} due to"       # the year of the change, never today's
         queue = list(research.search(query, name, ticker))
         lines: list[str] = []
@@ -288,6 +289,7 @@ def _causes(f: Fundamentals, name: str, ticker: str, chat, reports: list[dict]) 
             pages = 0
             while queue and pages < 3:
                 title, url, _ = queue.pop(0)
+                ai_queue.tool_reporter()("read_page", {"url": url})
                 text = research.page_text(url)
                 if len(text) > 300 and year in text + title and "/knowledge/company/" not in url:
                     sources.append((url, title, research.passages(text, query, name, 3000)))
@@ -340,9 +342,11 @@ def explain(f: Fundamentals, chat: Callable[[list[dict], int], str], *, level: O
                             f"[{reports[0]['url']}]\n{text}")
         causes = _causes(f, name, ticker, chat, reports)
 
+    say, on_tool = ai_queue.reporter(), ai_queue.tool_reporter()
+
     def write(section: Section) -> dict:
         question = section.question.format(name=name)
-        notes = research.answer(question, name, ticker, chat, pages=pages, deep=deep) if section.search else ""
+        notes = research.answer(question, name, ticker, chat, pages=pages, deep=deep, on_tool=on_tool) if section.search else ""
         figures = figures_by_key[section.key]
         guidance = " ".join(filter(None, (TREND_GUIDANCE if section.figures else "", GUIDANCE.get(section.step))))
         fields = dict(name=name, ticker=ticker, title=section.title, question=question, extra=guidance,
@@ -362,6 +366,7 @@ def explain(f: Fundamentals, chat: Callable[[list[dict], int], str], *, level: O
             notes = "\n\n".join(p for p in (source, rest) if p)
         else:
             tokens, notes = words * 3, notes[:5000]
+        say(f"Writing: {section.title}")
         text = plain(chat([{"role": "user", "content": PROMPT.format(notes=notes, **fields)}], tokens))
         if not text:
             raise RuntimeError(f"Empty model response for {section.title}")
@@ -369,7 +374,10 @@ def explain(f: Fundamentals, chat: Callable[[list[dict], int], str], *, level: O
                 **({"figures": figures} if figures else {})}
 
     with cf.ThreadPoolExecutor(max_workers=1 if deep else 3) as pool:      # deep prompts nearly fill the context: one at a time
-        sections = list(pool.map(write, plan))
+        sections = []
+        for done in pool.map(write, plan):
+            sections.append(done)
+            say(f"Finished section {len(sections)} of {len(plan)}: {done['title']}")
     if causes:
         text = "\n\n".join(causes)
         at = next((i + 1 for i, s in enumerate(sections) if s["key"] == "profits"), len(sections))

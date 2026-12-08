@@ -1107,9 +1107,19 @@ def _ask_assistant(pid: int | None, body: PortfolioQuestion):
             messages[-1]["content"] += figures
         messages[0]["content"] += ai_metrics.RULES
 
+        from vmi import ai_queue
+        say, on_tool = ai_queue.reporter(), ai_queue.tool_reporter()
+
+        def logged(name, args):
+            on_tool(name, args)
+            return run_tool(name, args)
+
         def ask(correction):
+            say("Rewriting the answer after a failed check" if correction else "Writing the answer")
             extra = [{**messages[-1], "content": messages[-1]["content"] + "\n\n" + correction}] if correction else messages[-1:]
-            return ai_helper.assistant_chat(backend, messages[:-1] + extra, tools, run_tool, deep=body.deep_research)
+            draft = ai_helper.assistant_chat(backend, messages[:-1] + extra, tools, logged, deep=body.deep_research)
+            say("Checking the answer")
+            return draft
 
         answer = ai_metrics.guarded(ask)
     except ai_helper.AssistantUnavailable as exc:

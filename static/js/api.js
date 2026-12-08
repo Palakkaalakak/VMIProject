@@ -17,13 +17,24 @@ async function request(method, path, body) {
 }
 
 // AI runs go through the server queue: they carry on if this tab moves away, and the result is kept.
-async function queued(kind, symbol, params = {}, portfolio_id) {
+function progressText(job) {
+  const time = `${Math.floor(job.elapsed / 60)}:${String(job.elapsed % 60).padStart(2, "0")}`;
+  const steps = job.steps || [];
+  const now = job.paused ? `Paused by a safeguard: ${job.paused}. Retries ${new Date(job.resume_at * 1000).toLocaleTimeString()}`
+    : job.status === "queued" ? (job.position ? `Waiting in the queue, ${job.position} ahead` : "Starting soon")
+    : steps.at(-1) || "Starting";
+  const done = steps.slice(0, -1).slice(-8).map((s) => `  done: ${s}`);
+  return [`${now} (${time}${steps.length ? `, step ${steps.length}` : ""})`, ...done].join("\n");
+}
+
+async function queued(kind, symbol, params = {}, portfolio_id, onProgress) {
   const { id } = await request("POST", "/api/ai/queue", { kind, symbol, params, portfolio_id });
   for (;;) {
     await new Promise((done) => setTimeout(done, 2000));
     const job = await request("GET", `/api/ai/queue/${id}`);
     if (job.status === "done") return job.result;
     if (job.status === "failed" || job.status === "cancelled") throw new Error(job.error);
+    onProgress?.(progressText(job));
   }
 }
 
@@ -84,14 +95,14 @@ export const api = {
   aiStatus: () => request("GET", "/api/ai/status"),
   aiSettings: () => request("GET", "/api/ai/settings"),
   saveAiSettings: (settings) => request("PUT", "/api/ai/settings", settings),
-  aiExplain: (s, level, fresh, mode = {}) => queued("overview", s, { level, fresh, ...mode }),
+  aiExplain: (s, level, fresh, mode = {}, onProgress) => queued("overview", s, { level, fresh, ...mode }, undefined, onProgress),
   aiQueue: () => request("GET", "/api/ai/queue"),
   aiJob: (id) => request("GET", `/api/ai/queue/${id}`),
   aiCancel: (job_id) => request("DELETE", `/api/ai/queue${qs({ job_id })}`),
   aiDownload: () => request("POST", "/api/ai/download"),
   aiRemove: () => request("DELETE", "/api/ai/model"),
-  aiOpinion: (s, level = "quick", checker = false) => queued("moat", s, { level, checker }),
-  aiCheck: (s) => queued("check", s),
+  aiOpinion: (s, level = "quick", checker = false, onProgress) => queued("moat", s, { level, checker }, undefined, onProgress),
+  aiCheck: (s, onProgress) => queued("check", s, {}, undefined, onProgress),
   aiSaved: async (kind, label) => {
     const job = (await request("GET", "/api/ai/queue")).jobs.filter((j) => j.kind === kind && j.label === label && j.status === "done").pop();
     return job ? (await request("GET", `/api/ai/queue/${job.id}`)).result : null;
@@ -161,14 +172,14 @@ export const api = {
   portfolioHistory: (id, params) => request("GET", `/api/portfolios/${id}/history${qs(params)}`),
   portfolioPerformance: (id, params) => request("GET", `/api/portfolios/${id}/history/performance${qs(params)}`),
   portfolioReportUrl: (id, params) => `/api/portfolios/${id}/history/report${qs(params)}`,
-  askAi: (body) => queued("ask", "", body),
+  askAi: (body, onProgress) => queued("ask", "", body, undefined, onProgress),
   aiChats: () => request("GET", "/api/ai/chats"),
   aiChat: (id) => request("GET", `/api/ai/chats/${encodeURIComponent(id)}`),
   saveAiChat: (chat, body, portfolio_id) => chat
     ? request("PUT", `/api/ai/chats/${encodeURIComponent(chat.id)}`, { ...body, revision: chat.revision })
     : request("POST", `/api/ai/chats${qs({ portfolio_id })}`, body),
   deleteAiChat: (chat) => request("DELETE", `/api/ai/chats/${encodeURIComponent(chat.id)}${qs({ revision: chat.revision })}`),
-  portfolioAsk: (id, body) => queued("ask", "", body, id),
+  portfolioAsk: (id, body, onProgress) => queued("ask", "", body, id, onProgress),
   portfolioSnapshot: (id, at) => request("GET", `/api/portfolios/${id}/history/as-of${qs({ at })}`),
   portfolioHistoryCsv: (id, params) => request("GET", `/api/portfolios/${id}/history/csv${qs(params)}`),
   recordMarks: (id) => request("POST", `/api/portfolios/${id}/marks`),

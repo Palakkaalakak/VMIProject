@@ -7,7 +7,9 @@ import json
 import threading
 import time
 import uuid
-from contextvars import copy_context
+from collections import defaultdict
+from contextvars import ContextVar, copy_context
+from urllib.parse import urlparse
 
 from vmi import ai_runtime, ai_settings
 from vmi.workspaces import workspace
@@ -67,6 +69,46 @@ def busy() -> bool:
         return any(j["status"] in ACTIVE for j in _jobs or [])
 
 
+_current: ContextVar[dict | None] = ContextVar("vmi_ai_job", default=None)
+MAX_STEPS = 60
+TOOL_STEPS = {"web_search": "Searching the web: {query}", "read_page": "Reading {site}", "app_analysis": "Calculating the app analysis {ticker}",
+              "analysis": "Analysing {ticker}", "compare": "Calculating returns and drawdown {symbols}", "calculate": "Calculating",
+              "course": "Searching the course: {topic}"}
+
+
+def reporter():
+    """A `say(text)` bound to the job running here, safe to hand to helper threads. Does nothing outside a queued job."""
+    job = _current.get()
+
+    def say(text: str) -> None:
+        if job is not None:
+            with _lock:
+                job["steps"] = (job.get("steps", []) + [text])[-MAX_STEPS:]
+    return say
+
+
+def note(text: str) -> None:
+    reporter()(text)
+
+
+def tool_reporter():
+    """An `on_tool(name, args)` callback that logs the call in plain English."""
+    say = reporter()
+
+    def on_tool(name: str, args) -> None:
+        args = args if isinstance(args, dict) else {}
+        fields = defaultdict(str, {k: ", ".join(map(str, v)) if isinstance(v, list) else str(v) for k, v in args.items()})
+        fields["site"] = urlparse(fields["url"]).netloc or "a page"
+        template = TOOL_STEPS.get(name, "Using the " + name.replace("_", " ") + " tool {ticker}")
+        say(template.format_map(fields).strip(" :")[:160])
+    return on_tool
+
+
+def _run(job: dict, call):
+    _current.set(job)
+    return call()
+
+
 def check_cancel() -> None:
     """Called before every model request, so a cancelled run stops at its next step."""
     if _state["cancel"] and threading.current_thread() is _state["worker"]:
@@ -96,7 +138,13 @@ def listing() -> dict:
 
 def get(job_id: str) -> dict | None:
     with _lock:
-        return next(({**j, "paused": _state["paused"]} for j in _load() if j["id"] == job_id and j["owner"] == _owner()), None)
+        job = next((j for j in _load() if j["id"] == job_id and j["owner"] == _owner()), None)
+        if job is None:
+            return None
+        active = [j for j in _jobs if j["status"] in ACTIVE]
+        return {**job, "paused": _state["paused"], "resume_at": _state["resume_at"],
+                "position": active.index(job) if job in active else 0,
+                "elapsed": int(time.time() - job.get("started", job["created"]))}
 
 
 def cancel(job_id: str | None = None) -> None:
@@ -136,13 +184,13 @@ def _step() -> bool:
     with _lock:
         if job["status"] != "queued":
             return True
-        job["status"] = "running"
+        job.update(status="running", started=time.time(), steps=job.get("steps", []))
         context, call = _calls[job["id"]]
         _state.update(paused="", resume_at=0.0, cancel=False)
         _save()
     started, result, error = time.time(), None, None
     try:
-        result = context.copy().run(call)
+        result = context.copy().run(_run, job, call)
     except Exception as exc:
         error = exc
     with _lock:

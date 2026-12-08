@@ -18,7 +18,7 @@ function draw({ jobs, paused, resume_at }) {
   const shown = [...open, ...jobs.filter((j) => !open.includes(j)).slice(-5).reverse()];
   box.hidden = !shown.length;
   const wait = paused ? `<p class="neg small">Paused: ${esc(paused)}. Retries ${new Date(resume_at * 1000).toLocaleTimeString()}.</p>` : "";
-  const html = `<summary>AI queue (${open.length})</summary>${wait}${shown.map((j) => `<div class="small">${esc(j.label)}: ${esc(j.status)}
+  const html = `<summary>AI queue (${open.length})</summary>${wait}${shown.map((j) => `<div class="small">${esc(j.label)}: ${esc(j.status)}${j.status === "running" && j.steps?.length ? ` - ${esc(j.steps.at(-1))}` : ""}
     ${j.status === "failed" ? `<span class="neg">${esc(j.error)}</span>` : ""}${open.includes(j) ? ` <button data-cancel="${esc(j.id)}">Cancel</button>` : ""}</div>`).join("")}
     ${open.length ? '<button data-cancel="">Cancel all</button>' : ""}`;
   if (html !== last) box.innerHTML = last = html;

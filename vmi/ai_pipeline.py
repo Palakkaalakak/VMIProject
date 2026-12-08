@@ -18,7 +18,7 @@ import json
 import re
 import urllib.parse
 
-from vmi import ai_runtime, ai_tools
+from vmi import ai_queue, ai_runtime, ai_tools
 
 PAGE_TTL = 3 * 24 * 3600
 PASSAGE_CHARS = 1800
@@ -293,7 +293,9 @@ def research(ticker: str, name: str, chat, on_tool=None, figures: str | None = N
     if on_tool:
         on_tool("app_analysis", {"ticker": ticker})
     core = [(q.format(name=name), w.format(name=name)) for q, w in CORE]
+    say = ai_queue.reporter()
     if plan:
+        say("Planning the research questions")
         planned = [q for q in _json_list(chat([{"role": "user", "content": PLAN_PROMPT.format(name=name, ticker=ticker, figures=figures[:6000 if deep else 3500])}], 380))
                    if 15 < len(q) < 160][:max(0, questions - 2)]
         items = [core[0], core[3]] + [(q, None) for q in planned]          # competitors and threats are always covered
@@ -303,12 +305,16 @@ def research(ticker: str, name: str, chat, on_tool=None, figures: str | None = N
     qs = items[:questions]
     with cf.ThreadPoolExecutor(WORKERS) as ex:
         sec_future = ex.submit(sec_annual_report, ticker, True) if deep else ex.submit(sec_annual_report, ticker)
-        found = list(ex.map(lambda qw: f"Q: {qw[0]}\n" + answer(qw[0], name, ticker, chat, on_tool, pages, qw[1], deep), qs))
+        found = []
+        for text in ex.map(lambda qw: f"Q: {qw[0]}\n" + answer(qw[0], name, ticker, chat, on_tool, pages, qw[1], deep), qs):
+            found.append(text)
+            say(f"Answered research question {len(found)} of {len(qs)}")
         annual = sec_future.result()
     notes = "\n\n".join(found)
     asked = {_key(q) for q, _ in qs}
     cited = set(re.findall(r"https?://[^\s\]]+", notes))
     while True:                                    # follow-up rounds until nothing new is asked or learned
+        say("Looking for gaps in the research")
         reply = chat([{"role": "user", "content": REFLECT_PROMPT.format(name=name, ticker=ticker,
                                                                         notes=ai_runtime.squeeze(notes, 30000 if deep else 9000))}], 200)
         gaps = [q for q in _json_list(reply) if _key(q) not in asked][:followups or 2]

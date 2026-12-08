@@ -15,7 +15,7 @@ from __future__ import annotations
 import datetime
 import re
 
-from vmi import ai_runtime, ai_tools
+from vmi import ai_queue, ai_runtime, ai_tools
 
 MAX_ROUNDS = 50
 ORDER = {"NONE": 0, "NARROW": 1, "WIDE": 2}
@@ -371,10 +371,12 @@ def opinion(ticker: str, name: str, evidence: str = "", base_url: str | None = N
     """Research -> verdict -> self-review (always); the checker only when run_checker (the user asks for it).
     `level` is "quick" (default), "standard" or "deep": larger prompts, more research, slower."""
     level = level if level in LEVELS else DEFAULT_LEVEL
-    notes = research(ticker, name, base_url=base_url, on_tool=on_tool, level=level)
+    notes = research(ticker, name, base_url=base_url, on_tool=on_tool or ai_queue.tool_reporter(), level=level)
+    ai_queue.note("Writing the moat verdict")
     v = verdict(ticker, name, notes, evidence, base_url=base_url, level=level)
     if not _grade(v, "MOAT VERDICT"):                  # forgot the grade line: ask once more
         v = verdict(ticker, name, notes + "\n\nREMEMBER: end with the line MOAT VERDICT: WIDE|NARROW|NONE — n/10", evidence, base_url=base_url, level=level)
+    ai_queue.note("Checking the verdict")
     rv = review(v, notes, base_url=base_url, level=level)
     g1, g2 = _grade(v, "MOAT VERDICT"), _grade(rv, "MOAT VERDICT")
     # owner rule: the lower of the two wins; no readable grade at all counts as NONE (an opinion without a grade is not a moat)
@@ -389,6 +391,7 @@ def run_check(result: dict, ticker: str, evidence: str = "", base_url: str | Non
     """Optional independent checker on a finished opinion. Run only when the user asks; its grade replaces the opinion's grade
     (it may raise or lower it), because it judged every claim against the sources."""
     figures = evidence or ai_tools.app_analysis(ticker)
+    ai_queue.note("Checking every claim against its source")
     c = check(final_text(result), result["notes"], figures, base_url=base_url, level=level or result.get("level"))
     g = _grade(c, "CHECKER VERDICT")
     base = result.get("final")

@@ -304,6 +304,8 @@ def ensure_running(wait: float = 120.0) -> str:
         why = _danger(limits)
         if why:
             raise SafetyBlocked(f"Cannot start the built-in AI: {why}. Retry as soon as readings recover.")
+        from vmi import ai_queue
+        ai_queue.note("Loading the AI model (can take a minute or two)")
         kill_stale()
         first = gpu_layers()
         # start-up that dies (not enough GPU memory) is retried with fewer layers on the GPU; the rest then runs from normal RAM

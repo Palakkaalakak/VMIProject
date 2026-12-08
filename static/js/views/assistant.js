@@ -46,7 +46,7 @@ export function mountAssistant(root, { portfolioId, context, suggestions = () =>
       </div>
       <p data-public class="small muted" hidden>Search providers receive model-written queries. The model is instructed to keep private details out of searches. Leave this off for no public web searches.</p>
     </form>
-    <p data-reply-status class="small" aria-live="polite"></p>`;
+    <p data-reply-status class="small" aria-live="polite" style="white-space:pre-line"></p>`;
   const el = (key) => $(`[data-${key}]`, root);
   const form = $("form", root), input = form.elements.question, chatLog = $("#ph-conversation", root);
   const choose = el("library");
@@ -94,7 +94,7 @@ export function mountAssistant(root, { portfolioId, context, suggestions = () =>
     el("open").disabled ||= !choose.value;
     el("remove").hidden = !state.saved;
     el("ask").textContent = state.turns.length ? "Send follow-up" : "Ask";
-    el("reply-status").textContent = state.pending ? (state.pending.deep ? "Researching and comparing evidence…" : "Asking the local model…") : state.message;
+    el("reply-status").textContent = state.pending ? state.pending.progress || "Sending your question…" : state.message;
     suggest();
   }
   function updateLibrary() {
@@ -172,7 +172,8 @@ export function mountAssistant(root, { portfolioId, context, suggestions = () =>
         conversation: state.turns.map(({ question, answer }) => ({ question, answer })) };
       f.start_scans.checked = false;
       if (context) body.context = JSON.stringify(context(question));
-      const reply = await (portfolioId ? api.portfolioAsk(portfolioId, body) : api.askAi(body));
+      const progress = (text) => { if (state.pending) { state.pending.progress = text; state.tick?.(); } };
+      const reply = await (portfolioId ? api.portfolioAsk(portfolioId, body, progress) : api.askAi(body, progress));
       state.turns.push({ question, answer: reply.answer, model: reply.model, research: reply.public_research, lookups: reply.app_lookups });
       state.dirty = true; state.message = "Unsaved messages. Use Save to GitHub to keep this chat.";
     } catch (error) {
@@ -181,6 +182,7 @@ export function mountAssistant(root, { portfolioId, context, suggestions = () =>
     } finally { state.pending = null; state.redraw?.(); }
   };
   state.redraw = renderChat;
+  state.tick = () => { el("reply-status").textContent = state.pending?.progress || ""; };
   renderChat(); refresh();
   return { suggest, destroy() { alive = false; if (state.redraw === renderChat) delete state.redraw; } };
 }

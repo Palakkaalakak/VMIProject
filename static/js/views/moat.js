@@ -119,7 +119,11 @@ export async function render(root, params) {
       $("#moat-ai-out", root).textContent = `Researching and thinking (${a.model}) … quick takes a few minutes, deep longer`;
       $("#moat-ai-check-out", root).textContent = "";
       try {
-        show(await api.aiOpinion(sym, $("#moat-ai-level", root).value, $("#moat-ai-chk", root).checked));
+        const out = $("#moat-ai-out", root);
+        out.style.whiteSpace = "pre-line";
+        const res = await api.aiOpinion(sym, $("#moat-ai-level", root).value, $("#moat-ai-chk", root).checked, (t) => { out.textContent = t; });
+        out.style.whiteSpace = "";
+        show(res);
       } catch (err) { $("#moat-ai-out", root).innerHTML = `<span class="neg">${esc(err.message)}</span>`; }
     }));
     const br = (t) => esc(t || "").replaceAll("\n", "<br>");
@@ -134,7 +138,10 @@ export async function render(root, params) {
     $("#moat-ai-check", root).addEventListener("click", (e) => run(e.target, async () => {
       $("#moat-ai-check-out", root).textContent = "Checking every claim against its source … about a minute";
       try {
-        const c = await api.aiCheck(sym);
+        const out = $("#moat-ai-check-out", root);
+        out.style.whiteSpace = "pre-line";
+        const c = await api.aiCheck(sym, (t) => { out.textContent = t; });
+        out.style.whiteSpace = "";
         $("#moat-ai-check-out", root).innerHTML = `<p><b>After the checker: ${esc(c.grade || "?")}</b> (the checker judged every claim against its sources; it can raise or lower the AI grade)</p><p>${esc(c.check).replaceAll("\n", "<br>")}</p>`;
       } catch (err) { $("#moat-ai-check-out", root).innerHTML = `<span class="neg">${esc(err.message)}</span>`; }
     }));
