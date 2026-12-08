@@ -12,12 +12,12 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import select
 
-from vmi import ai_workflows, store
+from vmi import ai_calc, ai_workflows, store
 from vmi.api.jsonsafe import clean
 from vmi.data.market_hours import ET
 
 SECTIONS = (
-    "portfolios", "holdings", "trades", "audit", "snapshot", "performance", "review", "plans",
+    "portfolios", "holdings", "trades", "audit", "snapshot", "performance", "compare", "review", "plans",
     "watchlists", "alerts", "touches", "scanner", "option_book", "option_chain", "analysis",
     "fundamentals", "quote", "prices", "judgements", "rules", "composition", "deposits", "daily_marks",
     "history", "saved_scans", "scan_status", "run_scanner", "course", *ai_workflows.SECTIONS,
@@ -86,7 +86,8 @@ def assistant_tools(pid: int | None, *, app_data: bool, web_research: bool, deep
             tools.append(tool)
     if web_research:
         tools.extend([WEB_SEARCH, READ_BENCHMARK_SOURCE] if deep else [WEB_SEARCH])
-    app_run, app_lookups = runner(pid, enabled=app_data, max_calls=24 if deep else 8, start_scans=start_scans)
+    tools.append(ai_calc.TOOL)
+    app_run, app_lookups = runner(pid, enabled=app_data, max_calls=200, start_scans=start_scans)
     searches: list[dict] = []
     seen: set[str] = set()
     read_sources: set[tuple] = set()
@@ -97,6 +98,8 @@ def assistant_tools(pid: int | None, *, app_data: bool, web_research: bool, deep
         activity["public_research"] = searches
 
     def run(name: str, args) -> str:
+        if name == "calculator":
+            return ai_calc.run(args)
         if name not in {"web_search", "read_benchmark_source"}:
             return app_run(name, args)
         if not web_research:
@@ -122,8 +125,8 @@ def assistant_tools(pid: int | None, *, app_data: bool, web_research: bool, deep
             except ValueError:
                 return "Invalid benchmark URL."
             key = (url, offset)
-            if key in read_sources or len(read_sources) >= 5:
-                return "Source was already read or source-reading budget exhausted."
+            if key in read_sources:
+                return "Source was already read."
             read_sources.add(key)
             from vmi.ai_tools import read_page
 
@@ -145,8 +148,6 @@ def assistant_tools(pid: int | None, *, app_data: bool, web_research: bool, deep
         key = query.casefold()
         if key in seen:
             return "Search already run; use the previous result."
-        if len(seen) >= (9 if deep else 3):
-            return "Search budget exhausted. Answer from available evidence."
         seen.add(key)
         from vmi.ai_tools import web_search
 
@@ -369,6 +370,14 @@ def read(default_pid: int | None, args: dict, *, analyse=_analysis, cache=None):
         result = journal.snapshot(pid, at)
         result["positions"] = _page([p for p in result["positions"] if not symbol or p["symbol"] == symbol], offset)
         return result
+    if section == "compare":
+        from datetime import date as day
+        from vmi import ai_metrics
+
+        when = {k: day.fromisoformat(args[k]) if args.get(k) else None for k in ("start", "end")}
+        tickers = _symbols(args["symbols"], 8) if args.get("symbols") else []
+        return ai_metrics.compare(default_pid if args.get("portfolio_id") is None else args["portfolio_id"],
+                                  when["start"], when["end"], tuple(tickers))
     if section in {"performance", "history"}:
         end = end or datetime.now(ET).date()
         if start and (end - start).days > 3660:

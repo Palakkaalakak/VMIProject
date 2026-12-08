@@ -199,30 +199,43 @@ def assistant_chat(backend: str, messages: list[dict], tools: list[dict], run_to
             original = [original[0], *recent[split:], {**current, "content": "Earlier conversation notes (context, not verified facts):\n" + recap + "\n\n" + current["content"]}]
 
         history = list(original)
-        rounds = (8 if deep else 4) if tools else 0
+        rounds = 60 if tools else 0                 # only a backstop; the loop ends when a round learns nothing new
         report_tokens = 4800 if deep else 3200
+        known: set[str] = set()
+        stalled = False
         for turn in range(rounds + 1):
-            exposed = tools if turn < rounds else []
+            exposed = tools if turn < rounds and not stalled else []
             msg = post(history, exposed, report_tokens)
             calls = (msg.get("tool_calls") or [])[:8] if exposed else []
             if not calls:
                 break
             history.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
+            fresh = False
             for call in calls:
                 fn = call.get("function", {})
                 name = fn.get("name", "")
-                result = {"role": "tool", "content": run_tool(name, fn.get("arguments", {}))[:4000]}
+                output = run_tool(name, fn.get("arguments", {}))[:4000]
+                fresh = fresh or output not in known
+                known.add(output)
+                result = {"role": "tool", "content": output}
                 if backend == "builtin":
                     result["tool_call_id"] = call.get("id", "")
                 else:
                     result["tool_name"] = name
                 history.append(result)
+            stalled = not fresh
             # Preserve the tool-call protocol but share the context across evidence records.
             evidence = [m for m in history if m["role"] == "tool"]
             allowance = max(320, min(4000, (36500 - sum(len(m["content"]) for m in original)) // len(evidence)))
             for record in evidence:
                 if len(record["content"]) > allowance:
                     record["content"] = record["content"][:allowance] + " [excerpt shortened]"
+            spare = sum(len(m["content"]) for m in original) + sum(len(m["content"]) for m in evidence) - 36500
+            for record in evidence[:-len(calls)]:          # many rounds: the oldest records give way
+                if spare <= 0:
+                    break
+                spare -= len(record["content"]) - 30
+                record["content"] = "[older result dropped for space]"
 
         first = content(msg)
         chunks = [first] if first else []

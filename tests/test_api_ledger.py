@@ -187,7 +187,7 @@ def test_portfolio_quick_ai_uses_one_bounded_call_and_no_price_fetch(client, mon
     assert res.json() == {"answer": "**Cash** fell while the value of positions increased.", "model": "mock-local"}
     assert len(calls) == 1
     backend, messages, tools, deep = calls[0]
-    assert backend == "builtin" and tools == [] and not deep
+    assert backend == "builtin" and [t["function"]["name"] for t in tools] == ["calculator"] and not deep
     assert "Why did cash go down?" in messages[1]["content"] and '"cash": 500' in messages[1]["content"]
     assert client.post(path, json={**body, "context": "[1]"}).status_code == 400
     assert client.post(path, json={**body, "question": "x" * 10001}).status_code == 200
@@ -339,9 +339,9 @@ def test_portfolio_assistant_model_chooses_tools(client, monkeypatch, app_data, 
         assert base == "mock-local"
         assert "Private portfolio" in body["messages"][1]["content"]
         names = {tool["function"]["name"] for tool in body.get("tools", [])}
-        assert names == ({"read_app_data"} if app_data else set()) | ({"web_search"} if web else set())
+        assert names == ({"read_app_data"} if app_data else set()) | ({"web_search"} if web else set()) | {"calculator"}
         turns.append(names)
-        if len(turns) == 1 and names:
+        if len(turns) == 1 and (app_data or web):
             calls = []
             if app_data:
                 calls += [tool_call("read_app_data", {"section": "portfolios"}, "app")]
@@ -386,8 +386,8 @@ def test_portfolio_assistant_tool_dispatch_is_bounded(temp_db, monkeypatch):
     assert "already run" in web_only("web_search", {"query": "spy"})
     for query in ("S&P 500", "NASDAQ"):
         assert web_only("web_search", {"query": query}) == f"Result for {query}"
-    assert "exhausted" in web_only("web_search", {"query": "VTI"})
-    assert len(activity["public_research"]) == 3
+    assert web_only("web_search", {"query": "VTI"}) == "Result for VTI"          # no fixed search budget
+    assert len(activity["public_research"]) == 4
     for section in ("trades", "alerts", "touches", "watchlists", "portfolios"):
         assert '"rows":[]' in app_only("read_app_data", {"section": section})
     assert "Already" in app_only("read_app_data", {"section": "portfolios"})
@@ -418,7 +418,7 @@ def test_portfolio_follow_up_preserves_dialogue_and_current_context(client, monk
 
     def chat(backend, messages, tools, run_tool, *, deep):
         turns.append(messages)
-        assert tools == []  # prior turns do not grant new tool permissions
+        assert tools == [__import__("vmi.ai_calc").ai_calc.TOOL]  # prior turns do not grant new tool permissions
         return "AAA mattered most." if len(turns) == 1 else "AAA contributed $295."
 
     monkeypatch.setattr(ai_helper, "assistant_chat", chat)

@@ -18,11 +18,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from vmi import ai_calc
+
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
 MAX_BYTES = 600_000
 PAGE_CHARS = 6000
 
 TOOLS = [
+    ai_calc.TOOL,
     {"type": "function", "function": {
         "name": "web_search",
         "description": "Search the web. Use it to find WHY a margin, ROIC or growth figure moved (acquisition, one-off charge, new competitor, "
@@ -255,6 +258,8 @@ def make_runner():
 
 def run(name: str, args: dict) -> str:
     try:
+        if name == "calculator":
+            return ai_calc.run(args)
         if name == "web_search":
             return web_search(str(args.get("query", ""))[:200])
         if name == "read_page":
