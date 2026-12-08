@@ -16,6 +16,17 @@ async function request(method, path, body) {
   return data;
 }
 
+// AI runs go through the server queue: they carry on if this tab moves away, and the result is kept.
+async function queued(kind, symbol, params = {}, portfolio_id) {
+  const { id } = await request("POST", "/api/ai/queue", { kind, symbol, params, portfolio_id });
+  for (;;) {
+    await new Promise((done) => setTimeout(done, 2000));
+    const job = await request("GET", `/api/ai/queue/${id}`);
+    if (job.status === "done") return job.result;
+    if (job.status === "failed" || job.status === "cancelled") throw new Error(job.error);
+  }
+}
+
 const qs = (params = {}) => {
   const p = Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== "");
   return p.length ? "?" + new URLSearchParams(p).toString() : "";
@@ -73,11 +84,18 @@ export const api = {
   aiStatus: () => request("GET", "/api/ai/status"),
   aiSettings: () => request("GET", "/api/ai/settings"),
   saveAiSettings: (settings) => request("PUT", "/api/ai/settings", settings),
-  aiExplain: (s, level, fresh, mode = {}) => request("POST", `/api/analysis/${s}/ai-explain${qs({ level, fresh, ...mode })}`),
+  aiExplain: (s, level, fresh, mode = {}) => queued("overview", s, { level, fresh, ...mode }),
+  aiQueue: () => request("GET", "/api/ai/queue"),
+  aiJob: (id) => request("GET", `/api/ai/queue/${id}`),
+  aiCancel: (job_id) => request("DELETE", `/api/ai/queue${qs({ job_id })}`),
   aiDownload: () => request("POST", "/api/ai/download"),
   aiRemove: () => request("DELETE", "/api/ai/model"),
-  aiOpinion: (s, level = "quick", checker = false) => request("POST", `/api/analysis/${s}/ai-opinion?level=${level}&checker=${checker}`),
-  aiCheck: (s) => request("POST", `/api/analysis/${s}/ai-check`),
+  aiOpinion: (s, level = "quick", checker = false) => queued("moat", s, { level, checker }),
+  aiCheck: (s) => queued("check", s),
+  aiSaved: async (kind, label) => {
+    const job = (await request("GET", "/api/ai/queue")).jobs.filter((j) => j.kind === kind && j.label === label && j.status === "done").pop();
+    return job ? (await request("GET", `/api/ai/queue/${job.id}`)).result : null;
+  },
   touches: () => request("GET", "/api/touches"),
   touchPrompts: (portfolio_id) => request("GET", `/api/touches/prompts${qs({ portfolio_id })}`),
   touchAnswer: (id, waiting, portfolio_id) => request("POST", `/api/touches/${id}/answer${qs({ portfolio_id })}`, { waiting }),
@@ -139,14 +157,14 @@ export const api = {
   portfolioHistory: (id, params) => request("GET", `/api/portfolios/${id}/history${qs(params)}`),
   portfolioPerformance: (id, params) => request("GET", `/api/portfolios/${id}/history/performance${qs(params)}`),
   portfolioReportUrl: (id, params) => `/api/portfolios/${id}/history/report${qs(params)}`,
-  askAi: (body) => request("POST", "/api/ai/ask", body),
+  askAi: (body) => queued("ask", "", body),
   aiChats: () => request("GET", "/api/ai/chats"),
   aiChat: (id) => request("GET", `/api/ai/chats/${encodeURIComponent(id)}`),
   saveAiChat: (chat, body, portfolio_id) => chat
     ? request("PUT", `/api/ai/chats/${encodeURIComponent(chat.id)}`, { ...body, revision: chat.revision })
     : request("POST", `/api/ai/chats${qs({ portfolio_id })}`, body),
   deleteAiChat: (chat) => request("DELETE", `/api/ai/chats/${encodeURIComponent(chat.id)}${qs({ revision: chat.revision })}`),
-  portfolioAsk: (id, body) => request("POST", `/api/portfolios/${id}/history/ask`, body),
+  portfolioAsk: (id, body) => queued("ask", "", body, id),
   portfolioSnapshot: (id, at) => request("GET", `/api/portfolios/${id}/history/as-of${qs({ at })}`),
   portfolioHistoryCsv: (id, params) => request("GET", `/api/portfolios/${id}/history/csv${qs(params)}`),
   recordMarks: (id) => request("POST", `/api/portfolios/${id}/marks`),

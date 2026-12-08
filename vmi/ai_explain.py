@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from vmi import ai_pipeline as research
-from vmi import ai_runtime
+from vmi import ai_runtime, ai_tools
 from vmi.ai_helper import plain
 from vmi.ai_settings import OverviewDepth
 from vmi.analysis.moat_evidence import margin_history
@@ -282,21 +282,25 @@ def _causes(f: Fundamentals, name: str, ticker: str, chat, reports: list[dict]) 
                 sources.append((filing["url"], f"{filing['form']} for fiscal {year}, management discussion", text))
         words = " ".join(dict.fromkeys(c.split(":")[0].lower() for c in changes))
         query = f"{name} {year} full year results {words} due to"       # the year of the change, never today's
-        pages = 0
-        for title, url, _ in research.search(query, name, ticker)[:6]:
-            if pages >= 3:
-                break
-            text = research.page_text(url)
-            if len(text) > 300 and year in text + title and "/knowledge/company/" not in url:
-                sources.append((url, title, research.passages(text, query, name, 3000)))
-                pages += 1
+        queue = list(research.search(query, name, ticker))
         lines: list[str] = []
-        if sources:
-            prompt = CAUSE_PROMPT.format(name=name, ticker=ticker, end=end, changes="\n".join(changes), sources="{sources}")
-            body = "\n\n".join(f"[{url}] {title}\n{text}" for url, title, text in sources)
-            body = ai_runtime.squeeze(body, ai_runtime.room(1800, len(prompt)))
-            reply = plain(chat([{"role": "user", "content": prompt.replace("{sources}", body)}], 1800))
-            lines = sourced_lines(reply, {url for url, _, _ in sources})
+        while True:                                # more pages for as long as no sourced cause was found
+            pages = 0
+            while queue and pages < 3:
+                title, url, _ = queue.pop(0)
+                text = research.page_text(url)
+                if len(text) > 300 and year in text + title and "/knowledge/company/" not in url:
+                    sources.append((url, title, research.passages(text, query, name, 3000)))
+                    pages += 1
+            if sources:
+                prompt = CAUSE_PROMPT.format(name=name, ticker=ticker, end=end, changes="\n".join(changes), sources="{sources}")
+                body = "\n\n".join(f"[{url}] {title}\n{text}" for url, title, text in sources)
+                body = ai_runtime.squeeze(body, ai_runtime.room(1800, len(prompt)))
+                reply = plain(chat([{"role": "user", "content": prompt.replace("{sources}", body)}], 1800))
+                lines = sourced_lines(reply, {url for url, _, _ in sources})
+            if lines or not queue:
+                break
+            sources = []
         blocks.append(f"Fiscal year ending {end}\nWhat changed: " + "; ".join(changes) + ".\n" + ("\n".join(lines) or NO_CAUSE))
     return blocks
 
@@ -370,6 +374,8 @@ def explain(f: Fundamentals, chat: Callable[[list[dict], int], str], *, level: O
         text = "\n\n".join(causes)
         at = next((i + 1 for i, s in enumerate(sections) if s["key"] == "profits"), len(sections))
         sections.insert(at, {"key": "causes", "title": "Why the numbers changed", "text": text, "links": _links(text)})
+    if ai_tools.SEARCH_WARNING:
+        sections.append({"key": "search", "title": "Search note", "text": ai_tools.SEARCH_WARNING, "links": []})
     result = {"ticker": ticker, "name": name, "level": level, "generated": datetime.datetime.now().isoformat(timespec="minutes"),
               "sections": sections, "cached": False}
     if cache is not None:

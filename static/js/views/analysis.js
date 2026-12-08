@@ -308,6 +308,7 @@ async function bindOverview(card, report) {
     status.textContent = "Uses public sources. Deeper runs take longer; check the cited evidence.";
     $("#ex-cache", card).hidden = !settings.cache_overviews;
     go.disabled = false;
+    api.aiSaved("overview", `${report.ticker} company overview`).then((res) => { if (res && !output.textContent) showOverview(output, res); }).catch(() => {});
     go.onclick = () => run(go, async () => {
       output.textContent = "Researching and writing the overview …";
       try { showOverview(output, await api.aiExplain(report.ticker, level.value, $("#ex-fresh", card).checked, report.mode)); }

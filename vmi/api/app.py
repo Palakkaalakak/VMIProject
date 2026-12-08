@@ -399,6 +399,56 @@ def ai_explain(symbol: str, level: ai_settings.OverviewDepth | None = None, fres
         raise HTTPException(503, f"The AI overview did not finish ({exc}).") from exc
 
 
+class AIJob(BaseModel):
+    kind: Literal["moat", "check", "overview", "ask"]
+    symbol: str = ""
+    params: dict = {}
+    portfolio_id: int | None = None
+
+
+@sysr.post("/ai/queue", status_code=201)
+def ai_queue_add(job: AIJob):
+    """Queue an AI run; it runs in the background, one at a time."""
+    from vmi import ai_queue
+    p, symbol = job.params, job.symbol.upper()
+    if job.kind == "ask":
+        body = PortfolioQuestion.model_validate(p)
+        label, call = f"Question: {body.question[:60]}", lambda: _ask_assistant(job.portfolio_id, body)
+    elif not symbol:
+        raise HTTPException(422, "A ticker is required.")
+    elif job.kind == "moat":
+        label = f"{symbol} moat opinion"
+        call = lambda: ai_opinion(symbol, str(p.get("level") or "quick"), bool(p.get("checker")))
+    elif job.kind == "check":
+        label, call = f"{symbol} claim check", lambda: ai_check(symbol)
+    else:
+        label = f"{symbol} company overview"
+        call = lambda: ai_explain(symbol, p.get("level"), bool(p.get("fresh")), bool(p.get("ten_year_only")), p.get("normalise"))
+    return ai_queue.submit(job.kind, label, call)
+
+
+@sysr.get("/ai/queue")
+def ai_queue_list():
+    from vmi import ai_queue
+    return ai_queue.listing()
+
+
+@sysr.get("/ai/queue/{job_id}")
+def ai_queue_get(job_id: str):
+    from vmi import ai_queue
+    job = ai_queue.get(job_id)
+    if not job:
+        raise HTTPException(404, "No such AI run.")
+    return job
+
+
+@sysr.delete("/ai/queue")
+def ai_queue_cancel(job_id: str | None = None):
+    from vmi import ai_queue
+    ai_queue.cancel(job_id)
+    return ai_queue.listing()
+
+
 _AI_LAST: dict = {}      # last research opinion per ticker (this session only), so the optional checker can verify it
 
 

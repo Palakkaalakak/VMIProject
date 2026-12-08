@@ -118,16 +118,19 @@ export async function render(root, params) {
     $("#moat-ai-go", root).addEventListener("click", (e) => run(e.target, async () => {
       $("#moat-ai-out", root).textContent = `Researching and thinking (${a.model}) … quick takes a few minutes, deep longer`;
       $("#moat-ai-check-out", root).textContent = "";
-      const br = (t) => esc(t || "").replaceAll("\n", "<br>");
       try {
-        const res = await api.aiOpinion(sym, $("#moat-ai-level", root).value, $("#moat-ai-chk", root).checked);
+        show(await api.aiOpinion(sym, $("#moat-ai-level", root).value, $("#moat-ai-chk", root).checked));
+      } catch (err) { $("#moat-ai-out", root).innerHTML = `<span class="neg">${esc(err.message)}</span>`; }
+    }));
+    const br = (t) => esc(t || "").replaceAll("\n", "<br>");
+    function show(res) {
         $("#moat-ai-out", root).innerHTML = (res.grade ? `<p><b>AI grade: ${esc(res.grade)}</b>${res.checker_grade ? ` (after the checker, which said ${esc(res.checker_grade)})` : ""} <span class="muted">[${esc(res.level || "quick")}]</span>${res.first_grade && res.first_grade !== res.grade ? ` (first draft said ${esc(res.first_grade)}; its own review lowered it)` : ""}</p>` : "")
           + `<p>${br(res.opinion)}</p>`
           + (res.notes ? `<details><summary>Research notes with sources</summary><p>${br(res.notes)}</p></details>` : "")
           + `<p class="muted">AI opinion from ${esc(res.model)}</p>`;
         $("#moat-ai-check", root).hidden = !res.can_check || !!res.checker_grade;
-      } catch (err) { $("#moat-ai-out", root).innerHTML = `<span class="neg">${esc(err.message)}</span>`; }
-    }));
+    }
+    api.aiSaved("moat", `${sym} moat opinion`).then((res) => { if (res && !$("#moat-ai-out", root).textContent.trim()) show(res); }).catch(() => {});
     $("#moat-ai-check", root).addEventListener("click", (e) => run(e.target, async () => {
       $("#moat-ai-check-out", root).textContent = "Checking every claim against its source … about a minute";
       try {

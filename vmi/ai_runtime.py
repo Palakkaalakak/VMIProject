@@ -283,8 +283,9 @@ def _guard(proc: subprocess.Popen) -> None:
             if _server["proc"] is not proc or proc.poll() is not None:
                 return
             max_seconds = min(MAX_RUN_SECONDS, limits.max_run_minutes * 60)
+            from vmi import ai_queue                     # no lifetime cutoff while queued work is running
             why = (f"it reached the {max_seconds // 60}-minute safety limit"
-                   if time.time() - _server["started"] >= max_seconds else danger)
+                   if time.time() - _server["started"] >= max_seconds and not ai_queue.busy() else danger)
             if why:
                 _server["tripped"], _server["tripped_at"] = why, time.time()
                 stop()
@@ -405,6 +406,8 @@ def chat(prompt: str, timeout: float = 300.0) -> str:
 
 
 def _post_chat(base: str, body: dict, timeout: float) -> dict:
+    from vmi import ai_queue
+    ai_queue.check_cancel()
     req = urllib.request.Request(f"{base}/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         choice = json.loads(r.read())["choices"][0]

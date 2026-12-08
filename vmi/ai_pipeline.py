@@ -109,8 +109,12 @@ def search(query: str, name: str, ticker: str) -> list[tuple[str, str, str]]:
         for engine in engines:
             try:
                 res = ai_tools._relevant(query, engine(query))
-            except Exception:
+            except Exception as exc:
+                if engine is ai_tools._tavily:
+                    ai_tools.SEARCH_WARNING = f"Tavily search failed ({exc}); free search engines were used instead."
                 continue
+            if engine is ai_tools._tavily:
+                ai_tools.SEARCH_WARNING = ""
             if len(res) >= 2:
                 return [list(r) + [ai_tools.TAVILY_TEXT.get(r[1], "")] for r in res]
         return []
@@ -233,6 +237,10 @@ def _json_list(text: str) -> list[str]:
     return [re.sub(r"^\s*(?:[-*]|\d+[.)])\s*", "", ln).strip() for ln in (text or "").splitlines() if re.match(r"^\s*(?:[-*]|\d+[.)])\s", ln)]
 
 
+def _key(question: str) -> frozenset:
+    return frozenset(re.findall(r"[a-z0-9]+", question.lower()))
+
+
 def _search_query(question: str, name: str) -> str:
     q = re.sub(r"[?\"']", " ", question)
     q = re.sub(r"\b(what|which|who|how|does|did|is|are|has|have|the|and|or|of|in|its|any|over|next|years?|a|an|to|for|with|from|that|this)\b",
@@ -249,11 +257,25 @@ def answer(question: str, name: str, ticker: str, chat, on_tool=None, pages: int
     q = f"{search_words or _search_query(question, name)} {datetime.date.today().year}"
     if on_tool:
         on_tool("web_search", {"query": q})
-    results = search(q, name, ticker)
-    texts = []
-    for title, url, snippet in results[:pages + 2]:
-        if len(texts) >= pages:
+    queue = list(search(q, name, ticker))
+    reply = ""
+    while queue:                                   # next batch of unread pages for as long as the question stays open
+        texts = _read(queue, question, name, pages, deep, on_tool)
+        if not texts:
             break
+        prompt = DEEP_EXTRACT_PROMPT if deep else EXTRACT_PROMPT
+        reply = chat([{"role": "user", "content": prompt.format(question=question, name=name, passages="\n\n".join(texts))}],
+                     1100 if deep else 330).strip()
+        if not reply.startswith(("UNKNOWN", "- UNKNOWN")):
+            break
+    return reply or f"- UNKNOWN: no usable web pages found for: {question}"
+
+
+def _read(queue: list, question: str, name: str, pages: int, deep: bool, on_tool) -> list[str]:
+    """Take results off `queue` until `pages` of them gave text."""
+    texts = []
+    while queue and len(texts) < pages:
+        title, url, snippet = queue.pop(0)
         if on_tool:
             on_tool("read_page", {"url": url})
         t = page_text(url)
@@ -261,11 +283,7 @@ def answer(question: str, name: str, ticker: str, chat, on_tool=None, pages: int
             texts.append(f"[{url}] {title}\n" + passages(t, question, name, DEEP_PASSAGE_CHARS if deep else PASSAGE_CHARS))
         elif snippet:
             texts.append(f"[{url}] {title} (snippet only)\n{snippet}")
-    if not texts:
-        return f"- UNKNOWN: no usable web pages found for: {question}"
-    prompt = DEEP_EXTRACT_PROMPT if deep else EXTRACT_PROMPT
-    out = chat([{"role": "user", "content": prompt.format(question=question, name=name, passages="\n\n".join(texts))}], 1100 if deep else 330)
-    return out.strip()
+    return texts
 
 
 def research(ticker: str, name: str, chat, on_tool=None, figures: str | None = None, questions: int = 6, pages: int = PAGES_PER_QUESTION,
@@ -288,10 +306,23 @@ def research(ticker: str, name: str, chat, on_tool=None, figures: str | None = N
         found = list(ex.map(lambda qw: f"Q: {qw[0]}\n" + answer(qw[0], name, ticker, chat, on_tool, pages, qw[1], deep), qs))
         annual = sec_future.result()
     notes = "\n\n".join(found)
-    gaps = (_json_list(chat([{"role": "user", "content": REFLECT_PROMPT.format(name=name, ticker=ticker, notes=ai_runtime.squeeze(notes, 30000 if deep else 9000))}], 200))[:followups]
-            if followups else [])
-    if gaps:
+    asked = {_key(q) for q, _ in qs}
+    cited = set(re.findall(r"https?://[^\s\]]+", notes))
+    while True:                                    # follow-up rounds until nothing new is asked or learned
+        reply = chat([{"role": "user", "content": REFLECT_PROMPT.format(name=name, ticker=ticker,
+                                                                        notes=ai_runtime.squeeze(notes, 30000 if deep else 9000))}], 200)
+        gaps = [q for q in _json_list(reply) if _key(q) not in asked][:followups or 2]
+        if not gaps:
+            break
+        asked.update(map(_key, gaps))
         with cf.ThreadPoolExecutor(WORKERS) as ex:
-            notes += "\n\n" + "\n\n".join(ex.map(lambda q: f"Q (follow-up): {q}\n" + answer(q, name, ticker, chat, on_tool, pages, deep=deep), gaps))
+            more = "\n\n".join(ex.map(lambda q: f"Q (follow-up): {q}\n" + answer(q, name, ticker, chat, on_tool, pages, deep=deep), gaps))
+        notes += "\n\n" + more
+        new = set(re.findall(r"https?://[^\s\]]+", more)) - cited
+        if not new:
+            break
+        cited |= new
+    if ai_tools.SEARCH_WARNING:
+        notes += "\n\nNOTE: " + ai_tools.SEARCH_WARNING
     head = f"APP FIGURES [analysis page]:\n{figures[:5000 if deep else 2500]}"
     return "\n\n".join(p for p in (head, annual, notes) if p)

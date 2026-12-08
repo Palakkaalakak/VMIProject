@@ -96,6 +96,7 @@ _search_lock = threading.Lock()
 _last_search = [0.0]
 
 
+SEARCH_WARNING = ""          # why the preferred search engine is not being used
 TAVILY_TEXT: dict = {}       # url -> page text Tavily already returned (saves fetching pages that block scripts)
 
 
