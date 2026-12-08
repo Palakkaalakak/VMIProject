@@ -169,6 +169,7 @@ export const api = {
   expirations: (s) => request("GET", `/api/options/${s}/expirations`),
   watchlistOptionScan: (id, watchlist_id) => request("POST", `/api/options/watchlist-scan/${id}`, { watchlist_id }),
   watchlistOptionStatus: (id) => request("GET", `/api/options/watchlist-scan/${id}`),
+  watchlistOptionPresets: (id, presets) => request("PUT", `/api/options/watchlist-scan/${id}/presets`, { presets }),
   watchlistOptionAlerts: (id, enabled, watchlist_id) => request("PUT", `/api/options/watchlist-scan/${id}/alerts`, { enabled, watchlist_id }),
   optionReview: (s, portfolio_id, contract = {}) => request("GET", `/api/options/${encodeURIComponent(s)}/review${qs({ portfolio_id, ...contract })}`),
   chain: (s, expiry, width) => request("GET", `/api/options/${s}/chain${qs({ expiry, width })}`),

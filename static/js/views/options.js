@@ -224,6 +224,15 @@ function showOpportunities(box, result, pid, review) {
     skipped.map(([sym, reason]) => `<li>${esc(sym)}: ${esc(reason)}</li>`).join("")}</ul></details>`);
 }
 
+const PRESET_LABELS = {
+  dte_min: "Min days to expiry", dte_max: "Max days to expiry", max_spread: "Max bid/ask spread %",
+  put_below_min: "Put target min % below spot", put_below_max: "Put target max % below spot",
+  put_under_target: "Put strike max % under target", put_delta_max: "Put max delta", put_yield: "Put min yield % / 30 days",
+  call_above_min: "Call strike min % above spot", call_above_max: "Call strike search max % above spot",
+  call_delta_min: "Call min delta", call_delta_max: "Call max delta", call_yield: "Call min yield % / 30 days",
+  call_yield_index: "Index call min yield % / 30 days",
+};
+
 async function setupWatchlistScan(root, params) {
   const controls = $("[data-controls]", root), box = $("[data-results]", root);
   if (!state.portfolios.length) { controls.textContent = "Create a paper portfolio first."; return; }
@@ -234,8 +243,14 @@ async function setupWatchlistScan(root, params) {
     <button class="primary">Scan watchlist(s)</button>
     <button type="button" class="secondary" data-monitor>Save alert scope</button>
     <label><input type="checkbox" name="monitor" disabled> Monitor during US market hours</label>
-    <span data-monitor-status class="small muted" role="status"></span></form>`;
-  const form = $("form", controls);
+    <span data-monitor-status class="small muted" role="status"></span></form>
+    <details><summary>Screen presets · saved per portfolio</summary><form class="inline" data-presets>${
+      Object.entries(PRESET_LABELS).map(([key, label]) =>
+        `<label>${label} <input type="number" name="${key}" min="0" step="any" required></label>`).join("")}
+      <button class="secondary">Save presets</button>
+      <button type="button" class="secondary" data-reset>Reset to defaults</button></form></details>`;
+  const form = $("form", controls), presetForm = $("[data-presets]", controls);
+  const fillPresets = (values) => Object.entries(values).forEach(([k, v]) => { presetForm.elements.namedItem(k).value = v; });
   const [portfolio, watchlist, monitor] = ["portfolio", "watchlist", "monitor"].map((name) => form.elements.namedItem(name));
   const pid = () => Number(portfolio.value), wid = () => Number(watchlist.value) || null;
   const hint = $("[data-monitor-status]", form), alertButton = $("[data-monitor]", form);
@@ -259,6 +274,7 @@ async function setupWatchlistScan(root, params) {
     try {
       const job = await api.watchlistOptionStatus(selected);
       if (!alive(id)) return;
+      fillPresets(job.presets);
       monitor.checked = job.alerts_enabled;
       watchlist.value = job.alert_watchlist_id ?? "";
       hint.textContent = job.alerts_enabled && watchlist.selectedIndex === -1
@@ -268,6 +284,17 @@ async function setupWatchlistScan(root, params) {
     } catch (e) { if (alive(id)) box.textContent = e.message; }
   }
   portfolio.onchange = refresh;
+  const savePresets = (button, values) => run(button, async () => {
+    const selected = pid(), job = await api.watchlistOptionPresets(selected, values);
+    if (selected !== pid()) return;
+    fillPresets(job.presets);
+    toast("Screen presets saved. Scan again to apply them.");
+  });
+  presetForm.onsubmit = (e) => {
+    e.preventDefault();
+    savePresets(e.submitter, Object.fromEntries([...new FormData(presetForm)].map(([k, v]) => [k, Number(v)])));
+  };
+  $("[data-reset]", presetForm).onclick = (e) => savePresets(e.target, null);
   alertButton.onclick = (e) => run(e.target, async () => {
     if (watchlist.selectedIndex === -1 && monitor.checked) throw new Error("Select an alert scope first.");
     const selected = pid();

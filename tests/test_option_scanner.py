@@ -222,3 +222,21 @@ def test_scoped_chain_reuses_book_then_rejects_stale_fallback(monkeypatch):
     assert chain.option_quote("TEST", ex, 94, "P") is None
     display = chain._merge("TEST", ex, [], 100, (94, 94, "P"))[0]
     assert display["bid"] == 2.4 and display["stale"] and not display["signal_fresh"]
+
+
+def test_portfolio_screen_presets_save_widen_and_reset(temp_db):
+    from vmi.options import opportunities
+    from vmi.paper import engine
+
+    pid = engine.create_portfolio("screen presets", cash=100_000)["id"]
+    saved = opportunities.set_presets(pid, {"put_below_max": 20})["presets"]
+    assert saved["put_below_max"] == 20 and saved["dte_min"] == 30
+    row = {"right": "P", "strike": 80, "bid": 2.5, "ask": 2.6, "delta": -.2, "signal_fresh": True}
+    ctx = {"spot": 100, "targets": [82], "put_room": 50_000, "shares": 0, "index": False,
+           "call_floor": 101, "watchlists": []}
+    snapshot = {"dte": 37, "rows": [row]}
+    assert not opportunities.screen(snapshot, ctx, {"CSP"})
+    assert opportunities.screen(snapshot, {**ctx, "presets": saved}, {"CSP"})
+    with pytest.raises(ValueError):
+        opportunities.set_presets(pid, {"put_below_min": 30})
+    assert opportunities.set_presets(pid, None)["presets"] == opportunities.PRESETS

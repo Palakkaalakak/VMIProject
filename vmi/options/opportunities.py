@@ -24,6 +24,37 @@ _JOBS: dict = {}
 _POOL = WorkspaceExecutor(max_workers=2, thread_name_prefix="options-scan")
 _TICKERS = WorkspaceExecutor(max_workers=4, thread_name_prefix="options-ticker")
 _KIND = "option_opportunity"
+# Editable per portfolio (Portfolio.settings["option_screen"]). Percentages are whole percents.
+PRESETS = {"dte_min": 30, "dte_max": 45, "max_spread": 10,
+           "put_below_min": 5, "put_below_max": 10, "put_under_target": 3, "put_delta_max": 0.30, "put_yield": 2,
+           "call_above_min": 1, "call_above_max": 20, "call_delta_min": 0.35, "call_delta_max": 0.45,
+           "call_yield": 2, "call_yield_index": 1.5}
+
+
+def presets(cfg):
+    return {**PRESETS, **(cfg.get("option_screen") or {})}
+
+
+def set_presets(pid, values):
+    """Save this portfolio's screen thresholds; None restores the defaults."""
+    values = values or {}
+    if set(values) - set(PRESETS):
+        raise ValueError("Unknown scanner preset")
+    if any(not (isinstance(v, (int, float)) and math.isfinite(v) and v >= 0) for v in values.values()):
+        raise ValueError("Scanner presets must be numbers of zero or more")
+    p = {**PRESETS, **values}
+    if (p["dte_min"] > p["dte_max"] or p["put_below_min"] > p["put_below_max"]
+            or p["call_delta_min"] > p["call_delta_max"] or p["call_above_min"] > p["call_above_max"]):
+        raise ValueError("Each minimum must not exceed its maximum")
+    if p["put_below_max"] >= 100 or p["put_under_target"] >= 100 or max(p["put_delta_max"], p["call_delta_max"]) > 1:
+        raise ValueError("Put percentages must be under 100 and delta at most 1")
+    with autotrade._LOCK, store.session() as db:
+        row = db.get(store.Portfolio, pid)
+        if not row:
+            raise ValueError("Portfolio not found")
+        row.settings = {**(row.settings or {}), "option_screen": values}
+        db.commit()
+    return status(pid)
 
 
 def _positive(value):
@@ -33,27 +64,28 @@ def _positive(value):
 def screen(snapshot: dict, ctx: dict, kinds: set[str]) -> list[dict]:
     """Score actually quoted, standard contracts conservatively using the bid, not the mid."""
     spot, dte = ctx["spot"], snapshot["dte"]
-    picks = []
-    if not 30 <= dte <= 45 or not _positive(spot):
+    picks, p = [], ctx.get("presets", PRESETS)
+    if not p["dte_min"] <= dte <= p["dte_max"] or dte <= 0 or not _positive(spot):
         return picks
     for row in snapshot["rows"]:
         bid, ask, strike = (row.get(k) for k in ("bid", "ask", "strike"))
         if not row.get("signal_fresh") or not all(map(_positive, (bid, ask, strike))) or ask < bid:
             continue
-        if (ask - bid) / ((ask + bid) / 2) > 0.10:
+        if (ask - bid) / ((ask + bid) / 2) > p["max_spread"] / 100:
             continue
         delta, support = row.get("delta"), None
         if row["right"] == "P" and "CSP" in kinds:
-            support = next((b for b in ctx["targets"] if b * .97 <= strike <= b), None)
-            if support is None or not -0.30 <= (delta or 0) < 0 or not .87 * spot <= strike < spot:
+            support = next((b for b in ctx["targets"] if b * (1 - p["put_under_target"] / 100) <= strike <= b), None)
+            if support is None or not -p["put_delta_max"] <= (delta or 0) < 0 \
+                    or not (1 - (p["put_below_max"] + p["put_under_target"]) / 100) * spot <= strike < spot:
                 continue
             count = int(ctx["put_room"] // (100 * strike))
-            monthly, threshold, strategy = bid / strike * 30 / dte, .02, "CSP"
+            monthly, threshold, strategy = bid / strike * 30 / dte, p["put_yield"] / 100, "CSP"
         elif row["right"] == "C" and "CC" in kinds:
-            if strike < ctx["call_floor"] or not .35 <= (delta or 0) <= .45:
+            if strike < ctx["call_floor"] or not p["call_delta_min"] <= (delta or 0) <= p["call_delta_max"]:
                 continue
             count = int(ctx["shares"] // 100)
-            monthly, threshold, strategy = bid / spot * 30 / dte, .015 if ctx["index"] else .02, "CC"
+            monthly, threshold, strategy = bid / spot * 30 / dte, p["call_yield_index" if ctx["index"] else "call_yield"] / 100, "CC"
         else:
             continue
         if count > 0 and monthly >= threshold:
@@ -112,17 +144,20 @@ def _ticker(symbol, item, portfolio, cfg, contract=None):
     if not _positive(spot):
         return [], "No usable underlying price."
     iv = min(item["ivs"], default=None)
-    targets = sorted((b for b in item["levels"] if .90 * spot <= b <= .95 * spot and b <= (iv or math.inf)), reverse=True)
+    p = presets(cfg)
+    near, far = 1 - p["put_below_min"] / 100, 1 - p["put_below_max"] / 100
+    under = 1 - p["put_under_target"] / 100
+    targets = sorted((b for b in item["levels"] if far * spot <= b <= near * spot and b <= (iv or math.inf)), reverse=True)
     room = min(budget - stock.get("qty", 0) * spot, portfolio["free_cash"])
     kinds = set()
-    if targets and room >= min(targets) * .97 * 100:
+    if targets and room >= min(targets) * under * 100:
         kinds.add("CSP")
     if shares >= 100:
         kinds.add("CC")
     if contract:
         kinds &= {contract["strategy"]}
     if not kinds:
-        return [], "No target 5–10% below spot with enough cash and allocation, or no uncovered shares."
+        return [], f"No target {p['put_below_min']:g}–{p['put_below_max']:g}% below spot with enough cash and allocation, or no uncovered shares."
 
     index = symbol in _INDEX
     if not index:
@@ -143,18 +178,18 @@ def _ticker(symbol, item, portfolio, cfg, contract=None):
         kinds.discard("CSP")
     if spot < average or spot < close.tail(20).max() * .97:
         kinds.discard("CC")
-    floor = max(spot * 1.01, close.tail(20).max(), stock.get("avg_cost", 0), iv or 0)
+    floor = max(spot * (1 + p["call_above_min"] / 100), close.tail(20).max(), stock.get("avg_cost", 0), iv or 0)
     if not kinds:
         return [], "Price action does not meet the stock setup screen."
     ctx = {"spot": spot, "targets": targets, "put_room": room, "shares": shares,
-           "index": index, "call_floor": floor, "watchlists": item["watchlists"]}
+           "index": index, "call_floor": floor, "presets": p, "watchlists": item["watchlists"]}
     today = datetime.now(ET).date()
     exps = [contract["expiry"]] if contract else chain.expirations(symbol)
-    available = [e for e in exps if 30 <= (datetime.strptime(e, "%Y%m%d").date() - today).days <= 45]
+    available = [e for e in exps if p["dte_min"] <= (datetime.strptime(e, "%Y%m%d").date() - today).days <= p["dte_max"]]
     best = {}
-    for expiry in sorted(available, key=lambda e: abs((datetime.strptime(e, "%Y%m%d").date() - today).days - 37))[:3]:
+    for expiry in sorted(available, key=lambda e: abs((datetime.strptime(e, "%Y%m%d").date() - today).days - (p["dte_min"] + p["dte_max"]) // 2))[:3]:
         for kind in sorted(kinds):
-            low, high = ((min(targets) * .97, max(targets)) if kind == "CSP" else (floor, spot * 1.20))
+            low, high = ((min(targets) * under, max(targets)) if kind == "CSP" else (floor, spot * (1 + p["call_above_max"] / 100)))
             if contract:
                 low = high = contract["strike"]
             if low > high:
@@ -222,7 +257,8 @@ def status(pid):
     cfg = autotrade.settings(pid)
     with _LOCK:
         job = _JOBS.get((workspace.get(), pid), {"state": "idle"})
-        return {**job, "alerts_enabled": cfg["option_alerts"], "alert_watchlist_id": cfg["option_alert_watchlist_id"]}
+        return {**job, "alerts_enabled": cfg["option_alerts"], "alert_watchlist_id": cfg["option_alert_watchlist_id"],
+                "presets": presets(cfg)}
 
 
 def start(pid, wid, *, monitored=False):

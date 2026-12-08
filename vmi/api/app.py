@@ -1492,6 +1492,18 @@ def opt_watchlist_status(pid: int):
         raise HTTPException(404, str(exc)) from exc
 
 
+class WatchlistOptionPresets(BaseModel):
+    presets: dict[str, float] | None = None
+
+
+@orr.put("/watchlist-scan/{pid}/presets")
+def opt_watchlist_presets(pid: int, req: WatchlistOptionPresets):
+    try:
+        return opportunities.set_presets(pid, req.presets)
+    except ValueError as exc:
+        raise HTTPException(404 if "not found" in str(exc).lower() else 422, str(exc)) from exc
+
+
 @orr.put("/watchlist-scan/{pid}/alerts")
 def opt_watchlist_alerts(pid: int, req: WatchlistOptionAlerts):
     try:
