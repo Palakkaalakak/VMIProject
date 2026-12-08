@@ -33,6 +33,7 @@ export function toast(msg, kind = "info", ms = 4000) {
   el.textContent = msg;
   box.appendChild(el);
   setTimeout(() => el.remove(), ms);
+  return el;
 }
 
 // Wrap an async action: shows errors as toasts, disables the trigger button while running.

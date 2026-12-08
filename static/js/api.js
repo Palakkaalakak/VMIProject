@@ -121,6 +121,10 @@ export const api = {
   // alerts
   alerts: () => request("GET", "/api/alerts"),
   markSeen: (ids) => request("POST", "/api/alerts/seen", ids ?? null),
+  clearAlerts: async (ids) => {  // ids null = clear all
+    await request("POST", "/api/alerts/clear", ids ?? null);
+    window.dispatchEvent(new CustomEvent("alerts-cleared", { detail: ids }));
+  },
   checkAlerts: () => request("POST", "/api/alerts/check"),
   // ledger (admin edits), journal, review, automation, option book
   ledger: (id) => request("GET", `/api/portfolios/${id}/ledger`),

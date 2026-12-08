@@ -1451,6 +1451,13 @@ def alerts_seen(ids: list[int] | None = None):
     return {"ok": True}
 
 
+@alr.post("/clear")
+def alerts_clear(ids: list[int] | None = None):
+    from vmi.watchlist import service
+    service.clear(ids)
+    return {"ok": True}
+
+
 @alr.post("/check")
 def alerts_check():
     from vmi.watchlist import service

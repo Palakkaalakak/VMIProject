@@ -2,7 +2,7 @@
 // To add a view: create static/js/views/<name>.js exporting render(root, params) [and optional destroy()],
 // then add one entry to ROUTES and one <a data-view> in index.html.
 import { api } from "./api.js";
-import { $, $$, esc, optionAlertHref, toast } from "./ui.js";
+import { $, $$, esc, optionAlertHref, run, toast } from "./ui.js";
 import { refreshPortfolios } from "./state.js";
 import { loginForm, setupForm } from "./login.js";
 
@@ -95,7 +95,9 @@ function showOpportunity(a) {
   dialog.innerHTML = `<h2 id="opportunity-title">Options opportunity: ${esc(a.symbol)}</h2>
     <p>${esc(a.message)}</p><p class="muted">An alert only. No paper or live order was placed.</p>
     <div class="inline"><a class="button primary" href="${esc(optionAlertHref(a))}">Review in Options</a>
-    <button class="secondary" type="button">Dismiss</button></div>`;
+    <button class="secondary" type="button">Dismiss</button>
+    <button class="secondary" type="button" data-clear="one">Clear</button>
+    <button class="secondary" type="button" data-clear="all">Clear all</button></div>`;
   const finish = () => {
     acknowledged.add(a.id);
     dialog.close();
@@ -104,6 +106,8 @@ function showOpportunity(a) {
     api.markSeen([a.id]).catch(() => {});
   };
   $("button", dialog).onclick = finish;
+  dialog.dataset.alert = a.id;
+  for (const b of dialog.querySelectorAll("[data-clear]")) b.onclick = () => run(b, () => api.clearAlerts(b.dataset.clear === "all" ? null : [a.id]));
   $("a", dialog).onclick = (event) => {
     event.preventDefault();
     const href = optionAlertHref(a);
@@ -141,7 +145,14 @@ async function pollAlerts() {
 }
 
 function notify(a) {
-  toast(`🔔 ${a.symbol}: ${a.message}`, "ok", 10000);
+  const el = toast(`🔔 ${a.symbol}: ${a.message}`, "ok", 10000);
+  el.dataset.alert = a.id;
+  for (const [label, ids] of [["Clear", [a.id]], ["Clear all", null]]) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "secondary"; b.textContent = label;
+    b.onclick = () => run(b, () => api.clearAlerts(ids));
+    el.append(" ", b);
+  }
   if ("Notification" in window && Notification.permission === "granted") new Notification(`VMI: ${a.symbol}`, { body: a.message });
 }
 
@@ -151,6 +162,17 @@ $("#quick-search").addEventListener("submit", (e) => {
   if (s) { location.hash = `#/analysis/${s}`; $("#quick-symbol").value = ""; }
 });
 window.addEventListener("hashchange", navigate);
+window.addEventListener("alerts-cleared", ({ detail: ids }) => {
+  const hit = (el) => !ids || ids.includes(Number(el.dataset.alert));
+  document.querySelectorAll(".toast[data-alert]").forEach((el) => hit(el) && el.remove());
+  if (opportunityDialog && hit(opportunityDialog)) {
+    opportunityDialog.close();
+    opportunityDialog.remove();
+    opportunityDialog = null;
+  }
+  pollAlerts();
+  if (location.hash.startsWith("#/alerts")) navigate();
+});
 async function showLogin(message) {
   account = null;
   opportunityDialog?.remove();

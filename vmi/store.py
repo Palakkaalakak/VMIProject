@@ -239,6 +239,7 @@ class Alert(Base):
     price: Mapped[float | None] = mapped_column(Float, nullable=True)
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
     seen: Mapped[bool] = mapped_column(Boolean, default=False)
+    dismissed: Mapped[bool] = mapped_column(Boolean, default=False)  # cleared; row kept so de-dup still sees it
 
 
 class Override(Base):

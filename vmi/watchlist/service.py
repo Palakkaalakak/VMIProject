@@ -273,10 +273,19 @@ def check_all() -> list[dict]:
 
 def alerts(unseen_only: bool = False, limit: int = 100) -> list[dict]:
     with store.session() as s:
-        q = select(store.Alert).order_by(store.Alert.id.desc()).limit(limit)
+        q = select(store.Alert).where(store.Alert.dismissed.is_not(True)).order_by(store.Alert.id.desc()).limit(limit)
         if unseen_only:
-            q = select(store.Alert).where(store.Alert.seen.is_(False)).order_by(store.Alert.id.desc()).limit(limit)
+            q = q.where(store.Alert.seen.is_(False))
         return [store.to_dict(a) for a in s.scalars(q)]
+
+
+def clear(ids: list[int] | None = None) -> None:
+    """Dismiss alerts (all when ids is None)."""
+    with store.session() as s:
+        for a in s.scalars(select(store.Alert)):
+            if ids is None or a.id in ids:
+                a.seen = a.dismissed = True
+        s.commit()
 
 
 def mark_seen(ids: list[int] | None = None) -> None:
