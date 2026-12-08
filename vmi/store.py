@@ -9,16 +9,22 @@ from threading import RLock
 from vmi.workspaces import workspace
 
 import json
+import logging
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import (JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint,
-                        create_engine, select)
+                        create_engine, select, text)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 from vmi.config import get_settings
+
+
+log = logging.getLogger(__name__)
 
 
 def now() -> datetime:
@@ -263,6 +269,63 @@ class ScanRun(Base):
     results: Mapped[list] = mapped_column(JSON, default=list)
 
 
+# Every table with a portfolio_id; alerts keep it inside their JSON payload. SQLite reuses ids, so none may outlive its row.
+_PORTFOLIO_ID = {m.__tablename__: "portfolio_id" for m in (Position, Trade, CashDeposit, TradeAudit, OptionSnapshot,
+                                                           TranchePlan, DailyMark, PositionTag)}
+_PORTFOLIO_ID[Alert.__tablename__] = "json_extract(payload, '$.portfolio_id')"
+
+
+def purge_portfolio(s: Session, pid: int) -> None:
+    """Delete every row that belongs to one portfolio id (not the portfolio itself)."""
+    for table, col in _PORTFOLIO_ID.items():
+        s.execute(text(f"DELETE FROM {table} WHERE {col} = :pid"), {"pid": pid})
+
+
+def orphan_conditions() -> dict[str, str]:
+    """Per table, the rows left behind by a deleted portfolio: no owner, or recorded before the current owner existed.
+    Only record-creation times count (all UTC). Trade and deposit times can be back-dated, so they never prove it."""
+    born = "(SELECT {} FROM portfolios p WHERE p.id = {})"
+    made = {"tranche_plans": "created_at", "trade_audit": "ts", "option_snapshots": "ts", "alerts": "ts"}
+    out = {}
+    for table, col in _PORTFOLIO_ID.items():
+        owner = col if table == "alerts" else f"{table}.{col}"
+        cond = f"{owner} NOT IN (SELECT id FROM portfolios)"
+        if table in made:
+            cond += f" OR {table}.{made[table]} < " + born.format("p.created_at", owner)
+        elif table == "daily_marks":   # `day` is the New York date the mark was taken
+            cond += " OR daily_marks.day < " + born.format("date(p.created_at, '-5 hours')", owner)
+        out[table] = f"{owner} IS NOT NULL AND ({cond})"
+    return out
+
+
+def _repair_orphans(eng) -> None:
+    """Once per database (PRAGMA user_version): back it up, then drop rows inherited from deleted portfolios."""
+    path = eng.url.database
+    if not path or path == ":memory:":
+        return
+    with eng.connect() as conn:
+        # No portfolios at all: nothing can have inherited anything, and create_portfolio purges a reused id.
+        if (conn.exec_driver_sql("PRAGMA user_version").scalar()
+                or not conn.exec_driver_sql("SELECT count(*) FROM portfolios").scalar()):
+            return
+        conds = orphan_conditions()
+        counts = {t: n for t, c in conds.items()
+                  if (n := conn.exec_driver_sql(f"SELECT count(*) FROM {t} WHERE {c}").scalar())}
+        early = conn.exec_driver_sql("SELECT count(*) FROM trades t JOIN portfolios p ON p.id = t.portfolio_id "
+                                     "WHERE t.ts < p.created_at").scalar()
+    if counts:
+        backup = f"{path}.{now():%Y%m%d-%H%M%S}.bak"
+        with closing(sqlite3.connect(path)) as src, closing(sqlite3.connect(backup)) as dst:
+            src.backup(dst)
+        log.warning("portfolio repair of %s: removing %s (backup: %s)", path, counts, backup)
+    if early:
+        log.warning("portfolio repair of %s: kept %d trades dated before their portfolio (may be back-dated)", path, early)
+    with eng.begin() as conn:
+        for table in counts:
+            conn.exec_driver_sql(f"DELETE FROM {table} WHERE {conds[table]}")
+        conn.exec_driver_sql("PRAGMA user_version = 1")
+
+
 _engine = None
 _Session: sessionmaker | None = None
 
@@ -278,6 +341,7 @@ def _workspace_db(path):
                         connect_args={"check_same_thread": False, "timeout": 30})
     Base.metadata.create_all(eng)
     _add_missing_columns(eng)
+    _repair_orphans(eng)
     return eng, sessionmaker(eng, expire_on_commit=False)
 
 
@@ -295,13 +359,14 @@ def engine():
                                 connect_args={"check_same_thread": False, "timeout": 30})
         Base.metadata.create_all(_engine)
         _add_missing_columns(_engine)
+        _repair_orphans(_engine)
         _Session = sessionmaker(_engine, expire_on_commit=False)
     return _engine
 
 
 def _add_missing_columns(eng) -> None:
     """create_all never alters existing tables: add columns introduced after a database was first created."""
-    from sqlalchemy import inspect, text
+    from sqlalchemy import inspect
 
     insp = inspect(eng)
     with eng.begin() as conn:
@@ -418,9 +483,9 @@ def all_overrides() -> dict[str, dict]:
     return out
 
 
-def add_alert(symbol: str, kind: str, message: str, price: float | None = None) -> None:
+def add_alert(symbol: str, kind: str, message: str, price: float | None = None, payload: dict | None = None) -> None:
     with session() as s:
-        s.add(Alert(symbol=symbol, kind=kind, message=message, price=price))
+        s.add(Alert(symbol=symbol, kind=kind, message=message, price=price, payload=payload or {}))
         s.commit()
 
 

@@ -212,7 +212,7 @@ function confirmBackdate(id, mode, days, checkpoint, refresh) {
   const window = mode === "update" && checkpoint ? `since the ${esc(checkpoint)} checkpoint` : `over the last ${days} calendar days`;
   const m = modal(RECOVERY[mode], `<div class="plan-dialog">
     <p>Scan completed daily bars ${window}.</p>
-    <p>${mode === "full" ? "This can add buys and sells, even for plans set to Alert only. It can also import plans from your linked watchlist." : "Add eligible paper buys for automatic plans only. The scan checks prior buys, available cash, and remaining position size. Different tranches have independent cooldowns. No sells or edits to existing orders; added fills can change historical totals."}</p>
+    <p>${mode === "full" ? "This can add buys and sells, even for plans set to Alert only. It can also import plans from your linked watchlist." : "Add eligible paper buys for automatic plans only. The scan checks prior buys, available cash, and remaining position size. After a gap, only one tranche is bought per wait. No sells or edits to existing orders; added fills can change historical totals."}</p>
     <button type="button" class="primary" data-confirm>Scan and add paper fills</button></div>`);
   $("[data-confirm]", m.el).addEventListener("click", (e) => run(e.currentTarget, async () => {
     const result = await api.runPlans(id, days, mode);

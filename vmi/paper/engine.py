@@ -40,6 +40,8 @@ def create_portfolio(name: str, style: str = "balanced", cash: float | None = No
         p = store.Portfolio(name=name, style=style, cash=cash, starting_cash=cash,
                             target_positions=target_positions or RULES.portfolio.default_target_stocks)
         s.add(p)
+        s.flush()
+        store.purge_portfolio(s, p.id)   # a reused id must start clean
         s.commit()
         return store.to_dict(p)
 
@@ -61,10 +63,9 @@ def delete_portfolio(pid: int) -> None:
     with store.session() as s:
         p = s.get(store.Portfolio, pid)
         if p:
-            s.execute(delete(store.CashDeposit).where(store.CashDeposit.portfolio_id == pid))
+            store.purge_portfolio(s, pid)
+            s.expire(p)   # its positions and trades are already gone
             s.delete(p)
-            for t in s.scalars(select(store.PositionTag).where(store.PositionTag.portfolio_id == pid)):
-                s.delete(t)
             s.commit()
 
 
@@ -73,9 +74,20 @@ def reset_portfolio(pid: int) -> dict:
         p = s.get(store.Portfolio, pid)
         if not p:
             raise TradeError("portfolio not found")
-        for x in list(p.positions) + list(p.trades):
-            s.delete(x)
-        s.execute(delete(store.CashDeposit).where(store.CashDeposit.portfolio_id == pid))
+        # Plans and tags are setup and stay; everything recording past activity goes.
+        for model in (store.Position, store.Trade, store.CashDeposit, store.TradeAudit, store.DailyMark):
+            s.execute(delete(model).where(model.portfolio_id == pid))
+        s.execute(delete(store.OptionSnapshot).where(store.OptionSnapshot.portfolio_id == pid,
+                                                     store.OptionSnapshot.reason != "manual"))
+        for plan in s.scalars(select(store.TranchePlan).where(store.TranchePlan.portfolio_id == pid)):
+            for side in ("buy_levels", "sell_levels"):
+                setattr(plan, side, [{**lv, "status": "pending", "trade_id": None, "filled_at": None,
+                                      "fill_price": None, "note": ""} if lv.get("status") == "filled" else lv
+                                     for lv in getattr(plan, side)])
+            if plan.status == "done":
+                plan.status = "active"
+            plan.history = []
+            plan.last_checked = plan.updated_at = store.now()   # never replay days before the reset
         p.cash = p.starting_cash
         s.commit()
     return summary(pid)

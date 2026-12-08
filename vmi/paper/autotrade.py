@@ -197,6 +197,11 @@ def _write_plan(s, plan, pid: int, symbol: str, fields: dict) -> store.TranchePl
                 if match is not None:
                     old = prior.pop(match)
                     level.update({name: old[name] for name in ("status", "trade_id", "filled_at", "fill_price", "note", "fill_after") if name in old})
+                # Fill state copied in from another portfolio's (or stock's) plan is not this plan's.
+                if level["trade_id"] is not None:
+                    trade = s.get(store.Trade, level["trade_id"])
+                    if trade is None or (trade.portfolio_id, trade.symbol) != (pid, symbol):
+                        level.update(status="pending", trade_id=None, filled_at=None, fill_price=None, note="")
         setattr(plan, k, v)
     plan.updated_at = datetime.now(timezone.utc)
     if before and before.get("status") == "paused" and plan.status == "active":
@@ -393,8 +398,8 @@ def _plan_ctx(plan: store.TranchePlan, idx: int, kind: str, alloc: dict, how: st
                      "trigger": how, **(extra or {})}}
 
 
-def _alert(symbol: str, kind: str, msg: str, price: float | None) -> None:
-    store.add_alert(symbol, kind, msg, price)
+def _alert(pid: int, symbol: str, kind: str, msg: str, price: float | None) -> None:
+    store.add_alert(symbol, kind, msg, price, {"portfolio_id": pid})
 
 
 def _buy_amount(pid: int, plan, lvl: dict, px: float, equity: float, cfg: dict, invested: float,
@@ -742,7 +747,7 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
         _save_levels(st, ev)
         st["fills"] += 1
         out["events"].append(ev)
-        _alert(sym, "tranche_filled", f"{sym} {side.lower()} level {trigger:.2f} back-filled at {ref:.2f} on {day}.", ref)
+        _alert(pid, sym, "tranche_filled", f"{sym} {side.lower()} level {trigger:.2f} back-filled at {ref:.2f} on {day}.", ref)
 
     def error(st, exc) -> None:
         msg = f"{type(exc).__name__}: {exc}"[:300]
@@ -961,7 +966,7 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
 
         def skipped(lvl, why, px):
             if lvl.get("note") != why:
-                _alert(sym, "tranche_skipped", f"{sym} buy level {lvl['price']:.2f}: {why}", px)
+                _alert(pid, sym, "tranche_skipped", f"{sym} buy level {lvl['price']:.2f}: {why}", px)
                 lvl.update(note=why)
 
         # ---- 1. backfill: completed regular-session daily bars since the last check
@@ -994,7 +999,7 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
                         if not auto:
                             if lvl["status"] == "pending":
                                 msg = f"{sym} touched buy level {lvl['price']:.2f} on {day} while offline (alert only)."
-                                _alert(sym, "tranche_level", msg, fill_ref)
+                                _alert(pid, sym, "tranche_level", msg, fill_ref)
                                 events.append({"symbol": sym, "event": "backfill_alert", "day": str(day), "level": lvl["price"], "px": fill_ref})
                                 done(lvl, "alerted", note=msg)
                             continue
@@ -1011,7 +1016,7 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
                             continue
                         cooldown.record(lvl["price"], day, fill_ref)
                         done(lvl, "filled", trade_id=tid, filled_at=str(day), fill_price=fill_ref)
-                        _alert(sym, "tranche_filled", f"{sym} tranche {i + 1} back-filled at {fill_ref:.2f} on {day} "
+                        _alert(pid, sym, "tranche_filled", f"{sym} tranche {i + 1} back-filled at {fill_ref:.2f} on {day} "
                                                       f"(${amount:,.0f}; app was offline).", fill_ref)
                         events.append({"symbol": sym, "event": "backfill_buy", "day": str(day), "trade_id": tid, "level": lvl["price"], "px": fill_ref})
                     for i, lvl in enumerate(sells):
@@ -1024,12 +1029,12 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
                             continue
                         if not auto:
                             if lvl["status"] != "alerted":
-                                _alert(sym, "sell_level", f"{sym} reached sell level {trig:.2f} on {day} (alert only).", trig)
+                                _alert(pid, sym, "sell_level", f"{sym} reached sell level {trig:.2f} on {day} (alert only).", trig)
                                 done(lvl, "alerted")
                             continue
                         tid = _fill_backfill(pid, plan, i, "SELL", day, float(bar["open"]), trig, qty, {}, True)
                         done(lvl, "filled", trade_id=tid, filled_at=str(day), fill_price=max(trig, float(bar["open"])))
-                        _alert(sym, "tranche_filled", f"{sym} sell level {trig:.2f} back-filled on {day}.", trig)
+                        _alert(pid, sym, "tranche_filled", f"{sym} sell level {trig:.2f} back-filled on {day}.", trig)
                         events.append({"symbol": sym, "event": "backfill_sell", "day": str(day), "trade_id": tid})
 
         # ---- 2. live price
@@ -1065,13 +1070,13 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
                     cooldown.record(lvl["price"], today, px)
                     done(lvl, "filled", trade_id=res["trade"]["id"], filled_at=now.isoformat(),
                          fill_price=res["trade"]["price"], note="")
-                    _alert(sym, "tranche_filled", f"{sym} tranche {i + 1} auto-filled at {res['trade']['price']:.2f} "
+                    _alert(pid, sym, "tranche_filled", f"{sym} tranche {i + 1} auto-filled at {res['trade']['price']:.2f} "
                                                   f"(${amount:,.0f}; {alloc['basis']}).", px)
                     events.append({"symbol": sym, "event": "auto_buy", "trade_id": res["trade"]["id"]})
                 elif lvl["status"] == "pending":
                     why = ("not below IV" if not below_iv else "outside regular hours" if auto and fill_now else
                            "alert only" if not auto else "near level")
-                    _alert(sym, "tranche_level", f"{sym} at {px:.2f} is at/near buy level {lvl['price']:.2f} ({why}).", px)
+                    _alert(pid, sym, "tranche_level", f"{sym} at {px:.2f} is at/near buy level {lvl['price']:.2f} ({why}).", px)
                     done(lvl, "alerted", note=why)
                     events.append({"symbol": sym, "event": "level_alert", "why": why, "level": lvl["price"], "px": px})
             for i, lvl in enumerate(sells):
@@ -1087,10 +1092,10 @@ def _run_plan(plan_id, engine, quote_fn, history_fn, in_session, now) -> list[di
                         "source": "auto", "tags": "auto-sell", "context": _plan_ctx(plan, i, "sell", {}, "live price")})
                     done(lvl, "filled", trade_id=res["trade"]["id"], filled_at=now.isoformat(),
                          fill_price=res["trade"]["price"])
-                    _alert(sym, "tranche_filled", f"{sym} sell level {trig:.2f} auto-filled ({qty:g} shares).", px)
+                    _alert(pid, sym, "tranche_filled", f"{sym} sell level {trig:.2f} auto-filled ({qty:g} shares).", px)
                     events.append({"symbol": sym, "event": "auto_sell", "trade_id": res["trade"]["id"]})
                 elif lvl["status"] == "pending":
-                    _alert(sym, "sell_level", f"{sym} at {px:.2f} reached sell level {trig:.2f}"
+                    _alert(pid, sym, "sell_level", f"{sym} at {px:.2f} reached sell level {trig:.2f}"
                                               f" ({'alert only' if not auto else 'outside regular hours'}).", px)
                     done(lvl, "alerted")
 
