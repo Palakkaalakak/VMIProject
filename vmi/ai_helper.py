@@ -148,7 +148,9 @@ def assistant_chat(backend: str, messages: list[dict], tools: list[dict], run_to
                     why = ai_runtime._server["tripped"]
                     raise AssistantUnavailable(f"Built-in model stopped for safety: {why}. You can retry as soon as readings recover.") from exc
                 if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
-                    raise AssistantUnavailable("The local model did not respond within 10 minutes on a generation step. The question was accepted.") from exc
+                    raise AssistantUnavailable("The local model produced nothing for 10 minutes, so this run was stopped. It is usually running mostly on the "
+                                               "processor because the graphics memory is full. Close programs using the graphics card (or restart the PC), "
+                                               "then ask again; a shorter question or Deep research off also helps.") from exc
                 if isinstance(exc, urllib.error.HTTPError):
                     code = exc.code
                     hint = " Select a tool-capable Ollama model for app/web lookups." if backend == "ollama" and exposed and code == 400 else ""

@@ -55,7 +55,7 @@ def test_assistant_errors_distinguish_current_safety_from_timeout(monkeypatch):
         raise TimeoutError()
 
     monkeypatch.setattr(rt, "_post_chat", failed)
-    with pytest.raises(h.AssistantUnavailable, match="did not respond within 10 minutes"):
+    with pytest.raises(h.AssistantUnavailable, match="produced nothing for 10 minutes"):
         h.assistant_chat("builtin", messages, [], None)
     monkeypatch.setitem(rt._server, "tripped_at", 2)
     monkeypatch.setitem(rt._server, "tripped", "free system RAM is down to 648 MB")

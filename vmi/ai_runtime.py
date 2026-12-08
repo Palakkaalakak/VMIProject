@@ -255,7 +255,17 @@ def _pidfile() -> Path:
 
 
 def kill_stale() -> None:
-    """A llama-server left behind by an earlier crash or kill of this app is stopped (only the one recorded in our pid file)."""
+    """A llama-server left behind by an earlier crash or kill of this app is stopped: the one in our pid file, and any
+    other copy of our own server program whose parent process is gone (they keep the graphics memory)."""
+    exe = server_exe()
+    if sys.platform == "win32" and exe is not None:
+        script = ("Get-CimInstance Win32_Process -Filter \"Name='llama-server.exe'\" | Where-Object { $_.ExecutablePath -eq $env:VMI_LLAMA_EXE "
+                  "-and -not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+        try:
+            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, timeout=20,
+                           env={**os.environ, "VMI_LLAMA_EXE": str(exe)}, creationflags=subprocess.CREATE_NO_WINDOW)
+        except Exception:
+            pass
     try:
         pid = int(_pidfile().read_text().strip())
         _pidfile().unlink(missing_ok=True)
@@ -308,6 +318,8 @@ def ensure_running(wait: float = 120.0) -> str:
         ai_queue.note("Loading the AI model (can take a minute or two)")
         kill_stale()
         first = gpu_layers()
+        if first < MODEL_LAYERS:
+            ai_queue.note(f"Only {first} of {MODEL_LAYERS} model layers fit on the graphics card, so this will be slow")
         # start-up that dies (not enough GPU memory) is retried with fewer layers on the GPU; the rest then runs from normal RAM
         plan = [first] + ([max(0, min(first, MODEL_LAYERS) - 8), 0] if first > 0 else [])
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
@@ -354,7 +366,8 @@ def _idle_watch(proc: subprocess.Popen) -> None:
         with _lock:
             if _server["proc"] is not proc or proc.poll() is not None:
                 return
-            if not _server["active"] and time.time() - _server["last_used"] > IDLE_SECONDS:
+            from vmi import ai_queue                     # stay loaded while queued work is waiting for web pages
+            if not _server["active"] and not ai_queue.busy() and time.time() - _server["last_used"] > IDLE_SECONDS:
                 stop()
                 return
 
@@ -410,10 +423,47 @@ def chat(prompt: str, timeout: float = 300.0) -> str:
 def _post_chat(base: str, body: dict, timeout: float) -> dict:
     from vmi import ai_queue
     ai_queue.check_cancel()
-    req = urllib.request.Request(f"{base}/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(f"{base}/v1/chat/completions", data=json.dumps({**body, "stream": True, "cache_prompt": True}).encode(),
+                                 headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        choice = json.loads(r.read())["choices"][0]
+        return _read_reply(r, ai_queue)
+
+
+def _read_reply(r, ai_queue) -> dict:
+    """Assemble a streamed reply. The socket timeout then means "nothing arrived for that long", not a cap on the whole answer."""
+    first = r.readline()
+    if not first.startswith(b"data:"):                      # a plain JSON reply
+        choice = json.loads(first + r.read())["choices"][0]
         return {**choice["message"], "finish_reason": choice.get("finish_reason")}
+    text, calls, finish, count, line = [], {}, None, 0, first
+    while line:
+        data = line[5:].strip() if line.startswith(b"data:") else b""
+        if data == b"[DONE]":
+            break
+        if data:
+            event = json.loads(data)
+            if "error" in event:
+                raise RuntimeError(str(event["error"]))
+            choice = (event.get("choices") or [{}])[0]
+            delta = choice.get("delta") or {}
+            finish = choice.get("finish_reason") or finish
+            text.append(delta.get("content") or "")
+            for part in delta.get("tool_calls") or []:
+                call = calls.setdefault(part.get("index", 0), {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                call["id"] = part.get("id") or call["id"]
+                for key, value in (part.get("function") or {}).items():
+                    call["function"][key] += value or ""
+            count += 1
+            if count % 50 == 0:
+                ai_queue.check_cancel()
+                ai_queue.live(f"model is generating, about {count} tokens so far")
+        line = r.readline()
+    else:
+        raise ConnectionError("the model's reply ended early")
+    message = {"role": "assistant", "content": "".join(text), "finish_reason": finish}
+    if calls:
+        message["tool_calls"] = [calls[i] for i in sorted(calls)]
+    return message
 
 
 def chat_with_tools(messages: list[dict], tools: list[dict], run_tool, max_rounds: int = 5, timeout: float = 300.0,

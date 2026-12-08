@@ -288,12 +288,15 @@ def _causes(f: Fundamentals, name: str, ticker: str, chat, reports: list[dict]) 
         while True:                                # more pages for as long as no sourced cause was found
             pages = 0
             while queue and pages < 3:
-                title, url, _ = queue.pop(0)
-                ai_queue.tool_reporter()("read_page", {"url": url})
-                text = research.page_text(url)
-                if len(text) > 300 and year in text + title and "/knowledge/company/" not in url:
-                    sources.append((url, title, research.passages(text, query, name, 3000)))
-                    pages += 1
+                batch = [queue.pop(0) for _ in range(min(len(queue), 3 - pages))]
+                for _, url, _ in batch:
+                    ai_queue.tool_reporter()("read_page", {"url": url})
+                with cf.ThreadPoolExecutor(len(batch)) as pool:          # the pages still needed, fetched together
+                    fetched = list(pool.map(research.page_text, [url for _, url, _ in batch]))
+                for (title, url, _), text in zip(batch, fetched):
+                    if len(text) > 300 and year in text + title and "/knowledge/company/" not in url:
+                        sources.append((url, title, research.passages(text, query, name, 3000)))
+                        pages += 1
             if sources:
                 prompt = CAUSE_PROMPT.format(name=name, ticker=ticker, end=end, changes="\n".join(changes), sources="{sources}")
                 body = "\n\n".join(f"[{url}] {title}\n{text}" for url, title, text in sources)

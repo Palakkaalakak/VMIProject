@@ -275,14 +275,17 @@ def _read(queue: list, question: str, name: str, pages: int, deep: bool, on_tool
     """Take results off `queue` until `pages` of them gave text."""
     texts = []
     while queue and len(texts) < pages:
-        title, url, snippet = queue.pop(0)
+        batch = [queue.pop(0) for _ in range(min(len(queue), pages - len(texts)))]
         if on_tool:
-            on_tool("read_page", {"url": url})
-        t = page_text(url)
-        if len(t) > 300:
-            texts.append(f"[{url}] {title}\n" + passages(t, question, name, DEEP_PASSAGE_CHARS if deep else PASSAGE_CHARS))
-        elif snippet:
-            texts.append(f"[{url}] {title} (snippet only)\n{snippet}")
+            for _, url, _ in batch:
+                on_tool("read_page", {"url": url})
+        with cf.ThreadPoolExecutor(len(batch)) as ex:            # the pages still needed, fetched together
+            fetched = list(ex.map(page_text, [url for _, url, _ in batch]))
+        for (title, url, snippet), t in zip(batch, fetched):
+            if len(t) > 300:
+                texts.append(f"[{url}] {title}\n" + passages(t, question, name, DEEP_PASSAGE_CHARS if deep else PASSAGE_CHARS))
+            elif snippet:
+                texts.append(f"[{url}] {title} (snippet only)\n{snippet}")
     return texts
 
 

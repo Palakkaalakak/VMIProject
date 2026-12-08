@@ -84,11 +84,18 @@ def reporter():
         if job is not None:
             with _lock:
                 job["steps"] = (job.get("steps", []) + [text])[-MAX_STEPS:]
+                job["live"] = ""
     return say
 
 
 def note(text: str) -> None:
     reporter()(text)
+
+
+def live(text: str) -> None:
+    """A changing detail of the current step (not logged)."""
+    if (job := _current.get()) is not None:
+        job["live"] = text
 
 
 def tool_reporter():

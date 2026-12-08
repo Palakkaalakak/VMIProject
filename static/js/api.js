@@ -22,7 +22,7 @@ function progressText(job) {
   const steps = job.steps || [];
   const now = job.paused ? `Paused by a safeguard: ${job.paused}. Retries ${new Date(job.resume_at * 1000).toLocaleTimeString()}`
     : job.status === "queued" ? (job.position ? `Waiting in the queue, ${job.position} ahead` : "Starting soon")
-    : steps.at(-1) || "Starting";
+    : [steps.at(-1) || "Starting", job.live].filter(Boolean).join(": ");
   const done = steps.slice(0, -1).slice(-8).map((s) => `  done: ${s}`);
   return [`${now} (${time}${steps.length ? `, step ${steps.length}` : ""})`, ...done].join("\n");
 }
