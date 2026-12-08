@@ -1687,6 +1687,15 @@ def opt_suggest(symbol: str, strategy: str = "CSP", expiry: str | None = None):
     return chain.suggest(symbol, strategy, expiry, levels, iv)
 
 
+@pr.get("/{pid}/margin")
+def pf_margin(pid: int, leverage: float = 2.0, start: date | None = None, end: date | None = None, overrides: str = "",
+              initial: float = 0.5, maintenance: float = 0.25, benchmark: float = 0.0389, plan: str = "pro",
+              flat: float | None = None):
+    from vmi.paper import margin
+    return margin.what_if(pid, leverage, start, end, overrides=overrides, initial=initial, maintenance=maintenance,
+                          benchmark=benchmark, plan=plan, flat=flat)
+
+
 for r in (sysr, ar, sr, pr, lg, ob, wr, hm, alr, orr, tr):
     app.include_router(r)
 

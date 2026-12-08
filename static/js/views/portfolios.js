@@ -6,6 +6,7 @@ import { pieChart, bindChartTips } from "../charts.js";
 import { mountHistoryChart, stockChartColor } from "../chart_view.js";
 
 import { mountAssistant } from "./assistant.js";
+import { mountMargin } from "./margin_whatif.js";
 
 let disposeHistory;
 export function destroy() { disposeHistory?.(); disposeHistory = undefined; }
@@ -97,6 +98,7 @@ async function detail(box, id) {
     </section>
     <section class="card" id="pf-pre-box" hidden></section>
     <section class="card" id="pf-history"></section>
+    <section class="card" id="pf-margin"></section>
     <section class="card"><h3>Positions</h3><div id="pf-pos"></div></section>
     <section class="card" id="pf-break"><h3>Breakdown <span class="muted small">by market value · cash is its own slice · option positions are one "Options" slice (absolute market value of the legs)</span></h3>
       <div class="inline"><span class="seg" id="pf-by">${BY.map(([k, l]) => `<button type="button" class="secondary small ${k === "sector" ? "on" : ""}" data-v="${k}">${esc(l)}</button>`).join("")}</span></div>
@@ -107,6 +109,7 @@ async function detail(box, id) {
   breakdownCard(box, id, p.equity);
   const history = $("#pf-history", box);
   disposeHistory = historyCard(history, p);
+  mountMargin($("#pf-margin", box), id);
   $("#pf-history-jump", box).onclick = () => history.scrollIntoView({ block: "start", behavior: "smooth" });
   $("#pf-pre", box).addEventListener("click", async (e) => {
     const out = $("#pf-pre-box", box), btn = e.currentTarget;

@@ -157,6 +157,7 @@ export const api = {
   audit: (id) => request("GET", `/api/portfolios/${id}/audit`),
   exportAll: (id, params) => request("GET", `/api/portfolios/${id}/export${qs(params)}`),
   portfolioRisk: (id, params) => request("GET", `/api/portfolios/${id}/history/risk${qs(params)}`),
+  marginWhatIf: (id, params) => request("GET", `/api/portfolios/${id}/margin${qs(params)}`),
   portfolioHistory: (id, params) => request("GET", `/api/portfolios/${id}/history${qs(params)}`),
   portfolioPerformance: (id, params) => request("GET", `/api/portfolios/${id}/history/performance${qs(params)}`),
   portfolioReportUrl: (id, params) => `/api/portfolios/${id}/history/report${qs(params)}`,
