@@ -11,7 +11,27 @@ const blownBanner = (title) => `<p class="neg" style="font-size:1.4em"><b>ACCOUN
 
 const dead = (b) => `<b class="neg">ACCOUNT BLOWN IN SIM</b> <span class="small">${esc(b.date)}, debt owed ${fmt.money(b.debt)}</span>`;
 
-function show({ now: n, replay: r, unlevered: u, curve, levels, start, end, note, no_prices }) {
+function crashSection(c) {
+  if (!c) return "";
+  if (c.error) return `<h4>Past crashes</h4><p class="small neg">${esc(c.error)}</p>`;
+  const outcome = (x) => x.blown ? dead(x.blown) : x.liquidations ? `<b class="neg">Liquidated ${x.liquidations}x</b>` : "No forced sale";
+  const recover = (x) => x.blown ? "—" : x.recovery_days == null ? "not by SPY's recovery" : `${x.recovery_days} days`;
+  const line = (name, x, u) => [name, pct(-x.fall), x.closest ? `${pct(x.closest.drop)} more fall` : "no loan", outcome(x),
+    x.blown ? dead(x.blown) : fmt.money(x.end_value), fmt.money(u.end_value), recover(x)];
+  const rows = c.rows.flatMap((r) => [
+    line(`<b>${esc(r.name)}</b><br><span class="small">SPY ${pct(-r.spy_fall)}, ${esc(r.peak)} to ${esc(r.trough)}, ${r.recovered ? `recovered ${esc(r.recovered)}` : "not recovered"}</span>`, r.levered, r.unlevered),
+    r.actual ? line(`<span class="small">same crash, your stocks' actual prices</span>`, r.actual.levered, r.actual.unlevered)
+      : [`<span class="small muted">actual prices: no data then for ${esc(r.missing.join(", "))}</span>`, "", "", "", "", "", ""]]);
+  return `<h4>Past crashes <span class="muted small">estimate for today's holdings at the chosen leverage</span></h4>
+    <p class="small">Your stocks moved ${fmt.num(c.beta, 2)}x SPY on SPY's down days (downside beta; at least ${c.down_days} down days from the last 3 years)${c.assumed_beta_1.length ? `; assumed 1.0 for ${esc(c.assumed_beta_1.join(", "))}` : ""}.</p>
+    <ul class="small"><li>SPY fall that triggers a forced sale today: <b>${c.spy_drop_to_sale == null ? "none estimated" : pct(c.spy_drop_to_sale)}</b></li>
+      <li>Highest leverage with no forced sale in any crash below: <b>${c.safe_leverage_all == null ? "—" : `${fmt.num(c.safe_leverage_all, 2)}x`}</b></li>
+      <li>Per crash: ${c.rows.map((r) => `${esc(r.name)} ${fmt.num(r.safe_leverage, 2)}x`).join(" · ")}</li></ul>
+    ${table(["Crash", "Account fall", "Closest to a sale", "Result", "End value (margin)", "End value (no margin)", "Back to start"], rows)}
+    <p class="small muted">Estimate only: past beta may not hold, and price gaps or IBKR raising house margin in a crash can make it worse. Values are at SPY's recovery date; interest uses today's rate. Not advice.</p>`;
+}
+
+function show({ crashes, now: n, replay: r, unlevered: u, curve, levels, start, end, note, no_prices }) {
   const count = r.liquidations.length;
   const verdict = r.blown ? blownBanner(` on ${esc(r.blown.date)}: equity ${fmt.money(r.blown.equity)}, debt still owed ${fmt.money(r.blown.debt)}`)
     : `<p class="${count ? "neg" : "pos"}" style="font-size:1.4em"><b>${count ? `LIQUIDATED ${count} time${count > 1 ? "s" : ""}, account survived` : "SURVIVED: never liquidated"}</b></p>`;
@@ -55,6 +75,7 @@ function show({ now: n, replay: r, unlevered: u, curve, levels, start, end, note
     ${table(["Leverage", "Blown?", "Forced sales", "Total return", "Max drawdown"], levels.map((l) => [`${l.leverage}x`,
       l.blown ? `<b class="neg">YES, ${esc(l.blown.date)}</b>` : "No", l.liquidations, l.blown ? dead(l.blown) : pct(l.return), pct(l.max_drawdown)]))}
     <h4>If the market fell from today</h4>${today}
+    ${crashSection(crashes)}
     ${no_prices.length ? `<p class="small neg">No daily prices (trade price used, no breach checks): ${esc(no_prices.join(", "))}</p>` : ""}
     <p class="small muted">${esc(note)}</p>`;
 }

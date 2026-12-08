@@ -277,7 +277,19 @@ def what_if(pid: int, leverage: float = 2.0, start: date | None = None, end: dat
         r = replay(port["starting_cash"], rows, days, bars, level, option_values=options, **args)
         levels.append({"leverage": level, "return": r["return"], "max_drawdown": r["max_drawdown"],
                        "liquidations": len(r["liquidations"]), "blown": r["blown"]})
-    return {"now": snapshot(now["equity"], now["positions"], leverage, **args), "replay": levered, "curve": curve,
+    today = snapshot(now["equity"], now["positions"], leverage, **args)
+    past = None
+    if "error" not in today:
+        from vmi.paper import crashes
+
+        def full(symbol):
+            df = market.history(symbol, "max")
+            return {str(d)[:10]: (float(o), float(l), float(c))
+                    for d, o, l, c in zip(df.index, df["open"], df["low"], df["close"]) if o > 0 and l > 0 and c > 0}
+
+        past = crashes.run(today, {p["symbol"]: full(p["symbol"]) for p in today["positions"]}, full("SPY"),
+                           benchmark=benchmark, plan=plan, flat=flat)
+    return {"now": today, "crashes": past, "replay": levered, "curve": curve,
             "levels": levels,
             "unlevered": {"return": base["period_return"], "cagr": base["cagr"], "max_drawdown": base["max_drawdown"],
                           "ending_equity": points[-1]["equity"]},
