@@ -317,6 +317,21 @@ function historyCard(box, portfolio) {
       if (activeAt) showSnapshot(activeAt);
     } catch (e) { if (!destroyed && request === compareRequest) compareStatus.textContent = e.message; }
   };
+  const showRisk = async () => {
+    const request = rangeRequest, symbol = $("#ph-benchmark", box).value || "SPY";
+    const range = { start: data.points[0].day, end: data.points.at(-1).day, benchmark: symbol };
+    let html;
+    try {
+      const risk = await api.portfolioRisk(id, range);
+      const pc = (v) => v == null ? "not available" : `${v.toFixed(2)}%`;
+      html = risk.note ? `Volatility: ${esc(risk.note)}` : `<div class="kpis">${historyKpi("Volatility (annualised)", pc(risk.portfolio.volatility_pct))}
+        ${historyKpi(`${symbol} volatility`, pc(risk.benchmark.volatility_pct))}${historyKpi("Max drawdown (trading days)", pc(risk.portfolio.max_drawdown_pct))}
+        ${historyKpi(`${symbol} max drawdown`, pc(risk.benchmark.max_drawdown_pct))}</div>`;
+    } catch (err) { html = `Volatility: ${esc(err.message)}`; }
+    const target = $("#ph-risk", box);
+    if (target && !destroyed && request === rangeRequest) target.innerHTML = html;
+  };
+  $("#ph-benchmark", box).addEventListener("change", () => { if ($("#ph-risk", box)) showRisk(); });
   const load = async (params = {}, preset = "ALL") => {
     const request = ++rangeRequest;
     stats.innerHTML = loading("Replaying orders and loading daily prices…");
@@ -333,7 +348,8 @@ function historyCard(box, portfolio) {
         ${historyKpi("Investment P&L (excl. deposits)", fmt.money(data.range_investment_pnl))}
         ${historyKpi("Deposits (range)", fmt.money(data.range_deposits))}${historyKpi("Max drawdown (range)", pct2(data.max_drawdown))}
         ${historyKpi("Days with cost estimates", data.estimated_days)}</div>
-        <p class="small muted">CAGR annualises the deposit-adjusted return. Shown for at least one year of funded history with positive equity.</p>`;
+        <p class="small muted">CAGR annualises the deposit-adjusted return. Shown for at least one year of funded history with positive equity.</p><div id="ph-risk" class="small muted">Volatility …</div>`;
+      showRisk();
       days.replaceChildren(table([
         { key: "day", label: "Date (ET)", render: (p) => `<button type="button" class="small secondary" data-action="snapshot">${esc(p.day)}</button>` },
         numCol("equity", "Equity"), numCol("cash", "Cash"), numCol("free_cash", "Free cash"), numCol("market_value", "Market value"),

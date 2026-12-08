@@ -156,6 +156,7 @@ export const api = {
   rebuild: (id, reason) => request("POST", `/api/portfolios/${id}/rebuild`, { reason }),
   audit: (id) => request("GET", `/api/portfolios/${id}/audit`),
   exportAll: (id, params) => request("GET", `/api/portfolios/${id}/export${qs(params)}`),
+  portfolioRisk: (id, params) => request("GET", `/api/portfolios/${id}/history/risk${qs(params)}`),
   portfolioHistory: (id, params) => request("GET", `/api/portfolios/${id}/history${qs(params)}`),
   portfolioPerformance: (id, params) => request("GET", `/api/portfolios/${id}/history/performance${qs(params)}`),
   portfolioReportUrl: (id, params) => `/api/portfolios/${id}/history/report${qs(params)}`,

@@ -962,6 +962,15 @@ def pf_history(pid: int, start: date | None = None, end: date | None = None):
     return journal.history(pid, start, end)
 
 
+@pr.get("/{pid}/history/risk")
+def pf_history_risk(pid: int, start: date | None = None, end: date | None = None, benchmark: str = "SPY"):
+    from vmi import ai_metrics
+    from vmi.paper import journal
+    if benchmark not in journal.BENCHMARKS:
+        raise ValueError("Choose SPY, QQQ or VTI as the benchmark.")
+    return ai_metrics.period_risk(pid, start, end, benchmark)
+
+
 @pr.get("/{pid}/history/performance")
 def pf_history_performance(pid: int, start: date | None = None, end: date | None = None, benchmark: str | None = None):
     from vmi.paper import journal

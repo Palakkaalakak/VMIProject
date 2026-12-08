@@ -43,3 +43,9 @@ def test_calculator(expression, expected):
                                         "[1]*100000000", "'a'*9"])
 def test_calculator_refuses(expression):
     assert ai_calc.run({"expression": expression}).startswith("Calculator error")
+
+
+def test_period_risk_needs_enough_days(monkeypatch):
+    monkeypatch.setattr(ai_metrics.journal, "history", lambda *a, **k: {"first_day": "2024-01-02"})
+    monkeypatch.setattr(ai_metrics, "compare", lambda *a, **k: {"trading_days": 3})
+    assert "Not enough data" in ai_metrics.period_risk(1)["note"]

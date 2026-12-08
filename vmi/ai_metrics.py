@@ -92,6 +92,19 @@ def compare(pid: int, start: date | None = None, end: date | None = None, ticker
     return out
 
 
+MIN_RISK_DAYS = 20
+
+
+def period_risk(pid: int, start: date | None = None, end: date | None = None, benchmark: str = "SPY", *,
+                history_fn=None, now=None) -> dict:
+    """Volatility and drawdown for the portfolio tab; deposits are already excluded from the time-weighted returns."""
+    first = date.fromisoformat(journal.history(pid, end=end, history_fn=history_fn, now=now)["first_day"])
+    out = compare(pid, max(start or first, first), end, (benchmark,), history_fn=history_fn, now=now)
+    if "unavailable" in out or out["trading_days"] < MIN_RISK_DAYS:
+        return {"note": out.get("unavailable") or f"Not enough data: {out['trading_days']} trading days, at least {MIN_RISK_DAYS} needed."}
+    return {"benchmark_symbol": benchmark, "portfolio": out["portfolio"], "benchmark": out["benchmarks"][benchmark]}
+
+
 RULES = (" Never write a placeholder such as [higher] or [value], and never put 'likely', 'significantly' or 'a fraction of' "
          "where a number belongs: look the number up with a tool, or name exactly which data is unavailable and why. "
          "No cheerleading: if the portfolio returned less than the benchmark, say that plainly first; lower risk may only be "
