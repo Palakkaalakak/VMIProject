@@ -17,6 +17,10 @@ Adam's wording, examples and qualifiers; neither document mentions Bollinger ban
 packages (a few minutes, needs Python 3.11+ from python.org with "Add to PATH"), then it starts the app and opens
 http://localhost:8000; close the window to stop it. `Update VMI.bat` pulls the latest code from GitHub. (Logic: `vmi/launch.py`.)
 
+**macOS (one click, Apple Silicon or Intel):** install a current Python 3.11 or newer from [python.org](https://www.python.org/downloads/macos/) or Homebrew, and clone this repository with Git. Double-click **Start VMI.command** in Finder. It installs the same packages into a private `.venv`, starts VMI, and opens your default browser. Close the launcher’s Terminal window or press Ctrl+C to stop VMI. Double-click **Update VMI.command** to pull `main` and refresh packages, then restart VMI. For an existing Mac clone that predates these launchers, run `git pull --ff-only origin main` once first. If you copied a Windows checkout to your Mac, do not copy `.venv`; copy or sync your app data separately.
+
+**Linux/development:**
+
 ```bash
 bash tools/setup_env.sh        # idempotent: installs deps, starts autocommit watchdog + PM2 server
 open http://localhost:8000     # web UI   ·   http://localhost:8000/docs  → interactive API docs
@@ -56,6 +60,8 @@ rather than overwritten. If the repository is public, anyone can see the unencry
 of encrypted backups, which can include VMI usernames. Only share market data your provider agreement permits.
 
 ## AI Assistant and saved chats
+
+In **AI Settings → Download built-in model**, Windows and macOS use the same Gemma model (about 7.5 GB on disk). Built-in AI on Mac requires macOS 13.3 or newer and enough available RAM; 16 GB or more of system memory is recommended. Apple Silicon uses Metal; Intel uses the upstream CPU build and will be slower. Ollama remains an alternative.
 
 Open **AI Assistant** from the navigation, or **Ask local AI** in Portfolio History to include the displayed chart as context. A tool-capable local model can run the same company analysis as the Analysis tab, compare up to five stocks, inspect statement and valuation inputs, test alternative valuations, screen options, recalculate option payoffs, run portfolio what-ifs, and inspect watchlist, chart, heatmap, and portfolio data. For example, ask it to analyse MSFT and GOOGL, compare their weakest VMI checks, and rerun a valuation under a lower growth assumption. Use **Deep analysis** for more lookups. Background stock scans require their own per-question toggle; the assistant cannot place orders, save valuation overrides, or edit workspace settings. Public web research is off by default.
 
@@ -150,7 +156,7 @@ Two separate things, using two usernames:
    the port itself (tries 7496, 7497, 4001, 4002; set `VMI_IB_PORT` only to force one). It only reads market data; its
    paper trading is simulated locally. It also resolves ticker → IB contract id (cached 180 days).
 2. **Fundamentals + analyst growth: a browser login on your PAPER username** (no gateway, no Java). IBKR's Client Portal
-   Gateway cannot carry these routes (it redirects them; verified 2026-11-06), so the app drives your installed Edge/Chrome:
+   Gateway cannot carry these routes (it redirects them; verified 2026-11-06), so the app drives your installed Edge/Chrome. On macOS, VMI installs Playwright Chromium on first IB browser login if neither can be opened. For the CLI commands below, use the launcher's Python environment (`.venv/bin/python` on macOS or `.venv\Scripts\python.exe` on Windows):
    ```bash
    pip install playwright
    ```

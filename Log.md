@@ -53,6 +53,13 @@ Related docs: `README.md` (overview, architecture, recipes), `docs/GROUND_RULES.
 
 ## Entries
 
+### 2026-12-09 — macOS launcher, IB browser and built-in AI
+
+- Added Finder start/update launchers alongside the Windows batch files. Both start paths use `vmi.launch`; dependency stamps are scoped to the venv, local listener replacement no longer needs a system-wide socket list, and macOS Terminal hangup stops the app.
+- IB browser login still tries Edge and Chrome first, and can install Playwright Chromium on a Mac without either browser. No deployment, account format, portfolio rules or IB market-data routes changed.
+- The AI settings now install the native llama.cpp archive while sharing the Gemma model and assistant code with Windows. The [b13084 release](https://github.com/ggml-org/llama.cpp/releases/tag/b13084) and its [build configuration](https://github.com/ggml-org/llama.cpp/blob/b13084/.github/workflows/release.yml#L97) confirm ARM64 Metal, Intel CPU and macOS 13.3; the published archives were inspected for the executable and relative dylib links. macOS uses system memory readings rather than NVIDIA telemetry.
+- Checked the scripts and cross-platform regressions in the Linux sandbox. Finder, actual Metal inference, and authenticated IBKR connections on a Mac remain unverified.
+
 ### 2026-12-05 — Portfolio CAGR and grounded local research
 
 - Portfolio history and printable reports now show time-weighted CAGR (one year of funded history with positive equity), deposit totals and investment P&L excluding contributions. The same figures feed the assistant.

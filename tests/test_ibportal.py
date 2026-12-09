@@ -359,3 +359,32 @@ def test_one_bad_stock_never_ends_the_sync(isolated_cache, monkeypatch):
     assert report["statements"] == 1
     assert report["failed"]["FOX"] == service.NO_IB_DATA
     assert report["failed"]["MSFT"].startswith("KeyError")
+
+
+def test_mac_installs_chromium_only_when_no_local_browser_is_available(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from vmi.data.ibportal import browser
+
+    chromium = tmp_path / "Chromium"
+    calls = []
+
+    def launch(headless, channel=None):
+        calls.append(channel)
+        if channel:
+            raise OSError("not installed")
+        assert chromium.is_file()
+        return "browser"
+
+    def install(cmd, **kwargs):
+        assert cmd[1:] == ["-m", "playwright", "install", "chromium"]
+        calls.append("install")
+        chromium.touch()
+
+    pw = SimpleNamespace(chromium=SimpleNamespace(executable_path=str(chromium), launch=launch))
+    monkeypatch.setattr(browser.sys, "platform", "darwin")
+    monkeypatch.setattr(browser.subprocess, "run", install)
+    assert browser._launch(pw, lambda _: None) == "browser"
+    assert calls == ["msedge", "chrome", "install", None]
+    calls.clear()
+    assert browser._launch(pw, lambda _: None) == "browser"
+    assert calls == ["msedge", "chrome", None]

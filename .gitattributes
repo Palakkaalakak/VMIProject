@@ -1,5 +1,6 @@
 * text=auto
 *.bat text eol=crlf
 *.sh text eol=lf
+*.command text eol=lf
 
 /docs/OPTIONS_MASTER_DOCUMENT.md.fernet -diff

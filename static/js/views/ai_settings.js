@@ -9,10 +9,10 @@ function modelCard(status) {
     : status.backend === "builtin" ? `Active model: built-in (${esc(status.model)}).` : "No model is ready yet.";
   const state = d.running ? `Downloading ${esc(d.what)}: ${gb(d.done)} of ${d.total ? gb(d.total) : "?"} GB …`
     : b.ready ? `Built-in model ${b.running ? "running" : "ready to start"}.`
-    : b.supported ? "Built-in model not downloaded (about 7.5 GB)." : "The built-in download is Windows-only; use Ollama on this system.";
+    : b.supported ? "Built-in model not downloaded (about 7.5 GB)." : "The built-in download is not available on this system. Use Ollama instead.";
   return `<section class="card" id="ai-model"><h3>Model setup</h3>
     <p>${active} ${state}</p>
-    <p class="small muted">Prompts stay on this PC with the built-in model, or go to the configured Ollama server. Research sends public company search terms to web services and reads public pages. Verify AI claims before relying on them.</p>
+    <p class="small muted">Prompts stay on this computer with the built-in model, or go to the configured Ollama server. Research sends public company search terms to web services and reads public pages. Verify AI claims before relying on them.</p>
     ${b.safety_stop ? `<p class="neg small">Last safety stop: ${esc(b.safety_stop)}.</p>` : ""}
     ${d.error ? `<p class="neg small">${esc(d.error)}</p>` : ""}
     <div class="inline"><button id="ai-dl" ${d.running || b.ready || !b.supported ? "disabled" : ""}>Download built-in model</button>
@@ -31,7 +31,7 @@ function settingsForm(s) {
     ${limit("max_gpu_temp_c", "Maximum GPU temperature (°C)", 65, 85)}
     ${limit("min_free_ram_mb", "Minimum free RAM (MB)", 1536, 8192)}</div>
     <p><label><input type="checkbox" name="override_ram_guard" ${s.override_ram_guard ? "checked" : ""}> Override system RAM guard (advanced)</label></p>
-    <p class="small neg">This bypasses startup and running system RAM checks. Low memory can freeze the PC or crash the model. GPU temperature, GPU memory, and maximum runtime protections stay on.</p></section>
+    <p class="small neg">This bypasses startup and running system RAM checks. Low memory can freeze the computer or crash the model. Maximum runtime and supported GPU protections stay on. GPU temperature and VRAM readings require NVIDIA telemetry; macOS uses the system RAM guard.</p></section>
     <button class="primary">Save AI settings</button></form>`;
 }
 

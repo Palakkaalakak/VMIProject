@@ -1,23 +1,26 @@
 """Built-in local AI: no Ollama or LM Studio to install.
 
 On the owner's request (AI Settings > Download) this fetches, into data/ai/:
-  * the llama.cpp `llama-server` build for Windows + NVIDIA (newest CUDA 12/13 build; Vulkan as the fallback) and, for CUDA, its runtime zip
+  * llama.cpp for Windows x64 (CUDA or Vulkan), macOS Apple Silicon (Metal), or macOS Intel (CPU)
   * one GGUF model file (Gemma 4 12B, about 7 GB, from Hugging Face)
 Downloads resume if interrupted. The server is started only when an opinion is asked for (all layers on the GPU) and stopped after
-`IDLE_SECONDS` without use. Nothing is sent anywhere except these downloads; prompts stay on this PC.
+`IDLE_SECONDS` without use. Prompts stay on this computer.
 
-NOT verifiable in the cloud container (no GPU, no Windows): the asset choice, the download and the resume are tested with fakes only.
+The runtime is platform-specific; the model and assistant features are shared.
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
@@ -25,6 +28,8 @@ import urllib.request
 import zipfile
 from pathlib import Path
 from contextlib import contextmanager
+
+import psutil
 
 from vmi import ai_settings
 from vmi.config import get_settings
@@ -59,9 +64,29 @@ def ai_dir() -> Path:
     return d
 
 
+def _arch() -> str | None:
+    return {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}.get(platform.machine().lower())
+
+
+def _runtime_target() -> tuple[str, str] | None:
+    arch = _arch()
+    if sys.platform == "darwin" and arch in {"arm64", "x64"}:
+        # Upstream binaries target macOS 13.3 or newer.
+        mac = platform.mac_ver()[0]
+        if mac and tuple(map(int, mac.split(".")[:2])) < (13, 3):
+            return None
+        return f"server-macos-{arch}", "llama-server"
+    if sys.platform == "win32":
+        return "server", "llama-server.exe"  # Keep existing Windows installs.
+    return None
+
+
 def server_exe() -> Path | None:
-    found = sorted(ai_dir().glob("**/llama-server.exe")) or sorted(ai_dir().glob("**/llama-server"))
-    return found[0] if found else None
+    target = _runtime_target()
+    if target is None:
+        return None
+    directory, name = target
+    return next((p for p in sorted((ai_dir() / directory).rglob(name)) if p.is_file()), None)
 
 
 def model_path() -> Path:
@@ -74,9 +99,14 @@ def model_present() -> bool:
 
 
 # ---------------------------------------------------------------------------------------------------- choosing the build
-def pick_assets(release: dict) -> tuple[str, str | None] | None:
-    """(server zip url, CUDA-runtime zip url or None) from a llama.cpp release: Windows x64, newest CUDA first, else Vulkan."""
+def pick_assets(release: dict, *, system: str, arch: str | None) -> tuple[str, str | None] | None:
+    """Native server archive and, for Windows CUDA, its matching runtime archive."""
     assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", [])}
+    if system == "darwin" and arch in {"arm64", "x64"}:
+        url = next((u for n, u in assets.items() if re.fullmatch(rf"llama-.*-bin-macos-{arch}\.tar\.gz", n)), None)
+        return (url, None) if url else None
+    if system != "win32":
+        return None
     cuda = []
     for name in assets:
         m = re.fullmatch(r"llama-.*-bin-win-cuda-(\d+)\.(\d+)-x64\.zip", name)
@@ -110,18 +140,51 @@ def _download(url: str, dest: Path, what: str, opener=urllib.request.urlopen) ->
 def _install_runtime() -> None:
     if server_exe() is not None:
         return
+    target = _runtime_target()
+    if target is None:
+        raise RuntimeError("no built-in AI for this OS or CPU; use Ollama instead")
+    directory, name = target
     with urllib.request.urlopen(urllib.request.Request(RELEASES_API, headers={"User-Agent": "vmi-toolkit"}), timeout=30) as r:
         releases = json.loads(r.read())
-    # GitHub's "latest" can point at a tag with no binaries (v1.0.0 did), so take the newest release that has a Windows build.
-    picked = next((p for p in map(pick_assets, releases) if p), None)
+    # The latest GitHub tag does not always have binaries yet.
+    arch = _arch()
+    picked = next((p for release in releases if (p := pick_assets(release, system=sys.platform, arch=arch))), None)
     if picked is None:
-        raise RuntimeError("no Windows llama.cpp build found in the recent releases (install Ollama instead)")
-    for url in [u for u in picked if u]:
-        zp = ai_dir() / url.rsplit("/", 1)[-1]
-        _download(url, zp, f"runtime {zp.name}")
-        with zipfile.ZipFile(zp) as z:
-            z.extractall(ai_dir() / "server")
-        zp.unlink()
+        raise RuntimeError(f"no recent llama.cpp build found for {sys.platform} {arch}; use Ollama instead")
+    base = ai_dir()
+    archives = []
+    with tempfile.TemporaryDirectory(dir=base, prefix="runtime-") as scratch:
+        staging = Path(scratch) / "server"
+        staging.mkdir()
+        for url in (u for u in picked if u):
+            archive = base / url.rsplit("/", 1)[-1]
+            if not archive.is_file():
+                _download(url, archive, f"runtime {archive.name}")
+            archives.append(archive)
+            try:
+                if archive.name.endswith(".tar.gz"):
+                    # Keep native modes and relative dylib symlinks, without trusting archive paths.
+                    with tarfile.open(archive, "r:gz") as tar:
+                        tar.extractall(staging, filter="data")
+                else:
+                    with zipfile.ZipFile(archive) as zip_file:
+                        zip_file.extractall(staging)
+            except (tarfile.TarError, zipfile.BadZipFile, EOFError):
+                archive.unlink()
+                raise
+        exe = next((p for p in staging.rglob(name) if p.is_file()), None)
+        if exe is None:
+            for archive in archives:
+                archive.unlink()
+            raise RuntimeError(f"the downloaded runtime did not contain {name}")
+        if sys.platform == "darwin":
+            exe.chmod(exe.stat().st_mode | 0o100)
+        destination = base / directory
+        if destination.exists():
+            shutil.rmtree(destination)
+        staging.rename(destination)
+    for archive in archives:
+        archive.unlink()
 
 
 def _run_download() -> None:
@@ -140,6 +203,8 @@ def _run_download() -> None:
 
 def start_download() -> dict:
     """Begin (or resume) the downloads in the background."""
+    if _runtime_target() is None:
+        raise RuntimeError("no built-in AI for this OS or CPU; use Ollama instead")
     with _lock:
         if not DOWNLOAD["running"]:
             DOWNLOAD.update(running=True, error="", done=0, total=0, what="starting")
@@ -172,10 +237,12 @@ KV_AND_BUFFERS_MB = 3000          # KV cache for CTX tokens (about 2 GB) + compu
 
 def gpu_layers(free_mb: float | None = None) -> int:
     """How many layers to put on the GPU; the rest run from normal RAM (slower, but it works on smaller cards).
-    99 = everything. 0 = CPU only (no NVIDIA GPU found). Override with the VMI_AI_GPU_LAYERS environment variable."""
+    Apple Silicon uses Metal and Intel Macs use CPU. Override with VMI_AI_GPU_LAYERS."""
     env = os.environ.get("VMI_AI_GPU_LAYERS", "").strip()
     if env.lstrip("-").isdigit():
         return int(env)
+    if sys.platform == "darwin":
+        return 99 if _arch() == "arm64" else 0
     if free_mb is None:
         try:
             out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"], capture_output=True, text=True,
@@ -188,30 +255,17 @@ def gpu_layers(free_mb: float | None = None) -> int:
 
 
 def free_ram_mb() -> float | None:
-    """Free physical memory in MB (None if unknown)."""
+    """Available physical memory in MB (None if unknown)."""
     try:
-        if sys.platform == "win32":
-            import ctypes
-
-            class MS(ctypes.Structure):
-                _fields_ = [("l", ctypes.c_ulong), ("load", ctypes.c_ulong), ("tp", ctypes.c_ulonglong), ("ap", ctypes.c_ulonglong),
-                            ("tv", ctypes.c_ulonglong), ("av", ctypes.c_ulonglong), ("tx", ctypes.c_ulonglong), ("ax", ctypes.c_ulonglong),
-                            ("ae", ctypes.c_ulonglong)]
-            m = MS()
-            m.l = ctypes.sizeof(MS)
-            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
-            return m.ap / 1048576
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemAvailable"):
-                    return int(line.split()[1]) / 1024
-    except Exception:
-        pass
-    return None
+        return psutil.virtual_memory().available / 1048576
+    except (OSError, psutil.Error):
+        return None
 
 
 def gpu_state() -> dict | None:
-    """{temp, free_mb} of the hottest / fullest GPU from nvidia-smi, or None when there is none."""
+    """{temp, free_mb} from NVIDIA; Mac uses the system RAM guard for unified memory."""
+    if sys.platform == "darwin":
+        return None
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=temperature.gpu,memory.free", "--format=csv,noheader,nounits"], capture_output=True,
                              text=True, timeout=2, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0).stdout
@@ -250,34 +304,25 @@ def active_request():
             _server["last_used"] = time.time()
 
 
-def _pidfile() -> Path:
-    return ai_dir() / "llama-server.pid"
-
-
 def kill_stale() -> None:
-    """A llama-server left behind by an earlier crash or kill of this app is stopped: the one in our pid file, and any
-    other copy of our own server program whose parent process is gone (they keep the graphics memory)."""
+    """Stop orphaned copies of this installation's managed server, never a reused PID."""
     exe = server_exe()
-    if sys.platform == "win32" and exe is not None:
-        script = ("Get-CimInstance Win32_Process -Filter \"Name='llama-server.exe'\" | Where-Object { $_.ExecutablePath -eq $env:VMI_LLAMA_EXE "
-                  "-and -not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+    if exe is None:
+        return
+    for proc in psutil.process_iter():
         try:
-            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, timeout=20,
-                           env={**os.environ, "VMI_LLAMA_EXE": str(exe)}, creationflags=subprocess.CREATE_NO_WINDOW)
-        except Exception:
-            pass
-    try:
-        pid = int(_pidfile().read_text().strip())
-        _pidfile().unlink(missing_ok=True)
-        if sys.platform == "win32":
-            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=10,
-                                 creationflags=subprocess.CREATE_NO_WINDOW).stdout
-            if "llama-server" in out.lower():
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
-        else:
-            os.kill(pid, 15)
-    except Exception:
-        pass
+            if proc.name().lower() != exe.name.lower() or Path(proc.exe()).resolve() != exe.resolve():
+                continue
+            parent = proc.ppid()
+            if (os.name != "nt" and parent == 1) or not psutil.pid_exists(parent):
+                proc.terminate()
+                try:
+                    proc.wait(5)
+                except psutil.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(5)
+        except (OSError, psutil.Error):
+            continue
 
 
 def _guard(proc: subprocess.Popen) -> None:
@@ -325,7 +370,11 @@ def ensure_running(wait: float = 120.0) -> str:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         for ngl in dict.fromkeys(plan):
             ram = free_ram_mb()
-            need = max(limits.min_free_ram_mb, MIN_START_RAM_MB if ngl >= 99 else 6144)
+            if sys.platform == "darwin":
+                # Metal and CPU both allocate from system RAM. Leave headroom for the OS.
+                need = limits.min_free_ram_mb + model_path().stat().st_size // 1048576 + KV_AND_BUFFERS_MB
+            else:
+                need = max(limits.min_free_ram_mb, MIN_START_RAM_MB if ngl >= 99 else 6144)
             if not limits.override_ram_guard and ram is not None and ram < need:
                 raise SafetyBlocked(f"Cannot load the built-in model with {ram:.0f} MB of free system RAM. "
                                     f"This configuration needs {need} MB to start. Close other programs, or review the RAM override in AI Settings.")
@@ -335,10 +384,6 @@ def ensure_running(wait: float = 120.0) -> str:
             _server["proc"] = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags | low)
             _server["run_trip_from"] = _server["tripped_at"]
             _server["port"], _server["last_used"], _server["started"] = port, time.time(), time.time()
-            try:
-                _pidfile().write_text(str(_server["proc"].pid))
-            except OSError:
-                pass
             proc = _server["proc"]
             deadline = time.time() + wait
             died = False
@@ -382,10 +427,6 @@ def stop() -> None:
             except subprocess.TimeoutExpired:
                 p.kill()
         _server["proc"] = None
-        try:
-            _pidfile().unlink(missing_ok=True)
-        except OSError:
-            pass
 
 import atexit  # noqa: E402
 atexit.register(stop)          # the server never outlives the app
@@ -517,5 +558,5 @@ def chat_with_tools(messages: list[dict], tools: list[dict], run_tool, max_round
 def status() -> dict:
     return {"server_present": server_exe() is not None, "model_present": model_present(), "ready": ready(),
             "running": _server["proc"] is not None and _server["proc"].poll() is None,
-            "download": dict(DOWNLOAD), "model": MODEL_FILE, "supported": sys.platform == "win32",
+            "download": dict(DOWNLOAD), "model": MODEL_FILE, "supported": _runtime_target() is not None,
             "safety_stop": _server["tripped"]}

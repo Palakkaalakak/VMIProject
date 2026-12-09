@@ -13,8 +13,11 @@ Needs `pip install playwright`: it drives the Edge or Chrome already installed (
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Callable, Iterator
 
 from vmi.data.ibportal import routes
@@ -52,10 +55,13 @@ class BrowserHttp:
         pass
 
 
-def _launch(pw):
+def _launch(pw, say=print):
     errors = []
     for channel in BROWSERS:
         try:
+            if channel is None and sys.platform == "darwin" and not Path(pw.chromium.executable_path).is_file():
+                say("Chrome or Edge could not be opened. Installing the VMI browser for IBKR (first time only)...")
+                subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True, timeout=300)
             return pw.chromium.launch(headless=False, **({"channel": channel} if channel else {}))
         except Exception as exc:
             errors.append(f"{channel or 'chromium'}: {str(exc).splitlines()[0][:100]}")
@@ -90,7 +96,7 @@ def login(login_timeout: float = 600.0, say: Callable[[str], None] = print) -> I
     except ImportError as exc:
         raise PortalError("playwright is not installed: pip install playwright") from exc
     with sync_playwright() as pw:
-        browser = _launch(pw)
+        browser = _launch(pw, say)
         try:
             context = browser.new_context()
             page = context.new_page()
