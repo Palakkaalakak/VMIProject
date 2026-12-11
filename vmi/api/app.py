@@ -729,6 +729,7 @@ class StockOrder(BaseModel):
     side: str
     qty: float | None = None
     dollars: float | None = None
+    trim_percent: float | None = Field(default=None, gt=0, lt=100)  # SELL: percentage of current holding
     tranche: bool = False          # auto-size one VMI tranche
     multiplier: float = 1.0        # category multiplier (½ speculative, ¾ narrow moat)
     note: str = ""
@@ -815,11 +816,11 @@ def portfolio_trades(pid: int):
 def stock_order(pid: int, body: StockOrder):
     from vmi.paper import engine
     journal = {"tags": body.tags, "thesis": body.thesis, "source": "manual", "entry_type": body.entry_type}
-    if body.tranche and body.side.upper() == "BUY":
+    if body.trim_percent is None and body.tranche and body.side.upper() == "BUY":
         from vmi.paper import autotrade
         return autotrade.buy_manual_tranche(pid, body.symbol, body.multiplier, body.note, body.fees, journal)
     return engine.trade_stock(pid, body.symbol, body.side, body.qty, body.dollars, body.note,
-                              fees=body.fees, journal=journal)
+                              fees=body.fees, journal=journal, trim_percent=body.trim_percent)
 
 
 @pr.post("/{pid}/orders/option")

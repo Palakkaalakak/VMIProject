@@ -7,8 +7,8 @@ settled lazily by `settle_expired()` (called on every portfolio read) using the 
 from __future__ import annotations
 
 from vmi.workspaces import WorkspaceExecutor
-from math import isfinite
-from datetime import date, datetime, time, timedelta
+from math import floor, isfinite
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import delete, func, select
@@ -230,21 +230,36 @@ def _position(s, pid: int, key: str):
 
 def trade_stock(pid: int, symbol: str, side: str, qty: float | None = None, dollars: float | None = None,
                 note: str = "", quote=None, *, fees: float = 0.0, journal: dict | None = None,
-                ts: datetime | None = None) -> dict:
-    """journal: optional {"tags", "thesis", "source", "kind", "context": {...}, "analyse": bool}."""
+                ts: datetime | None = None, trim_percent: float | None = None) -> dict:
+    """Execute a paper stock order; a trim sells a percentage of the current holding to raise cash."""
     symbol = symbol.upper().strip()
+    side = side.upper()
     q = quote or _stock_quote(symbol)
     with store.session() as s:
         p = s.get(store.Portfolio, pid)
         if not p:
             raise TradeError("portfolio not found")
+        pos = _position(s, pid, symbol)
+        if trim_percent is not None:
+            if side != "SELL" or qty is not None or dollars is not None or not 0 < trim_percent < 100:
+                raise TradeError("a rebalance trim must sell a percentage greater than 0 and less than 100")
+            if pos is None or pos.qty <= 0:
+                raise TradeError(f"no {symbol} shares to trim")
+            qty = floor(pos.qty * (trim_percent / 100) * 10_000) / 10_000
+            if not 0 < qty < pos.qty:
+                raise TradeError("trim must sell at least 0.0001 share and leave shares in the position")
+            journal = {**(journal or {}), "source": ledger.REBALANCE_SOURCE}
+            note = f"Rebalance trim ({trim_percent:g}%)" + (f": {note}" if note else "")
+        ts = ts or datetime.now(timezone.utc)
+        if side == "BUY" and (blocked := ledger.rebalance_buy_block(s, p, symbol, ts)):
+            raise TradeError(blocked)
         f = fills.stock_fill(side, q)
         if qty is None:
             if not dollars:
                 raise TradeError("give qty or dollars")
             qty = round(dollars / f.price, 4)   # fractional shares allowed (Lesson 8 §4.3)
-        j = _journal(journal, symbol, "stock", q, p, _position(s, pid, symbol),
-                     {"order": {"side": side.upper(), "qty": qty, "dollars": dollars}, "fill": f.to_dict()})
+        j = _journal(journal, symbol, "stock", q, p, pos,
+                     {"order": {"side": side, "qty": qty, "dollars": dollars}, "fill": f.to_dict()})
         entry_type = j.pop("entry_type", None)             # kept in the trade context + tags, linked to the touch below
         if entry_type:
             j["context"]["entry_type"] = entry_type
@@ -435,7 +450,7 @@ def summary(pid: int, quotes: bool = True, *, settle: bool = True) -> dict[str, 
                 "realized_pnl": realized, "total_return": investment_pnl / paid_in if paid_in else None,
                 "external_deposits": deposits, "capital_contributed": paid_in, "investment_pnl": investment_pnl,
                 "reserved_cash": reserved_cash(p), "free_cash": p.cash - reserved_cash(p),
-                "full_allocation": full_alloc, "positions": sorted(rows, key=lambda r: -abs(r["market_value"])),
+                "rebalance_cooldown_days": cfg["rebalance_cooldown_days"], "full_allocation": full_alloc, "positions": sorted(rows, key=lambda r: -abs(r["market_value"])),
                 "n_stocks": sum(1 for r in rows if r["sec_type"] == "STK")}
 
 

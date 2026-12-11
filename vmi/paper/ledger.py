@@ -12,7 +12,7 @@ Nothing here talks to a broker.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import Any, Iterable
 
@@ -21,6 +21,8 @@ from sqlalchemy import select, update
 from vmi import store
 
 EPS = 1e-9
+REBALANCE_SOURCE = "rebalance"
+DEFAULT_REBALANCE_COOLDOWN_DAYS = 30
 EDITABLE = ("ts", "side", "qty", "price", "mid", "fees", "note", "tags", "thesis", "kind", "symbol", "sec_type",
             "expiry", "strike", "right", "multiplier", "context")
 
@@ -83,6 +85,23 @@ def _ts(v: Any) -> str:
         return str(v or "")
     dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc).isoformat()
+
+
+def rebalance_buy_block(s, portfolio: store.Portfolio, symbol: str, when: datetime) -> str | None:
+    """Use the most recent trim at the proposed fill time, not at the time of the replay."""
+    days = (portfolio.settings or {}).get("rebalance_cooldown_days", DEFAULT_REBALANCE_COOLDOWN_DAYS)
+    if not days:
+        return None
+    at = datetime.fromisoformat(_ts(when)).replace(tzinfo=None)  # stored trade times are naive UTC
+    t = store.Trade
+    cutoff = s.scalar(select(t.ts).where(
+        t.portfolio_id == portfolio.id, t.symbol == symbol, t.sec_type == "STK", t.side == "SELL",
+        t.kind == "fill", t.source == REBALANCE_SOURCE, t.ts <= at, t.ts > at - timedelta(days=days),
+    ).order_by(t.ts.desc()).limit(1))
+    if cutoff is not None:
+        until = cutoff + timedelta(days=days)
+        return f"{symbol} is on a rebalancing no-buy period until {until:%Y-%m-%d %H:%M} UTC"
+    return None
 
 
 def _order(rows: Iterable[dict]) -> list[dict]:
@@ -336,7 +355,7 @@ def _dry_run(s, p: store.Portfolio, rows: list[dict], allow_negative_cash: bool)
 
 
 def add_trade(pid: int, data: dict, reason: str, allow_negative_cash: bool = False, match_plan: bool = True,
-              *, protect_cash_reserves: bool = False) -> dict:
+              *, protect_cash_reserves: bool = False, respect_rebalance: bool = False) -> dict:
     """Back-dated / missing order. data: symbol, side, qty, price, ts (ISO), optional sec_type/expiry/strike/right,
     fees, mid, note, tags, thesis, kind, context."""
     if not reason.strip():
@@ -344,6 +363,9 @@ def add_trade(pid: int, data: dict, reason: str, allow_negative_cash: bool = Fal
     d = _normalise({"kind": "fill", **data})
     with store.session() as s:
         p = _portfolio(s, pid)
+        if respect_rebalance and d["sec_type"] == "STK" and d["side"] == "BUY":
+            if blocked := rebalance_buy_block(s, p, d["symbol"], d["ts"]):
+                raise LedgerError(blocked)
         rep = _dry_run(s, p, _replay_rows(s, pid) + [{**d, "id": None}], allow_negative_cash)
         if protect_cash_reserves:
             reserved = sum(-x["qty"] * x["strike"] * x["multiplier"] for x in rep["positions"].values()

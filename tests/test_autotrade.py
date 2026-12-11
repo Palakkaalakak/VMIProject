@@ -624,3 +624,36 @@ def test_backdater_update_retries_incomplete_scan_and_excludes_today(pid):
     assert [(e["symbol"], e["day"]) for e in updated["events"]] == [("NEW", "2026-11-19")]
     assert autotrade.settings(pid)["backdater_checkpoint"] == "2026-11-20"
     assert autotrade.backdate(pid, 10, mode="update", now=now, history_fn=lambda _: bars)["events"] == []
+
+
+@pytest.mark.parametrize("reserved", [False, True])
+def test_cashless_update_skips_market_data_and_keeps_checkpoint(pid, reserved):
+    now = datetime(2026, 11, 19, 20, tzinfo=timezone.utc)
+    autotrade.upsert_plan(pid, "AAA", auto=True, buy_levels=[60])
+    bars = pd.DataFrame([{"open": 100, "high": 110, "low": 80}], index=["2026-11-18"])
+    autotrade.backdate(pid, 1, mode="update", now=now, history_fn=lambda _: bars)
+    order = ({"symbol": "PUT", "sec_type": "OPT", "right": "P", "strike": 1000,
+              "expiry": "20261218", "side": "SELL", "qty": 1, "price": 1, "fees": 100} if reserved
+             else {"symbol": "BBB", "side": "BUY", "qty": 1000, "price": 100})
+    ledger.add_trade(pid, {**order, "ts": now.isoformat()}, reason="use all free cash")
+    result = autotrade.backdate(pid, 1, mode="update", now=now + timedelta(days=1),
+                                history_fn=lambda _: pytest.fail("no price fetch needed"))
+    assert result["events"] == [] and result["plans_checked"] == 0
+    assert any("No free cash" in warning for warning in result["warnings"])
+    assert autotrade.settings(pid)["backdater_checkpoint"] == "2026-11-19"
+
+
+def test_rebalance_cooldown_uses_the_proposed_fill_time(pid):
+    trimmed_at = datetime(2026, 11, 17, 15, tzinfo=timezone.utc)
+    engine.trade_stock(pid, "AAA", "BUY", qty=10, quote=quote(100)("AAA"), ts=trimmed_at - timedelta(days=7))
+    engine.trade_stock(pid, "AAA", "SELL", trim_percent=50, quote=quote(100)("AAA"), ts=trimmed_at)
+    autotrade.upsert_plan(pid, "AAA", auto=True, buy_levels=[95])
+    autotrade.update_settings(pid, {"rebalance_cooldown_days": 2, "tranche_cooldown_days": 0})
+    now = trimmed_at + timedelta(days=1)
+    assert not autotrade.run(pid, quote_fn=quote(94), history_fn=no_history, in_session=lambda: True, now=now)
+    bars = pd.DataFrame([{"open": 100, "high": 110, "low": 90}] * 2, index=["2026-11-16", "2026-11-17"])
+    replay = autotrade.backdate(pid, 5, mode="update", now=now, history_fn=lambda _: bars)
+    assert [event["day"] for event in replay["events"]] == ["2026-11-16"]
+    assert any("no-buy period" in reason for reason in replay["reasons"]["AAA"])
+    engine.trade_stock(pid, "AAA", "BUY", qty=1, quote=quote(94)("AAA"), ts=trimmed_at + timedelta(days=2))
+    assert ledger.verify(pid)["ok"]

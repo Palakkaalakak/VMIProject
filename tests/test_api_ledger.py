@@ -25,6 +25,28 @@ def test_create_asks_auto_trade_and_sets_sizing(client):
     assert s["auto_trade"] is True and s["sizing_mode"] == "target"       # no watchlist linked yet
 
 
+def test_rebalance_order_raises_cash_and_blocks_only_that_ticker(client):
+    pid = _pf(client)
+    base = f"/api/portfolios/{pid}"
+    order = base + "/orders/stock"
+    buy = {"symbol": "AAA", "side": "BUY", "qty": 10}
+    initial = client.post(order, json=buy).json()
+    assert client.get(base + "/settings").json()["rebalance_cooldown_days"] == 30
+    trim = client.post(order, json={"symbol": "AAA", "side": "SELL", "trim_percent": 25}).json()
+    assert trim["trade"]["source"] == "rebalance" and trim["trade"]["qty"] == 2.5
+    assert trim["position"]["qty"] == 7.5
+    assert trim["cash"] - initial["cash"] == pytest.approx(2.5 * trim["trade"]["price"])
+    blocked = client.post(order, json=buy)
+    assert blocked.status_code == 400 and "no-buy period" in blocked.json()["detail"]
+    assert client.post(order, json={**buy, "symbol": "BBB"}).status_code == 200
+    other = client.post("/api/portfolios", json={"name": "Other", "cash": 10_000}).json()["id"]
+    assert client.post(f"/api/portfolios/{other}/orders/stock", json=buy).status_code == 200
+    assert client.put(base + "/settings", json={"rebalance_cooldown_days": -1}).status_code == 400
+    assert client.put(base + "/settings", json={"rebalance_cooldown_days": 0}).status_code == 200
+    assert client.post(order, json=buy).status_code == 200
+    assert client.get(base + "/verify").json()["ok"]
+
+
 def test_admin_add_edit_delete_over_http(client):
     pid = _pf(client)
     r = client.post(f"/api/portfolios/{pid}/orders/stock", json={"symbol": "AAA", "side": "BUY", "qty": 10,

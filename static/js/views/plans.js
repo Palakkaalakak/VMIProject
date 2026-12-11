@@ -56,6 +56,7 @@ async function draw(root, id) {
           <label>Weekdays between buys at the same tranche <input name="tranche_cooldown_days" type="number" min="0" max="30" required value="${c.tranche_cooldown_days ?? 3}"><small>0 allows buys on consecutive sessions. The same level can fill at most once per session.</small></label>
           <label>Weekdays between buys at the second-last tranche <input name="second_last_cooldown_days" type="number" min="0" max="30" value="${c.second_last_cooldown_days ?? ""}"><small>Blank uses the wait above. Applies to each stock's second-lowest buy level (3rd of 4, 4th of 5).</small></label>
           <label><input name="first_tranche_twice" type="checkbox" ${c.first_tranche_twice ? "checked" : ""}> Fill the first tranche only twice<small>Each stock's highest buy level can be bought at most 2 times until the position is fully sold.</small></label>
+          <label>Calendar days with no buys after a rebalance trim <input name="rebalance_cooldown_days" type="number" min="0" max="365" required value="${c.rebalance_cooldown_days}"><small>Applies to the trimmed ticker only. 0 disables the window.</small></label>
           <label>Recover offline fills routinely <select name="backfill"><option value="true" ${c.backfill ? "selected" : ""}>Yes (backdated)</option><option value="false" ${c.backfill ? "" : "selected"}>No</option></select></label>
         </div></fieldset>
         <button class="primary">Save defaults</button>
@@ -123,6 +124,7 @@ async function draw(root, id) {
       await api.savePfSettings(id, { auto_trade: f.auto_trade.value === "true", sizing_mode: f.sizing_mode.value, watchlist_id: num(f.watchlist_id.value),
         ...(f.manual_allocation.disabled ? {} : { manual_allocation: num(f.manual_allocation.value) }),
         ...(f.target_positions.disabled ? {} : { target_positions: +f.target_positions.value }),
+        rebalance_cooldown_days: f.rebalance_cooldown_days.valueAsNumber,
         tranches: +f.tranches.value, dynamic_tranches: f.dynamic_tranches.value === "true", market_hours_only: f.market_hours_only.value === "true", backfill: f.backfill.value === "true", first_tranche_twice: f.first_tranche_twice.checked, tranche_cooldown_days: +f.tranche_cooldown_days.value, second_last_cooldown_days: f.second_last_cooldown_days.value === "" ? null : +f.second_last_cooldown_days.value });
       toast("Defaults saved", "ok"); await draw(root, id);
     });

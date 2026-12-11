@@ -40,7 +40,7 @@ ET = ZoneInfo("America/New_York")
 DEFAULTS: dict[str, Any] = {"sizing_mode": None, "watchlist_id": None, "manual_allocation": None,
                             "tranches": RULES.portfolio.tranches, "dynamic_tranches": RULES.portfolio.dynamic_tranches, "auto_trade": False, "market_hours_only": True,
                             "backfill": True, "fill_tolerance": 0.0, "alert_tolerance": RULES.technical.near_level_pct,
-                            "max_backfill_days": 120,
+                            "max_backfill_days": 120, "rebalance_cooldown_days": ledger.DEFAULT_REBALANCE_COOLDOWN_DAYS,
                             "tranche_cooldown_days": 3, "second_last_cooldown_days": None, "first_tranche_twice": False, "option_alerts": False, "option_alert_watchlist_id": None}
 SIZING_MODES = ("watchlist", "target", "manual")
 OPEN = ("pending", "alerted", "scheduled")
@@ -77,6 +77,10 @@ def update_settings(pid: int, changes: dict) -> dict:
         days = changes["tranche_cooldown_days"]
         if type(days) is not int or not 0 <= days <= 30:
             raise PlanError("same-tranche cooldown must be a whole number from 0 to 30")
+    if "rebalance_cooldown_days" in changes:
+        days = changes["rebalance_cooldown_days"]
+        if type(days) is not int or not 0 <= days <= 365:
+            raise PlanError("rebalancing cooldown must be a whole number from 0 to 365")
     days = changes.get("second_last_cooldown_days")  # None follows the normal wait
     if days is not None and (type(days) is not int or not 0 <= days <= 30):
         raise PlanError("second-last tranche cooldown must be a whole number from 0 to 30")
@@ -460,7 +464,7 @@ def _fill_backfill(pid: int, plan, idx: int, side: str, bar_day: date, open_px: 
     res = ledger.add_trade(pid, {"symbol": plan.symbol, "side": side, "qty": qty, "price": f.price, "mid": ref,
                                  "ts": when.isoformat(), "note": note, "context": ctx, "kind": "fill"},
                            reason=f"auto-backfill {plan.symbol} level {idx + 1}", match_plan=False,
-                           protect_cash_reserves=recovery)
+                           protect_cash_reserves=recovery, respect_rebalance=True)
     with store.session() as s:
         t = s.get(store.Trade, res["trade_id"])
         t.source = "auto-backfill"
@@ -656,6 +660,8 @@ def _future_deposits(pid: int):
 
 
 def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: datetime, out: dict, *, mode: str) -> bool:
+    from vmi.paper import engine
+
     cfg = settings(pid)
     wid = cfg.get("watchlist_id")
     if mode == "full" and wid:
@@ -670,7 +676,6 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
     holdings = _BackdateHoldings(pid)
     recovery = mode != "full"
     now_ts = ledger._ts(now)
-    future_deposits = _future_deposits(pid)
     states: list[dict] = []
     with store.session() as s:
         plans = [p for p in s.scalars(_runnable_plans().where(store.TranchePlan.portfolio_id == pid)
@@ -681,6 +686,10 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
             out["warnings"].append("no active plans: nothing was checked" if mode == "full" else "No active automatic plans with buy levels to check.")
             return True
         if recovery:
+            portfolio = s.get(store.Portfolio, pid)
+            if portfolio.cash - engine.reserved_cash(portfolio) <= ledger.EPS:
+                out["warnings"].append("No free cash to add buys. No prices were fetched and the checkpoint was left unchanged.")
+                return True
             snapshot = _portfolio_summary(pid, settle=False)  # recovery must not settle unrelated options
             equity = snapshot["equity"]
             positions = {p["symbol"]: p for p in snapshot["positions"] if p["sec_type"] == "STK"}
@@ -714,6 +723,7 @@ def _backdate_portfolio(pid: int, start: date, history_fn: Callable, now: dateti
                            "sells": [dict(l) for l in sells], "bars": {}, "fills": 0, "allocations": {}})
         s.commit()
 
+    future_deposits = _future_deposits(pid)
     # Only market-data reads run in the pool. Consuming results in plan order keeps the replay deterministic.
     timeline: dict[date, list[tuple]] = defaultdict(list)
     if states:

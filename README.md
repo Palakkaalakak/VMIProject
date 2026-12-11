@@ -99,6 +99,12 @@ overrides do not change. Headline return is investment gain or loss divided by t
 and drawdown adjust for deposits as beginning-of-day flows; exact as-of snapshots use the actual deposit timestamp.
 Cash deposits are separate from trades and listed separately in the ledger export.
 
+## Paper portfolio rebalancing
+
+In **Portfolios → Positions**, choose **Rebalance** next to a stock and enter the percentage to sell. The proceeds stay in the portfolio as cash; no replacement order is placed. Shares reserved for covered calls cannot be sold.
+
+New manual and automated stock buys for the trimmed ticker are blocked for 30 calendar days by default. Change this per portfolio under **Plans & sizing → Sizing and automation defaults**, or set it to `0` to disable it. **Update since last run** skips price checks when there is no free cash and keeps its checkpoint so you can retry later.
+
 ## Options scanner
 
 In **Options → Options opportunities · paper portfolio**, pick a portfolio and one watchlist or **All watchlists**.

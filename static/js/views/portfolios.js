@@ -102,7 +102,7 @@ async function detail(box, id) {
       <div class="inline"><span class="seg" id="pf-by">${BY.map(([k, l]) => `<button type="button" class="secondary small ${k === "sector" ? "on" : ""}" data-v="${k}">${esc(l)}</button>`).join("")}</span></div>
       <div class="pf-break"><div id="pf-pie"></div><div id="pf-tags"></div></div></section>
     <section class="card"><h3>Trades</h3><div id="pf-trades"></div></section>`;
-  $("#pf-pos", box).appendChild(table(POS_COLS, p.positions || [], { actions: posActions(id, () => detail(box, id)), empty: "No positions — analyse a stock and buy a tranche.", initialSort: { key: "market_value" } }));
+  $("#pf-pos", box).appendChild(table(POS_COLS, p.positions || [], { actions: posActions(p, () => detail(box, id)), empty: "No positions — analyse a stock and buy a tranche.", initialSort: { key: "market_value" } }));
   $("#pf-trades", box).appendChild(table(TRADE_COLS, trades || [], { empty: "No trades yet", initialSort: { key: "ts" } }));
   breakdownCard(box, id, p.equity);
   const history = $("#pf-history", box);
@@ -155,6 +155,29 @@ function depositDialog(id, refresh) {
       const { amount, ts, note } = form.elements;
       await api.depositCash(id, {amount: amount.valueAsNumber, ts: ts.value ? new Date(ts.value).toISOString() : null, note: note.value});
       m.close(); toast("Deposit recorded", "ok"); await refresh();
+    });
+  };
+}
+
+function rebalanceDialog(portfolio, position, refresh) {
+  const days = portfolio.rebalance_cooldown_days;
+  const m = modal(`Rebalance · ${position.symbol}`, `<form class="grid">
+    <p>Trim this paper holding to make cash available for other positions. The proceeds stay in this portfolio; no replacement buy is placed by this action.</p>
+    <p class="small muted">${days ? `New stock buys for this ticker will be blocked for ${days} calendar days.` : "This portfolio has no rebalancing no-buy period."}
+      Change the window under <a href="#/plans/${portfolio.id}">Plans &amp; sizing</a>.</p>
+    <label>Percentage of ${fmt.num(position.qty, 4)} shares to sell
+      <input name="percent" type="number" min="0.01" max="99.99" step="0.01" value="25" required></label>
+    <button class="primary">Confirm paper trim</button></form>`);
+  const form = $("form", m.el);
+  $("a", form).addEventListener("click", () => m.close());
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    run(e.submitter, async () => {
+      const { trade } = await api.stockOrder(portfolio.id, { symbol: position.symbol, side: "SELL",
+        trim_percent: form.elements.percent.valueAsNumber });
+      m.close();
+      toast(`Trimmed ${fmt.num(trade.qty, 4)} ${trade.symbol} · raised ${fmt.money(trade.qty * trade.price)}`, "ok");
+      await refresh();
     });
   };
 }
@@ -591,12 +614,14 @@ const POS_COLS = [
   { key: "return_pct", label: "Return", cls: "num", render: (r) => `<span class="${signClass(r.return_pct)}">${fmt.pct(r.return_pct)}</span>` },
   { key: "weight", label: "Weight", cls: "num", render: (r) => fmt.pct(r.weight) },
   { key: "tranches_filled", label: "Tranches", cls: "num", render: (r) => r.position_full ? "Full · 100%" : r.tranches_filled ?? "" },
-  { key: "_act", label: "", render: (r) => r.sec_type === "STK" ? `<button class="small secondary" data-action="sellAll">Sell all</button>` : "" },
+  { key: "_act", label: "", render: (r) => r.sec_type === "STK" ? `<button class="small secondary" data-action="rebalance">Rebalance</button>
+    <button class="small secondary" data-action="sellAll">Sell all</button>` : "" },
 ];
 
-const posActions = (pid, refresh) => ({
+const posActions = (portfolio, refresh) => ({
+  rebalance: (r) => rebalanceDialog(portfolio, r, refresh),
   sellAll: (r, btn) => run(btn, async () => {
-    const res = await api.stockOrder(pid, { symbol: r.symbol, side: "SELL", qty: r.qty });
+    const res = await api.stockOrder(portfolio.id, { symbol: r.symbol, side: "SELL", qty: r.qty });
     toast(`Sold ${fmt.num(r.qty, 4)} ${r.symbol} @ ${fmt.money(res.trade.price)}`, "ok");
     refresh();
   }),
