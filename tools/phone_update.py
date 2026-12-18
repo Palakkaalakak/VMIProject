@@ -222,9 +222,8 @@ def since_start(x: dict) -> str:
 
 
 def chat_text(d: dict) -> str:
-    now, t = d["now"], d["total"]
-    out = [f"**VMI update · {now.astimezone(BKK):%a %-d %b, %-I:%M %p} Bangkok · {d['label']}**",
-           f"Total {money(t['eq'])} · today {pct(t['day_pct'])} ({signed(t['dday'])}) · {since_start(t)}", ""]
+    now = d["now"]
+    out = [f"**VMI update · {now.astimezone(BKK):%a %-d %b, %-I:%M %p} Bangkok · {d['label']}**", ""]
     for x in d["ports"]:
         out.append(f"**{x['name']}** {money(x['eq'])} · cash {money(x['cash'])} · today {pct(x['day_pct'])} "
                    f"({signed(x['dday'])}) · {since_start(x)}")
