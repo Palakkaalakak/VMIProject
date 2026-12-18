@@ -45,7 +45,7 @@ DEFAULTS: dict[str, Any] = {"sizing_mode": None, "watchlist_id": None, "manual_a
 SIZING_MODES = ("watchlist", "target", "manual")
 OPEN = ("pending", "alerted", "scheduled")
 MIN_ORDER = 25.0
-MAX_BACKDATE_DAYS = 1096  # three calendar years, including a possible leap day
+MAX_BACKDATE_DAYS = 1827  # five years in days, allowing for two leap days
 _HISTORY_WORKERS = 8     # bound concurrent requests to IB / Yahoo
 _LOCK = threading.RLock()  # the background minute loop and the manual run / backdater never overlap
 
@@ -354,8 +354,10 @@ def _default_history(symbol: str) -> pd.DataFrame:
 
 def _replay_history(symbol: str, days: int) -> pd.DataFrame:
     from vmi.data import market
-    # More than one year: use 5y, including for two calendar years of 731 days.
-    return market.history(symbol, "5y" if days > 365 else "1y", force=True)
+    # Near the five-year limit, fetch extra history so the provider's 5y range
+    # doesn't truncate the first requested days. The replay still clips to its own window.
+    period = "10y" if days >= 5 * 365 else "5y" if days > 365 else "1y"
+    return market.history(symbol, period, force=True)
 
 
 def _in_session() -> bool:

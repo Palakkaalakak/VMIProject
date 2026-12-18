@@ -71,7 +71,7 @@ async function draw(root, id) {
     <section class="card plan-recovery"><span class="plan-kicker">OFFLINE RECOVERY</span><h3>Backdater</h3>
       <p class="muted">Recover missed automatic paper buys from completed daily bars without editing or deleting any existing order. No sells in these two modes.</p>
       <p class="small">${c.backdater_checkpoint ? `Last checkpoint: <b>${esc(c.backdater_checkpoint)}</b> (New York date, exclusive).` : "No checkpoint yet. The first update uses the lookback below."}</p>
-      <div class="inline plan-actions"><label>Lookback (days) <input id="pl-bd-days" type="number" min="1" max="${maxBackdate}" value="30"></label>
+      <div class="inline plan-actions"><label>Lookback (days) <input id="pl-bd-days" type="number" min="1" max="${maxBackdate}" value="30"><small>Up to 5 years (${maxBackdate} days).</small></label>
         <button type="button" id="pl-update" class="primary">Update since last run</button>
         <button type="button" id="pl-add" class="secondary">Add missed buys</button></div>
       <details><summary>Advanced: full Backdater</summary><p class="small muted">The original scan runs over the selected lookback. It can add both buys and sells, including on alert-only plans, and import missing plans from the linked watchlist.</p>

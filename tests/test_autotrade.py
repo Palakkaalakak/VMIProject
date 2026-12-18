@@ -129,6 +129,38 @@ def test_backdate_fetches_history_beyond_one_year(pid, monkeypatch, mode):
     assert ledger.verify(pid)["ok"]
 
 
+@pytest.mark.parametrize("mode, days", [("full", 1827), ("additive", 1828), ("update", 30)])
+def test_backdate_five_year_limit(pid, monkeypatch, mode, days):
+    from vmi.data import market
+
+    now = datetime(2024, 3, 1, 17, tzinfo=timezone.utc)
+    start = date(2019, 3, 1)  # exactly five calendar years, spanning two leap days
+    earlier = start - timedelta(days=1)
+    autotrade.update_settings(pid, {"auto_trade": True})
+    autotrade.upsert_plan(pid, "AAA", buy_levels=[95], intrinsic_value=110)
+    if mode == "update":
+        with store.session() as s:
+            p = s.get(store.Portfolio, pid)
+            p.settings = {**p.settings, "backdater_checkpoint": str(earlier)}
+            s.commit()
+
+    calls = []
+
+    def history(symbol, period, *, force):
+        calls.append((symbol, period, force))
+        return pd.DataFrame({"open": 94., "high": 96., "low": 90., "close": 94.},
+                            index=pd.to_datetime([earlier, start]))
+
+    monkeypatch.setattr(market, "history", history)
+    result = autotrade.backdate(pid, days, mode=mode, now=now)
+    assert calls == [("AAA", "10y", True)]
+    assert result["days"] == 1827 and result["start"] == str(start)
+    assert result["buys"] == 1 and _trades(pid)[0]["ts"].startswith(str(start))
+    if mode == "update":
+        assert any("Checkpoint predates the supported window" in warning for warning in result["warnings"])
+    assert ledger.verify(pid)["ok"]
+
+
 def test_sell_level_over_iv(pid):
     autotrade.update_settings(pid, {"auto_trade": True})
     engine.trade_stock(pid, "AAA", "BUY", 30, quote=Quote("AAA", last=100, avg_volume=1e7, source="yahoo"))
