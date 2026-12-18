@@ -35,7 +35,7 @@ def _tone(day):
         return "no day change is available"
     a = abs(day)
     if a < 0.3:
-        return f"a flat session ({pct(day)})"
+        return f"a flat session at {pct(day)}"
     word = ("a strong" if a >= 1.5 else "a mild") + (" gain" if day > 0 else " decline")
     if a >= 3:
         word = "a sharp rally" if day > 0 else "a heavy sell-off"
