@@ -166,6 +166,7 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
             prev += (ref or last) * qty * mult
             rows.append(dict(key=r["key"], sym=r["symbol"], stk=stk, qty=qty, price=last, mv=mv, cost=cost, how=how,
                              day=day, gain=(mv - cost) / abs(cost) * 100 if cost else None, pnl=mv - cost,
+                             realized=float(r["realized_pnl"] or 0) if "realized_pnl" in r.keys() else 0.0,
                              dday=mv - (ref or last) * qty * mult))
             if stk and day is not None and how == "live":
                 movers[r["symbol"]] = (day, last)
