@@ -138,9 +138,7 @@ def portfolio_comment(x):
 
 
 def overview_comment(d):
-    # A combined CAGR mixes portfolios that started years apart, so the total shows the dollar gain instead
-    t = d["total"] = dict(d["total"], cagr=None)
-    ports = d["ports"]
+    t, ports = d["total"], d["ports"]
     s = [f"Across {len(ports)} portfolios the combined value is {money(t['eq'])}, with {_tone(t['day_pct'])} "
          f"({signed(t['dday'])}). " + _total_line(t, "The total")]
     if len(ports) > 1 and all(p["day_pct"] is not None for p in ports):
@@ -704,7 +702,9 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
 
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=14 * mm, rightMargin=14 * mm, topMargin=14 * mm, bottomMargin=13 * mm,
                             title=f"VMI Portfolio Performance Report {when:%Y-%m-%d %H:%M}", author="VMI automated reporting")
-    t, ports = d["total"], d["ports"]
+    # A combined CAGR mixes portfolios that started years apart, so the total shows the dollar gain instead
+    t = d["total"] = dict(d["total"], cagr=None)
+    ports = d["ports"]
     comb = combined(d)
     stats = {p["name"]: risk_stats(p) for p in ports}
     for p in ports:  # short app history: use the one-year look-back of today's holdings for volatility and drawdown
@@ -760,7 +760,8 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     story.append(Table([[Paragraph(f'<font size="7.5" color="{pcol[p["name"]]}"><b>{p["name"]}</b></font><br/>'
                                    f'<font size="10"><b>{money(p["eq"])}</b></font><br/><font size="8">{pct(p["total_pct"])} since start'
                                    + (f' · {pct(p["cagr"])} CAGR' if p.get("cagr") is not None else "") + '</font>', BODY) for p in ports]],
-                       colWidths=[182 / max(len(ports), 1) * mm] * len(ports)))
+                       colWidths=[182 / max(len(ports), 1) * mm] * len(ports),
+                       style=[("VALIGN", (0, 0), (-1, -1), "TOP")]))
     meta = [["Report reference", ref], ["Portfolios covered", ", ".join(p["name"] for p in ports)],
             ["Reporting session", d["label"].capitalize()], ["Benchmarks", "SPY (S&P 500), QQQ (Nasdaq 100)"],
             ["Price source", "Yahoo Finance public quotes"], ["Prepared by", "VMI automated reporting (rule-based, no manual input)"]]
