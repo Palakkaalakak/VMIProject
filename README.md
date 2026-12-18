@@ -59,6 +59,19 @@ and can be triggered from **Admin → Sync now**. Keep one writer per workspace;
 rather than overwritten. If the repository is public, anyone can see the unencrypted fundamentals cache and the filenames
 of encrypted backups, which can include VMI usernames. Only share market data your provider agreement permits.
 
+## Temporary Streamlit portfolio viewer
+
+This read-only browser viewer uses the existing encrypted backups in the deployed Git checkout. It shows saved paper portfolios, positions, equity history, recent trades and watchlists for the signed-in VMI account only. Admin still needs both passwords and can view only the admin workspace here. No samples, live quotes, IBKR, AI, or trading. New backups appear after the deployment picks up the updated `main` branch; changes that never synced can't be shown.
+
+For [Streamlit Community Cloud](https://share.streamlit.io/), deploy `Palakkaalakak/VMIProject`, branch `main`, entrypoint `preview/streamlit.py`, Python 3.12. Set **App settings → Sharing** to **Only specific people can view this app** before connecting data. Then add the existing VMI team recovery key in **App settings → Secrets** (no additional GitHub token is needed by the viewer):
+
+```toml
+[vmi_preview]
+recovery_key = "YOUR_EXISTING_VMI_TEAM_RECOVERY_KEY"
+```
+
+For a trusted self-hosted temporary instance, the equivalent server-side environment variable is `VMI_PREVIEW_RECOVERY_KEY`. The team recovery key can decrypt all account backups, so never put it in Git, chat, or a public setup form. Account passwords cannot replace it. Invite only intended viewers and remove the deployment and its secret when finished.
+
 ## AI Assistant and saved chats
 
 In **AI Settings → Download built-in model**, Windows and macOS use the same Gemma model (about 7.5 GB on disk). Built-in AI on Mac requires macOS 13.3 or newer and enough available RAM; 16 GB or more of system memory is recommended. Apple Silicon uses Metal; Intel uses the upstream CPU build and will be slower. Ollama remains an alternative.

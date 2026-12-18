@@ -28,3 +28,6 @@ vmi/data/adam_moat.md
 # Local login records and account workspaces
 data/accounts/
 config/rules_settings.json
+
+# Streamlit viewer secrets
+.streamlit/secrets.toml
