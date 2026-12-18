@@ -52,6 +52,14 @@ def _tone(day):
     return f"{word} of {abs(day):.1f}%"
 
 
+def _combined_gain(t):
+    if not t.get("paid"):
+        return ""
+    g = t["eq"] - t["paid"]
+    return (f"Together the portfolios are worth {money(t['eq'])} against {money(t['paid'])} put in, "
+            f"a {'gain' if g >= 0 else 'loss'} of {money(abs(g))}.")
+
+
 def _total_line(x, who):
     if x["total_pct"] is None:
         return ""
@@ -140,7 +148,7 @@ def portfolio_comment(x):
 def overview_comment(d):
     t, ports = d["total"], d["ports"]
     s = [f"Across {len(ports)} portfolios the combined value is {money(t['eq'])}, with {_tone(t['day_pct'])} "
-         f"({signed(t['dday'])}). " + _total_line(t, "The total")]
+         f"({signed(t['dday'])}). " + _combined_gain(t)]
     if len(ports) > 1 and all(p["day_pct"] is not None for p in ports):
         best = max(ports, key=lambda p: p["day_pct"]); worst = min(ports, key=lambda p: p["day_pct"])
         if best is not worst:
@@ -256,7 +264,7 @@ def short_line(p, st, ex):
 
 def portfolio_card(p, st, g, ex, color):
     b = ex["port"][p["name"]]["bench"] if ex else {}
-    vs = lambda k: (pct(p["total_pct"] - b[k]["total"]) if b.get(k) and p["total_pct"] is not None else "n/a")
+    vs = lambda k: (pts(p["total_pct"] - b[k]["total"]) if b.get(k) and p["total_pct"] is not None else "n/a")
     since = pct(p["total_pct"]) + (f" ({pct(p['cagr'])})" if p.get("cagr") is not None else "")
     head = Paragraph(f'<font size="11.5" color="{color}"><b>{p["name"]}</b></font>'
                      f'<font size="8" color="{GREY}">&nbsp;&nbsp;Grade {g[0]} ({g[1]})'
@@ -264,10 +272,11 @@ def portfolio_card(p, st, g, ex, color):
     lab = lambda k, v, c=None: Paragraph(f'<font size="6.5" color="{GREY}">{k.upper()}</font><br/>'
                                          f'<font size="10" color="{c or "#24292f"}"><b>{v}</b></font>', BODY)
     col = lambda v: GREEN if (v or 0) >= 0 else RED
-    kp = [lab("Value", money(p["eq"])), lab("Today", day_txt(p["day_pct"], p["dday"]), col(p["day_pct"])),
-          lab("Since start (CAGR)", since, col(p["total_pct"])),
-          lab("vs SPY", vs("SPY"), col(p["total_pct"] - b["SPY"]["total"]) if b.get("SPY") and p["total_pct"] is not None else None),
-          lab("vs QQQ", vs("QQQ"), col(p["total_pct"] - b["QQQ"]["total"]) if b.get("QQQ") and p["total_pct"] is not None else None)]
+    started = f"Since {p['start']:%b %Y}" if p.get("start") else "Since start"
+    kp = [lab("Value, $", money(p["eq"])), lab("Today, $ (%)", day_txt(p["day_pct"], p["dday"]), col(p["day_pct"])),
+          lab(f"{started}, % (CAGR)", since, col(p["total_pct"])),
+          lab("vs SPY, same period", vs("SPY"), col(p["total_pct"] - b["SPY"]["total"]) if b.get("SPY") and p["total_pct"] is not None else None),
+          lab("vs QQQ, same period", vs("QQQ"), col(p["total_pct"] - b["QQQ"]["total"]) if b.get("QQQ") and p["total_pct"] is not None else None)]
     line = Paragraph(f'<font size="8.5">{short_line(p, st, ex)}</font>', BODY)
     t = Table([[head, "", "", "", ""], kp, [line, "", "", "", ""]], colWidths=[34 * mm, 28 * mm, 44 * mm, 36 * mm, 36 * mm])
     t.setStyle(TableStyle([("SPAN", (0, 0), (-1, 0)), ("SPAN", (0, 2), (-1, 2)),
@@ -429,7 +438,7 @@ def executive_summary(d, comb):
     s = [f"As of this report the {len(ports)} portfolios under review hold a combined net value of {money(t['eq'])}, "
          f"spread across {n_pos} positions in {len(comb)} distinct stocks, with {money(cash)} "
          f"({cash / t['eq'] * 100 if t['eq'] else 0:.1f}%) held in cash."]
-    s.append(f"The session showed {_tone(t['day_pct'])}, a change of {signed(t['dday'])} in value. " + _total_line(t, "The combined book"))
+    s.append(f"The session showed {_tone(t['day_pct'])}, a change of {signed(t['dday'])} in value. " + _combined_gain(t))
     s.append(f"{win} of {n_pos} positions ({win / n_pos * 100 if n_pos else 0:.0f}%) currently show an unrealised gain.")
     if comb:
         top = comb[0]
@@ -650,21 +659,36 @@ def day_txt(pc, dollars):
     return f"{signed(dollars)} ({p_})"
 
 
+def pct_small(x):
+    return "n/a" if x is None else (f"{x:+.2f}%" if abs(x) < 0.1 else pct(x))
+
+
+def pts(x):
+    return "n/a" if x is None else f"{(0.0 if abs(x) < 0.05 else x):+.1f} pts"
+
+
 def total_kpis(t, n):
-    gain = t["eq"] - t["paid"] if t.get("paid") else None
-    return [(f"All {n} portfolios combined", money(t["eq"])), ("Today", day_txt(t["day_pct"], t["dday"])),
-            ("Gain since start", f"{signed(gain)} ({pct(t['total_pct'])})" if gain is not None else pct(t["total_pct"])),
-            ("Money put in", money(t["paid"]) if t.get("paid") else "n/a")]
+    return [(f"Total value, $ (all {n} portfolios)", money(t["eq"])), ("Change today, $", signed(t["dday"])),
+            ("Change today, %", pct_small(t["day_pct"]))]
 
 
-def cagr_note(ports):
-    starts = {}
+def asof_line(d, when):
+    sess = {"pre": "pre-market prices", "live": "prices during US market hours", "close": "US closing prices"}.get(d["mode"], "latest prices")
+    return (f"As of {when:%-I:%M %p} Bangkok time on {when:%-d %B %Y}, using {sess}. "
+            "\"Today\" is the change since the last US market close.")
+
+
+def since_table(ports, pcol):
+    rows = [["Portfolio", "Started", "Value, $", "Money put in, $", "Since start, %", "CAGR, % a year"]]
     for p in ports:
-        if p.get("start"):
-            starts.setdefault(f"{p['start']:%B %Y}", []).append(p["name"])
-    when = "; ".join(f"{' and '.join(v)} in {k}" for k, v in starts.items())
-    return (f"The combined line adds the {len(ports)} portfolios together. They started at different times ({when}), "
-            "so CAGR is shown for each portfolio, not for the total.")
+        rows.append([p["name"], f"{p['start']:%b %Y}" if p.get("start") else "n/a", money(p["eq"]),
+                     money(p["paid"]) if p.get("paid") else "n/a", _color_pct(p["total_pct"]),
+                     _color_pct(p.get("cagr")) if p.get("cagr") is not None else "n/a"])
+    tb = _table(rows, [32, 22, 30, 32, 30, 32], num_cols=range(2, 6))
+    tb.setStyle(TableStyle([("TEXTCOLOR", (0, i + 1), (0, i + 1), colors.HexColor(pcol[p["name"]])) for i, p in enumerate(ports)]
+                           + [("FONT", (0, 1), (0, -1), "Helvetica-Bold", 7.5)]))
+    return [tb, Paragraph("Each portfolio is measured from its own start date, so since-start returns and CAGR are not combined.", SMALL)]
+
 
 def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     if extras is None:
@@ -756,12 +780,8 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     story = [Spacer(1, 12 * mm), Paragraph("Portfolio Performance Report", cover_title), Spacer(1, 3 * mm),
              Paragraph(f'<font size="12">{when:%A %-d %B %Y} · {when:%-I:%M %p} Bangkok time · {d["label"].capitalize()}</font>', BODY),
              Spacer(1, 5 * mm),
-             _kpis(total_kpis(t, len(ports))), Spacer(1, 1 * mm), Paragraph(cagr_note(ports), SMALL), Spacer(1, 2 * mm)]
-    story.append(Table([[Paragraph(f'<font size="7.5" color="{pcol[p["name"]]}"><b>{p["name"]}</b></font><br/>'
-                                   f'<font size="10"><b>{money(p["eq"])}</b></font><br/><font size="8">{pct(p["total_pct"])} since start'
-                                   + (f' · {pct(p["cagr"])} CAGR' if p.get("cagr") is not None else "") + '</font>', BODY) for p in ports]],
-                       colWidths=[182 / max(len(ports), 1) * mm] * len(ports),
-                       style=[("VALIGN", (0, 0), (-1, -1), "TOP")]))
+             _kpis(total_kpis(t, len(ports))), Spacer(1, 1 * mm), Paragraph(asof_line(d, when), SMALL), Spacer(1, 3 * mm)]
+    story += since_table(ports, pcol)
     meta = [["Report reference", ref], ["Portfolios covered", ", ".join(p["name"] for p in ports)],
             ["Reporting session", d["label"].capitalize()], ["Benchmarks", "SPY (S&P 500), QQQ (Nasdaq 100)"],
             ["Price source", "Yahoo Finance public quotes"], ["Prepared by", "VMI automated reporting (rule-based, no manual input)"]]
@@ -783,7 +803,8 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     # 1. Summary
     sec = "Summary"
     story += H(sec) + SUB(sec, 0)
-    story += [_kpis(total_kpis(t, len(ports))), Paragraph(cagr_note(ports), SMALL), Spacer(1, 3 * mm),
+    story += [_kpis(total_kpis(t, len(ports))), Paragraph(asof_line(d, when), SMALL), Spacer(1, 2 * mm)] + since_table(ports, pcol) + [
+              Spacer(1, 3 * mm),
               Paragraph(executive_summary(d, comb), BODY), Spacer(1, 2 * mm), Paragraph(overview_comment(d), BODY)]
     if ex and ex.get("spy"):
         story += [Spacer(1, 2 * mm), Paragraph(f"Market backdrop: {market_comment(ex)}", BODY)]
@@ -829,7 +850,7 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     sec = perf
     story += [PageBreak()] + H(sec) + SUB(sec, 0)
     summary = [["Portfolio", "Value", "Cash", "Today", "Today $", "Since start", "CAGR", "Since"]]
-    for p in ports + [dict(t, name="All portfolios", cash=sum(x["cash"] for x in ports), start=None)]:
+    for p in ports + [dict(t, name="All portfolios", cash=sum(x["cash"] for x in ports), start=None, total_pct=None)]:
         summary.append([p["name"], money(p["eq"]), money(p["cash"]), _color_pct(p["day_pct"]), signed(p["dday"]),
                         _color_pct(p["total_pct"]), _color_pct(p.get("cagr")), f"{p['start']:%b %Y}" if p.get("start") else ""])
     tbl = color_names(_table(summary, [32, 25, 20, 17, 21, 21, 17, 18], num_cols=range(1, 8)))
@@ -884,10 +905,12 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     for i, p in enumerate(ports):
         e = ex["port"][p["name"]] if ex else None
         spy, qqq = bench(p, "SPY"), bench(p, "QQQ")
-        vs = lambda b: pct(p["total_pct"] - b["total"]) if b and p["total_pct"] is not None else "n/a"
+        vs = lambda b: pts(p["total_pct"] - b["total"]) if b and p["total_pct"] is not None else "n/a"
+        started = f"Since {p['start']:%b %Y}, %" if p.get("start") else "Since start, %"
         story += SUB(sec, i + 1, p["name"]) + [
-            _kpis([("Value", money(p["eq"])), ("Today", pct(p["day_pct"])), ("Since start", pct(p["total_pct"])),
-                   ("CAGR", pct(p["cagr"])), ("vs SPY", vs(spy)), ("vs QQQ", vs(qqq))]), Spacer(1, 2 * mm)]
+            _kpis([("Value, $", money(p["eq"])), ("Today, %", pct_small(p["day_pct"])), (started, pct(p["total_pct"])),
+                   ("CAGR, % a year", pct(p["cagr"])), ("vs SPY, same period", vs(spy)), ("vs QQQ, same period", vs(qqq))]),
+            Spacer(1, 2 * mm)]
         bc = bench_comment(p, ex)
         if bc:
             story += [Paragraph(bc, BODY), Spacer(1, 1.5 * mm)]
@@ -982,11 +1005,11 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
         st = stats[p["name"]]
         beta = ex["port"][p["name"]]["beta"] if ex else None
         story += SUB(sec, i + 1, p["name"]) + [
-            _kpis([("Effective N", f"{st['eff_n']:.1f}" if st["eff_n"] else "n/a"), ("Top 5", f"{st['top5']:.0f}%"),
-                   ("Beta", f"{beta:.2f}" if beta is not None else "n/a"),
-                   ("Volatility", f"{st['vol']:.1f}%" if st["vol"] is not None else "n/a"),
-                   ("Max DD", f"{st['mdd']:.1f}%" if st["mdd"] is not None else "n/a"),
-                   ("If market -10%", signed(stress[p["name"]][1]) if p["name"] in stress else "n/a")]), Spacer(1, 2 * mm)]
+            _kpis([("Effective holdings", f"{st['eff_n']:.1f}" if st["eff_n"] else "n/a"), ("Top 5 weight", f"{st['top5']:.0f}%"),
+                   ("Beta vs S&P 500", f"{beta:.2f}" if beta is not None else "n/a"),
+                   ("Volatility, % a year", f"{st['vol']:.1f}%" if st["vol"] is not None else "n/a"),
+                   ("Max drawdown", f"{st['mdd']:.1f}%" if st["mdd"] is not None else "n/a"),
+                   ("If S&P 500 falls 10%", signed(stress[p["name"]][1]) if p["name"] in stress else "n/a")]), Spacer(1, 2 * mm)]
         txt = (f"{p['name']} is {_hhi_word(st['eff_n'])}: its {st['n']} positions behave like about "
                f"{st['eff_n']:.0f} equal-sized holdings, and the five largest make up {st['top5']:.0f}% of value. " if st["eff_n"] else
                f"{p['name']} holds no positions. ")
@@ -1068,8 +1091,8 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     for i, p in enumerate(ports):
         st = stats[p["name"]]
         story += [PageBreak()] + SUB(sec, i + 1, p["name"])
-        story += [_kpis([("Value", money(p["eq"])), ("Cash", money(p["cash"])), ("Positions", str(st["n"])),
-                         ("Unrealised P/L", signed(st["unreal"])), ("Realised P/L", signed(st["realized"]))]), Spacer(1, 2 * mm)]
+        story += [_kpis([("Value, $", money(p["eq"])), ("Cash, $", money(p["cash"])), ("Open positions", str(st["n"])),
+                         ("Unrealised P/L, $", signed(st["unreal"])), ("Realised P/L, $", signed(st["realized"]))]), Spacer(1, 2 * mm)]
         a_, b_ = allocation_chart(p), pnl_chart(p)
         if a_ or b_:
             story.append(Table([[a_ or "", b_ or ""]], colWidths=[91 * mm, 91 * mm]))
