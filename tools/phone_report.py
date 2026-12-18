@@ -661,23 +661,26 @@ def asof_line(d, when):
             "\"Today\" is the change since the last US market close.")
 
 
-def compare_table(ports, pcol):
+def compare_table(ports, pcol, bench=None):
     """One row per portfolio, side by side. The portfolios are separate, so there is no total row."""
     hs = ParagraphStyle("h", fontName="Helvetica-Bold", fontSize=7, leading=8, alignment=2)
     head = ["Portfolio", "Started", "Value, $", "Today, $", "Today, %", "Since start, %", "CAGR, % a year",
-            "With dividends, %", "CAGR with dividends"]
+            "With dividends, %", "CAGR with dividends", "This year (YTD), %"]
     rows = [head[:2] + [Paragraph(h, hs) for h in head[2:]]]
     na = lambda v: _color_pct(v) if v is not None else "n/a"
     for p in ports:
         rows.append([p["name"], f"{p['start']:%b %Y}" if p.get("start") else "n/a", money(p["eq"]), signed(p["dday"]),
                      _color_pct(p["day_pct"]), _color_pct(p["total_pct"]), na(p.get("cagr")),
-                     na(p.get("tr_pct")), na(p.get("tr_cagr"))])
-    tb = _table(rows, [25, 15, 23, 19, 16, 19, 19, 20, 20], num_cols=range(2, 9))
+                     na(p.get("tr_pct")), na(p.get("tr_cagr")), na(p.get("ytd"))])
+    tb = _table(rows, [22, 13, 21, 17, 15, 17, 18, 18, 19, 16], num_cols=range(2, 10))
     tb.setStyle(TableStyle([("TEXTCOLOR", (0, i + 1), (0, i + 1), colors.HexColor(pcol[p["name"]])) for i, p in enumerate(ports)]
                            + [("FONT", (0, 1), (0, -1), "Helvetica-Bold", 7.5)]))
     return [tb, Paragraph("The portfolios are separate and are never added together. Each is measured from its own start date; "
                           "CAGR is shown once a portfolio is at least three months old. \"With dividends\" adds the cash dividends "
-                          "each portfolio's stocks paid while it held them; the VMI app's values leave them out.", SMALL)]
+                          "each portfolio's stocks paid while it held them; the VMI app's values leave them out. \"This year\" is the change since "
+                          "the last close of last year (since the start for a portfolio that began this year), before dividends."
+                          + (" Same measure for the benchmarks: " + ", ".join(f"{k} {pct(v)}" for k, v in bench.items() if v is not None) + "."
+                             if bench and any(v is not None for v in bench.values()) else ""), SMALL)]
 
 
 def weights_table(items, ports, price=False):
@@ -785,7 +788,7 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
              Paragraph(f'<font size="12">{when:%A %-d %B %Y} · {when:%-I:%M %p} Bangkok time · {d["label"].capitalize()}</font>', BODY),
              Spacer(1, 5 * mm),
              Paragraph("<b>The portfolios side by side</b>", BODY), Spacer(1, 1 * mm)]
-    story += compare_table(ports, pcol) + [Spacer(1, 1 * mm), Paragraph(asof_line(d, when), SMALL)]
+    story += compare_table(ports, pcol, d.get("bench_ytd")) + [Spacer(1, 1 * mm), Paragraph(asof_line(d, when), SMALL)]
     meta = [["Report reference", ref], ["Portfolios covered", ", ".join(p["name"] for p in ports)],
             ["Reporting session", d["label"].capitalize()], ["Benchmarks", "SPY (S&P 500), QQQ (Nasdaq 100)"],
             ["Price source", "Yahoo Finance public quotes"], ["Prepared by", "VMI automated reporting (rule-based, no manual input)"]]
@@ -807,7 +810,7 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     # 1. Summary
     sec = "Summary"
     story += H(sec) + SUB(sec, 0)
-    story += compare_table(ports, pcol) + [Paragraph(asof_line(d, when), SMALL), 
+    story += compare_table(ports, pcol, d.get("bench_ytd")) + [Paragraph(asof_line(d, when), SMALL), 
               Spacer(1, 3 * mm),
               Paragraph(executive_summary(d, comb), BODY), Spacer(1, 2 * mm), Paragraph(overview_comment(d), BODY)]
     if ex and ex.get("spy"):

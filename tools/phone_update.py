@@ -167,8 +167,75 @@ def cagr(eq: float, paid: float, start: datetime | None, now: datetime):
     return ((eq / paid) ** (1 / years) - 1) * 100 if years >= 0.25 else None  # under 3 months, annualising misleads
 
 
+_CLOSE_CACHE: dict = {}
+
+
+def yahoo_close_on(symbol: str, day: str):
+    """Last daily close on or before day (YYYY-MM-DD), split-adjusted as Yahoo serves it; None when the fetch fails."""
+    k = (symbol, day)
+    if k in _CLOSE_CACHE:
+        return _CLOSE_CACHE[k]
+    end = datetime.fromisoformat(day).replace(tzinfo=timezone.utc) + timedelta(days=1)
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}"
+           f"?period1={int((end - timedelta(days=12)).timestamp())}&period2={int(end.timestamp())}&interval=1d")
+    try:
+        res = _get(url)
+        pts = [c for c in res["indicators"]["quote"][0]["close"] if c is not None]
+        v = float(pts[-1]) if pts else None
+    except Exception:
+        v = None
+    _CLOSE_CACHE[k] = v
+    return v
+
+
+def ytd_return(db, pid: int, rows: list, start, eq: float, cash: float, history: list, now, close_on) -> tuple:
+    """(YTD %, basis) for the current calendar year. Basis: 'since start' if the portfolio began this year,
+    'marks' from the app's last daily mark of last year, or 'rebuilt' from today's holdings minus this year's trades
+    priced at last year's final close. (None, None) when it can't be worked out."""
+    y = now.year
+    if start and start.year >= y:
+        return None, "since start"
+    cutoff = f"{y - 1}-12-31"
+    base = [v for d, v in history if str(d)[:10] <= cutoff and str(d)[:10] >= f"{y - 1}-12-20"]
+    if base:
+        return (eq / base[-1] - 1) * 100, "marks"
+    tcols = {r[1] for r in db.execute("pragma table_info(trades)")}
+    qty: dict[str, float] = {}
+    for r in rows:
+        if not r["stk"]:
+            return None, None  # options make a rebuilt value unreliable
+        qty[r["sym"]] = qty.get(r["sym"], 0.0) + r["qty"]
+    c = cash
+    for t in db.execute("select * from trades where portfolio_id=? and substr(replace(ts,'T',' '),1,10) > ?", (pid, cutoff)):
+        key = t["key"]
+        if not key or " " in str(key):
+            return None, None
+        sym = t["symbol"] if "symbol" in tcols and t["symbol"] else key
+        sgn = -1 if str(t["side"]).lower().startswith("s") else 1
+        q, pr = float(t["qty"] or 0), float(t["price"] or 0)
+        qty[sym] = qty.get(sym, 0.0) - sgn * q
+        c += sgn * q * pr
+    later = 0.0
+    dcols = {r[1] for r in db.execute("pragma table_info(cash_deposits)")} if "cash_deposits" in {
+        r[0] for r in db.execute("select name from sqlite_master where type='table'")} else set()
+    dc = next((x for x in ("ts", "day", "date", "created_at") if x in dcols), None)
+    if dc:
+        later = sum(float(x[0] or 0) for x in db.execute(
+            f"select amount from cash_deposits where portfolio_id=? and substr({dc},1,10) > ?", (pid, cutoff)))
+    c -= later
+    total = c
+    for sym, q in qty.items():
+        if abs(q) < 1e-9:
+            continue
+        px = close_on(sym, cutoff)
+        if px is None:
+            return None, None
+        total += q * px
+    return ((eq - later) / total - 1) * 100 if total > 0 else None, "rebuilt"
+
+
 def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, quote=yahoo, since: datetime | None = None,
-            divs=yahoo_divs) -> dict:
+            divs=yahoo_divs, close_on=yahoo_close_on) -> dict:
     """All numbers the chat text, az4 and the PDF report need. No formatting here."""
     cache: dict[str, tuple] = {}
 
@@ -237,9 +304,16 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
             print(f"Dividends skipped for {p['name']}: {e}")
             dv = None
         tr = eq + dv if dv is not None else None
+        try:
+            ytd, ytd_how = ytd_return(db, pid, rows, start, eq, cash, history, now, close_on)
+        except Exception as e:  # YTD must never stop the update
+            print(f"YTD skipped for {p['name']}: {e}")
+            ytd, ytd_how = None, None
+        if ytd_how == "since start":
+            ytd = (eq / paid - 1) * 100 if paid else None
         ports.append(dict(name=p["name"], eq=eq, cash=cash, dday=value - prev, day_pct=(value - prev) / b * 100 if b else None,
                           paid=paid, total_pct=(eq / paid - 1) * 100 if paid else None, start=start,
-                          cagr=cagr(eq, paid, start, now), rows=rows, history=history, divs=dv,
+                          cagr=cagr(eq, paid, start, now), rows=rows, history=history, divs=dv, ytd=ytd, ytd_how=ytd_how,
                           tr_pct=(tr / paid - 1) * 100 if tr is not None and paid else None,
                           tr_cagr=cagr(tr, paid, start, now) if tr is not None else None))
         if "tranche_plans" in tables:
@@ -266,7 +340,14 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
     tday = sum(x["dday"] for x in ports)
     tpaid = sum(x["paid"] for x in ports)
     starts = [x["start"] for x in ports if x["start"]]
-    return dict(now=now, mode=mode, label={"live": "market open", "pre": "pre-market", "close": "after close"}[mode],
+    bench_ytd = {}
+    for b in ("SPY", "QQQ"):
+        try:
+            last, base = quote(b, mode)[0], close_on(b, f"{now.year - 1}-12-31")
+            bench_ytd[b] = (last / base - 1) * 100 if last and base else None
+        except Exception:
+            bench_ytd[b] = None
+    return dict(now=now, mode=mode, bench_ytd=bench_ytd, label={"live": "market open", "pre": "pre-market", "close": "after close"}[mode],
                 since=since, ports=ports, hits=hits, trades=trades, movers=movers, unpriced=unpriced,
                 any_opt=any(not r["stk"] for x in ports for r in x["rows"]),
                 total=dict(eq=tot, dday=tday, day_pct=tday / (tot - tday) * 100 if tot - tday else None, paid=tpaid,
@@ -276,6 +357,8 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
 
 def since_start(x: dict) -> str:
     s = f"since start {pct(x['total_pct'])}" + (f" ({pct(x['cagr'])} CAGR)" if x.get("cagr") is not None else "")
+    if x.get("ytd") is not None:
+        s += f" · YTD {pct(x['ytd'])}"
     if x.get("divs") and x.get("tr_pct") is not None:
         s += f" · with dividends {pct(x['tr_pct'])}" + (f" ({pct(x['tr_cagr'])} CAGR)" if x.get("tr_cagr") is not None else "")
     return s
