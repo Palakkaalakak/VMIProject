@@ -26,7 +26,7 @@ jobs:
       - name: Write az3 (read-only on backups)
         env:
           VMI_KEY: ${{ secrets.VMI_KEY }}
-        run: python tools/phone_update.py pinga011 --skip Balanced --skip Mimmi
+        run: python tools/phone_update.py admin --skip Balanced --skip Mimmi
       - name: Commit az3
         run: |
           git config user.name "vmi-phone-update"
