@@ -70,6 +70,10 @@ def _total_line(x, who):
         s += f", which annualises to {pct(x['cagr'])} a year"
         if x.get("start") and (datetime.now(x["start"].tzinfo) - x["start"]).days < 180:
             s += " (short history, so the annual rate can swing a lot)"
+    if x.get("divs") and x.get("tr_pct") is not None:
+        s += (f". Counting the {money(x['divs'])} of dividends its stocks paid, it is "
+              f"{'up' if x['tr_pct'] >= 0 else 'down'} {abs(x['tr_pct']):.1f}%"
+              + (f" ({pct(x['tr_cagr'])} a year)" if x.get("tr_cagr") is not None else ""))
     return s + "."
 
 
@@ -659,16 +663,21 @@ def asof_line(d, when):
 
 def compare_table(ports, pcol):
     """One row per portfolio, side by side. The portfolios are separate, so there is no total row."""
-    rows = [["Portfolio", "Started", "Value, $", "Today, $", "Today, %", "Since start, %", "CAGR, % a year"]]
+    hs = ParagraphStyle("h", fontName="Helvetica-Bold", fontSize=7, leading=8, alignment=2)
+    head = ["Portfolio", "Started", "Value, $", "Today, $", "Today, %", "Since start, %", "CAGR, % a year",
+            "With dividends, %", "CAGR with dividends"]
+    rows = [head[:2] + [Paragraph(h, hs) for h in head[2:]]]
+    na = lambda v: _color_pct(v) if v is not None else "n/a"
     for p in ports:
         rows.append([p["name"], f"{p['start']:%b %Y}" if p.get("start") else "n/a", money(p["eq"]), signed(p["dday"]),
-                     _color_pct(p["day_pct"]), _color_pct(p["total_pct"]),
-                     _color_pct(p.get("cagr")) if p.get("cagr") is not None else "n/a"])
-    tb = _table(rows, [32, 20, 28, 24, 20, 26, 26], num_cols=range(2, 7))
+                     _color_pct(p["day_pct"]), _color_pct(p["total_pct"]), na(p.get("cagr")),
+                     na(p.get("tr_pct")), na(p.get("tr_cagr"))])
+    tb = _table(rows, [25, 15, 23, 19, 16, 19, 19, 20, 20], num_cols=range(2, 9))
     tb.setStyle(TableStyle([("TEXTCOLOR", (0, i + 1), (0, i + 1), colors.HexColor(pcol[p["name"]])) for i, p in enumerate(ports)]
                            + [("FONT", (0, 1), (0, -1), "Helvetica-Bold", 7.5)]))
     return [tb, Paragraph("The portfolios are separate and are never added together. Each is measured from its own start date; "
-                          "CAGR is shown once a portfolio is at least three months old.", SMALL)]
+                          "CAGR is shown once a portfolio is at least three months old. \"With dividends\" adds the cash dividends "
+                          "each portfolio's stocks paid while it held them; the VMI app's values leave them out.", SMALL)]
 
 
 def weights_table(items, ports, price=False):
@@ -1031,6 +1040,9 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
                          if r["stk"] and r["sym"] in ex["pos"] and ex["pos"][r["sym"]]["yld"] > 0], key=lambda x: -x[2])
             story += SUB(sec, i + 1, p["name"]) + [Paragraph(
                 f"{p['name']} yields {e['yld']:.2f}% on its value, about {money(e['income'])} a year or {money(e['income'] / 12)} a month. "
+                + (f"Since it started, its stocks have paid about {money(p['divs'])} in dividends, which adds "
+                   f"{(p['tr_cagr'] or 0) - (p['cagr'] or 0):.1f} points a year to its CAGR. "
+                   if p.get("divs") and p.get("tr_cagr") is not None and p.get("cagr") is not None else "")
                 + (f"{len(pp)} of its holdings pay a dividend; the largest payer is {pp[0][0]} ({money(pp[0][2])} a year)." if pp
                    else "None of its holdings paid a dividend in the past year."), BODY)]
             if pp:
@@ -1135,7 +1147,9 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
            "during market hours these are current prices; otherwise the last close. "),
         "<b>Options</b> are valued at the last price the VMI app saved, or at cost where none exists.",
         "<b>Since start</b> compares value with the money paid in (starting cash plus deposits). <b>CAGR</b> annualises that from the "
-        "portfolio's first trade; it is hidden for portfolios younger than three months. Benchmarks are measured over the same dates.",
+        "portfolio's first trade; it is hidden for portfolios younger than three months. Benchmarks are measured over the same dates. "
+        "<b>With dividends</b> adds the cash dividends each stock paid on its ex-dates while the portfolio held it (shares held come "
+        "from the trades, scaled for splits), kept as cash and not reinvested. Benchmark figures are price-only.",
         "<b>Effective N</b> is the inverse of the Herfindahl index of position weights. <b>Volatility</b> and <b>max drawdown</b> in the "
         "risk table come from daily values the app recorded; deposits can distort them. <b>Beta</b> is each stock's one-year sensitivity "
         "to SPY, weighted by position. The <b>one-year look-back</b> holds today's weights and cash fixed over the past year.",

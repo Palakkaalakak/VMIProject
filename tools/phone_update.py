@@ -72,6 +72,54 @@ def yahoo(symbol: str, mode: str):
         return None, None
 
 
+def yahoo_divs(symbol: str):
+    """Cash dividends per share as [(ex-date, amount)] over the past five years, or None when the fetch fails."""
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}"
+           "?range=5y&interval=1mo&events=div")
+    try:
+        res = _get(url)
+    except Exception:
+        return None
+    return [(datetime.fromtimestamp(int(v["date"]), timezone.utc), float(v["amount"]))
+            for v in (res.get("events", {}).get("dividends") or {}).values()]
+
+
+def dividends_received(db, pid: int, rows: list, start, divs) -> float | None:
+    """Dividends the portfolio's stocks paid while it held them, from its trades (cash kept, not reinvested).
+    Shares held on each ex-date come from the trades before it, scaled so they end at today's quantity (covers splits).
+    A stock with no trades is treated as held at today's quantity since the start. None when any fetch fails."""
+    if not start:
+        return None
+    cols = {r[1] for r in db.execute("pragma table_info(trades)")}
+    lots: dict[str, list] = {}
+    for t in db.execute("select * from trades where portfolio_id=? order by ts", (pid,)):
+        key = t["key"]
+        if not key or " " in str(key):  # options and other non-stock keys
+            continue
+        sym = t["symbol"] if "symbol" in cols and t["symbol"] else key
+        q = float(t["qty"] or 0) * (-1 if str(t["side"]).lower().startswith("s") else 1)
+        lots.setdefault(sym, []).append((_date(t["ts"]) or start, q))
+    now_qty = {}
+    for r in rows:
+        if r["stk"]:
+            now_qty[r["sym"]] = now_qty.get(r["sym"], 0.0) + r["qty"]
+    total = 0.0
+    for sym in set(lots) | set(now_qty):
+        paid = divs(sym)
+        if paid is None:
+            return None
+        events = lots.get(sym, [])
+        net = sum(q for _, q in events)
+        qty = now_qty.get(sym, 0.0)
+        r = qty / net if qty and net and qty * net > 0 else None
+        split = r is not None and r >= 1.5 and abs(r - round(r)) < 0.01  # e.g. 4:1 split after the trades
+        f = r if split else 1.0
+        base = 0.0 if split else qty - net  # shares with no trade on record: held since the start
+        held = lambda t, ev=events, f=f, base=base: base + f * sum(q for d, q in ev if d < t)
+        total += sum(held(d) * a for d, a in paid if d > start)
+    return total
+
+
 def money(x: float) -> str:
     return f"-${abs(x):,.0f}" if x < 0 else f"${x:,.0f}"
 
@@ -119,7 +167,8 @@ def cagr(eq: float, paid: float, start: datetime | None, now: datetime):
     return ((eq / paid) ** (1 / years) - 1) * 100 if years >= 0.25 else None  # under 3 months, annualising misleads
 
 
-def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, quote=yahoo, since: datetime | None = None) -> dict:
+def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, quote=yahoo, since: datetime | None = None,
+            divs=yahoo_divs) -> dict:
     """All numbers the chat text, az4 and the PDF report need. No formatting here."""
     cache: dict[str, tuple] = {}
 
@@ -182,9 +231,17 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
             r["weight"] = r["mv"] / eq * 100 if eq else 0.0
         rows.sort(key=lambda r: -abs(r["mv"]))
         b = eq - (value - prev)
+        try:
+            dv = dividends_received(db, pid, rows, start, divs) if divs else None
+        except Exception as e:  # dividends must never stop the update
+            print(f"Dividends skipped for {p['name']}: {e}")
+            dv = None
+        tr = eq + dv if dv is not None else None
         ports.append(dict(name=p["name"], eq=eq, cash=cash, dday=value - prev, day_pct=(value - prev) / b * 100 if b else None,
                           paid=paid, total_pct=(eq / paid - 1) * 100 if paid else None, start=start,
-                          cagr=cagr(eq, paid, start, now), rows=rows, history=history))
+                          cagr=cagr(eq, paid, start, now), rows=rows, history=history, divs=dv,
+                          tr_pct=(tr / paid - 1) * 100 if tr is not None and paid else None,
+                          tr_cagr=cagr(tr, paid, start, now) if tr is not None else None))
         if "tranche_plans" in tables:
             for plan in db.execute("select symbol, buy_levels from tranche_plans where portfolio_id=? and status='active'", (pid,)):
                 last, _ = px(plan["symbol"])
@@ -218,7 +275,10 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
 
 
 def since_start(x: dict) -> str:
-    return f"since start {pct(x['total_pct'])}" + (f" ({pct(x['cagr'])} CAGR)" if x.get("cagr") is not None else "")
+    s = f"since start {pct(x['total_pct'])}" + (f" ({pct(x['cagr'])} CAGR)" if x.get("cagr") is not None else "")
+    if x.get("divs") and x.get("tr_pct") is not None:
+        s += f" · with dividends {pct(x['tr_pct'])}" + (f" ({pct(x['tr_cagr'])} CAGR)" if x.get("tr_cagr") is not None else "")
+    return s
 
 
 def chat_text(d: dict) -> str:
