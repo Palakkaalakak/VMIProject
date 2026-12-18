@@ -116,7 +116,7 @@ def cagr(eq: float, paid: float, start: datetime | None, now: datetime):
     if not (paid and start and eq > 0):
         return None
     years = (now - start).total_seconds() / 31_557_600
-    return ((eq / paid) ** (1 / years) - 1) * 100 if years >= 1 / 365 else None
+    return ((eq / paid) ** (1 / years) - 1) * 100 if years >= 0.25 else None  # under 3 months, annualising misleads
 
 
 def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, quote=yahoo, since: datetime | None = None) -> dict:
@@ -172,9 +172,11 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
         deposits = sum(float(x[0] or 0) for x in db.execute(
             "select amount from cash_deposits where portfolio_id=?", (pid,))) if "cash_deposits" in tables else 0.0
         eq, paid = cash + value, float(p["starting_cash"] or 0) + deposits
-        start = _date(p["created_at"]) if "created_at" in cols else None
-        if history and (start is None or _date(history[0][0]) and _date(history[0][0]) < start):
-            start = _date(history[0][0]) or start
+        # Start = earliest of creation, first trade (backdated trades count) and first daily mark.
+        first_trade = db.execute("select min(replace(ts,'T',' ')) from trades where portfolio_id=?", (pid,)).fetchone()[0]
+        cands = [_date(p["created_at"]) if "created_at" in cols else None, _date(first_trade),
+                 _date(history[0][0]) if history else None]
+        start = min((c for c in cands if c), default=None)
         for r in rows:
             r["weight"] = r["mv"] / eq * 100 if eq else 0.0
         rows.sort(key=lambda r: -abs(r["mv"]))
@@ -292,6 +294,8 @@ def main(argv=None):
     if a.report_out:
         from phone_report import render  # matplotlib + reportlab, only needed for the PDF
         Path(a.report_out).write_text(base64.b64encode(render(d)).decode() + "\n")
+    for x in d["ports"]:
+        print(f"{x['name']}: start {x['start']:%Y-%m-%d}" if x["start"] else f"{x['name']}: no start date")
     print(f"Wrote az3: {len(text.splitlines())} lines")
 
 
