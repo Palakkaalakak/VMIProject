@@ -753,13 +753,13 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
 
     # Cover
     cover_title = ParagraphStyle("ct", parent=H1, fontSize=26, leading=30, textColor=colors.HexColor(NAVY), alignment=0)
-    story = [Spacer(1, 30 * mm), Paragraph("Portfolio Performance Report", cover_title), Spacer(1, 3 * mm),
+    story = [Spacer(1, 12 * mm), Paragraph("Portfolio Performance Report", cover_title), Spacer(1, 3 * mm),
              Paragraph(f'<font size="12">{when:%A %-d %B %Y} · {when:%-I:%M %p} Bangkok time · {d["label"].capitalize()}</font>', BODY),
-             Spacer(1, 8 * mm),
+             Spacer(1, 5 * mm),
              _kpis(total_kpis(t, len(ports))), Spacer(1, 1 * mm), Paragraph(cagr_note(ports), SMALL), Spacer(1, 2 * mm)]
     story.append(Table([[Paragraph(f'<font size="7.5" color="{pcol[p["name"]]}"><b>{p["name"]}</b></font><br/>'
-                                   f'<font size="9"><b>{money(p["eq"])}</b> · {pct(p["total_pct"])}'
-                                   + (f' ({pct(p["cagr"])} CAGR)' if p.get("cagr") is not None else "") + '</font>', BODY) for p in ports]],
+                                   f'<font size="10"><b>{money(p["eq"])}</b></font><br/><font size="8">{pct(p["total_pct"])} since start'
+                                   + (f' · {pct(p["cagr"])} CAGR' if p.get("cagr") is not None else "") + '</font>', BODY) for p in ports]],
                        colWidths=[182 / max(len(ports), 1) * mm] * len(ports)))
     meta = [["Report reference", ref], ["Portfolios covered", ", ".join(p["name"] for p in ports)],
             ["Reporting session", d["label"].capitalize()], ["Benchmarks", "SPY (S&P 500), QQQ (Nasdaq 100)"],
@@ -767,11 +767,12 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     mt = Table(meta, colWidths=[45 * mm, 125 * mm])
     mt.setStyle(TableStyle([("FONT", (0, 0), (0, -1), "Helvetica-Bold", 9), ("FONT", (1, 0), (1, -1), "Helvetica", 9),
                             ("LINEBELOW", (0, 0), (-1, -1), 0.4, colors.HexColor("#d0d7de")),
-                            ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
-    story += [Spacer(1, 6 * mm), mt, Spacer(1, 8 * mm), Paragraph("<b>Contents</b>", BODY), Spacer(1, 1 * mm)]
-    toc_sub = ParagraphStyle("tocs", parent=SMALL, leftIndent=12, fontSize=7.5, leading=10)
+                            ("TOPPADDING", (0, 0), (-1, -1), 2.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5)]))
+    story += [Spacer(1, 4 * mm), mt, Spacer(1, 5 * mm), Paragraph("<b>Contents</b>", BODY)]
+    toc_sub = ParagraphStyle("tocs", parent=SMALL, leftIndent=12, fontSize=7.5, leading=9)
+    toc_main = ParagraphStyle("tocm", parent=BODY, fontSize=9, leading=11.5)
     for name, split in sections:
-        story.append(Paragraph(f"<b>{num[name]}. {name}</b>", BODY))
+        story.append(Paragraph(f"<b>{num[name]}. {name}</b>", toc_main))
         if split:
             subs = [f"{num[name]}.0 All portfolios"] + [f'<font color="{pcol[p["name"]]}">{num[name]}.{i + 1} {p["name"]}</font>'
                                                          for i, p in enumerate(ports)]
