@@ -22,16 +22,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -q "cryptography>=42"
+      - run: pip install -q "cryptography>=42" matplotlib reportlab
       - name: Write az3 (read-only on backups)
         env:
           VMI_KEY: ${{ secrets.VMI_KEY }}
-        run: python tools/phone_update.py admin --skip Balanced --skip Mimmi
+        run: python tools/phone_update.py admin --skip Balanced --skip Mimmi --report-out az5
       - name: Commit az3
         run: |
           git config user.name "vmi-phone-update"
           git config user.email "actions@users.noreply.github.com"
-          git add az3 az4
+          git add az3 az4 az5
           git diff --cached --quiet && exit 0
           git commit -q -m "Update az3 [skip ci]"
           for i in 1 2 3; do git pull -q --rebase origin main && git push -q origin HEAD:main && exit 0; sleep 5; done

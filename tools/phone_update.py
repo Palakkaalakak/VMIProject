@@ -104,7 +104,23 @@ def _bkk(ts) -> str:
         return str(ts)[:16]
 
 
-def build(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, quote=yahoo, since: datetime | None = None) -> str:
+def _date(v):
+    try:
+        d = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def cagr(eq: float, paid: float, start: datetime | None, now: datetime):
+    if not (paid and start and eq > 0):
+        return None
+    years = (now - start).total_seconds() / 31_557_600
+    return ((eq / paid) ** (1 / years) - 1) * 100 if years >= 1 / 365 else None
+
+
+def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, quote=yahoo, since: datetime | None = None) -> dict:
+    """All numbers the chat text, az4 and the PDF report need. No formatting here."""
     cache: dict[str, tuple] = {}
 
     def px(sym):
@@ -114,16 +130,20 @@ def build(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, quot
 
     since = since or now - timedelta(hours=24)
     tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
-    label = {"live": "market open", "pre": "pre-market", "close": "after close"}[mode]
+    cols = {r[1] for r in db.execute("pragma table_info(portfolios)")}
     ports, hits, trades, movers, unpriced = [], {}, [], {}, set()
     for p in db.execute("select * from portfolios order by id"):
         if p["name"].strip().lower() in skip:
             continue
         pid, cash = p["id"], float(p["cash"] or 0)
-        marks = {}
+        marks, history = {}, []
         if "daily_marks" in tables:
-            for m in db.execute("select key, qty, price from daily_marks where portfolio_id=? order by day", (pid,)):
-                marks[m["key"]] = (m["qty"], m["price"])
+            for m in db.execute("select day, key, qty, price, value from daily_marks where portfolio_id=? order by day", (pid,)):
+                if m["key"] == "__portfolio__":
+                    if m["value"] is not None:
+                        history.append((m["day"], float(m["value"])))
+                else:
+                    marks[m["key"]] = (m["qty"], m["price"])
         rows, value, prev = [], 0.0, 0.0
         for r in db.execute("select * from positions where portfolio_id=? and qty != 0 order by symbol, key", (pid,)):
             qty, mult = float(r["qty"]), int(r["multiplier"] or 1)
@@ -144,14 +164,24 @@ def build(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, quot
             day = (last / ref - 1) * 100 if ref else None
             value += mv
             prev += (ref or last) * qty * mult
-            rows.append(dict(key=r["key"], sym=r["symbol"], stk=stk, qty=qty, price=last, mv=mv, how=how, day=day,
-                             gain=(mv - cost) / abs(cost) * 100 if cost else None, dday=mv - (ref or last) * qty * mult))
+            rows.append(dict(key=r["key"], sym=r["symbol"], stk=stk, qty=qty, price=last, mv=mv, cost=cost, how=how,
+                             day=day, gain=(mv - cost) / abs(cost) * 100 if cost else None, pnl=mv - cost,
+                             dday=mv - (ref or last) * qty * mult))
             if stk and day is not None and how == "live":
                 movers[r["symbol"]] = (day, last)
         deposits = sum(float(x[0] or 0) for x in db.execute(
             "select amount from cash_deposits where portfolio_id=?", (pid,))) if "cash_deposits" in tables else 0.0
         eq, paid = cash + value, float(p["starting_cash"] or 0) + deposits
-        ports.append(dict(name=p["name"], eq=eq, cash=cash, dday=value - prev, paid=paid, rows=rows))
+        start = _date(p["created_at"]) if "created_at" in cols else None
+        if history and (start is None or _date(history[0][0]) and _date(history[0][0]) < start):
+            start = _date(history[0][0]) or start
+        for r in rows:
+            r["weight"] = r["mv"] / eq * 100 if eq else 0.0
+        rows.sort(key=lambda r: -abs(r["mv"]))
+        b = eq - (value - prev)
+        ports.append(dict(name=p["name"], eq=eq, cash=cash, dday=value - prev, day_pct=(value - prev) / b * 100 if b else None,
+                          paid=paid, total_pct=(eq / paid - 1) * 100 if paid else None, start=start,
+                          cagr=cagr(eq, paid, start, now), rows=rows, history=history))
         if "tranche_plans" in tables:
             for plan in db.execute("select symbol, buy_levels from tranche_plans where portfolio_id=? and status='active'", (pid,)):
                 last, _ = px(plan["symbol"])
@@ -170,61 +200,75 @@ def build(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, quot
         cut = since.strftime("%Y-%m-%d %H:%M:%S")
         for t in db.execute("select ts, side, qty, key, price from trades where portfolio_id=? "
                             "and replace(ts,'T',' ')>=? order by ts", (pid, cut)):
-            trades.append(f"- {p['name']}: {t['side'].title()} {float(t['qty']):g} {t['key']} @ ${float(t['price']):,.2f}"
-                          + (f" ({_bkk(t['ts'])})" if t["ts"] else ""))
-
+            trades.append(dict(port=p["name"], side=t["side"].title(), qty=float(t["qty"]), key=t["key"],
+                               price=float(t["price"]), ts=t["ts"]))
     tot = sum(x["eq"] for x in ports)
     tday = sum(x["dday"] for x in ports)
     tpaid = sum(x["paid"] for x in ports)
-    base = tot - tday
-    out = [f"**VMI update · {now.astimezone(BKK):%a %-d %b, %-I:%M %p} Bangkok · {label}**",
-           f"Total {money(tot)} · today {pct(tday / base * 100 if base else None)} ({signed(tday)}) · "
-           f"since start {pct((tot / tpaid - 1) * 100 if tpaid else None)}", ""]
-    for x in ports:
-        b = x["eq"] - x["dday"]
-        out.append(f"**{x['name']}** {money(x['eq'])} · cash {money(x['cash'])} · today {pct(x['dday'] / b * 100 if b else None)} "
-                   f"({signed(x['dday'])}) · since start {pct((x['eq'] / x['paid'] - 1) * 100 if x['paid'] else None)}")
+    starts = [x["start"] for x in ports if x["start"]]
+    return dict(now=now, mode=mode, label={"live": "market open", "pre": "pre-market", "close": "after close"}[mode],
+                since=since, ports=ports, hits=hits, trades=trades, movers=movers, unpriced=unpriced,
+                any_opt=any(not r["stk"] for x in ports for r in x["rows"]),
+                total=dict(eq=tot, dday=tday, day_pct=tday / (tot - tday) * 100 if tot - tday else None, paid=tpaid,
+                           total_pct=(tot / tpaid - 1) * 100 if tpaid else None,
+                           cagr=cagr(tot, tpaid, min(starts) if starts else None, now)))
+
+
+def since_start(x: dict) -> str:
+    return f"since start {pct(x['total_pct'])}" + (f" ({pct(x['cagr'])} CAGR)" if x.get("cagr") is not None else "")
+
+
+def chat_text(d: dict) -> str:
+    now, t = d["now"], d["total"]
+    out = [f"**VMI update · {now.astimezone(BKK):%a %-d %b, %-I:%M %p} Bangkok · {d['label']}**",
+           f"Total {money(t['eq'])} · today {pct(t['day_pct'])} ({signed(t['dday'])}) · {since_start(t)}", ""]
+    for x in d["ports"]:
+        out.append(f"**{x['name']}** {money(x['eq'])} · cash {money(x['cash'])} · today {pct(x['day_pct'])} "
+                   f"({signed(x['dday'])}) · {since_start(x)}")
         if not x["rows"]:
             out.append("- No positions")
-        for r in sorted(x["rows"], key=lambda r: -abs(r["mv"])):
-            w = r["mv"] / x["eq"] * 100 if x["eq"] else 0
+        for r in x["rows"]:
             if r["stk"]:
                 tail = f"day {pct(r['day'])}" if r["how"] == "live" else r["how"]
                 out.append(f"- {r['key']} {r['qty']:g} sh @ ${r['price']:,.2f} · {tail} · {money(r['mv'])} · "
-                           f"P/L {pct(r['gain'])} · {w:.1f}%")
+                           f"P/L {pct(r['gain'])} · {r['weight']:.1f}%")
             else:
-                out.append(f"- {r['key']} ×{r['qty']:g} · {money(r['mv'])} ({r['how']}) · P/L {pct(r['gain'])} · {w:.1f}%")
+                out.append(f"- {r['key']} ×{r['qty']:g} · {money(r['mv'])} ({r['how']}) · P/L {pct(r['gain'])} · {r['weight']:.1f}%")
         out.append("")
-    if movers:
-        ranked = sorted(movers.items(), key=lambda kv: kv[1][0])
-        up = [f"{s} {pct(d)}" for s, (d, _) in reversed(ranked) if d > 0][:3]
-        down = [f"{s} {pct(d)}" for s, (d, _) in ranked if d < 0][:3]
-        out.append("**Top movers today**")
-        out.append("- Up: " + (", ".join(up) or "none"))
-        out.append("- Down: " + (", ".join(down) or "none"))
-        out.append("")
-    levels_out = [f"**VMI buy levels hit · {now.astimezone(BKK):%a %-d %b, %-I:%M %p} Bangkok · {label}**"]
-    for sym in sorted(hits):
-        h = hits[sym]
-        lv = ", ".join(f"{l:g}" for l in sorted(h["levels"], reverse=True))
-        levels_out.append(f"- {sym} ${h['price']:,.2f} ≤ {lv} ({', '.join(h['in'])})")
-    if not hits:
-        levels_out.append("- None")
+    if d["movers"]:
+        ranked = sorted(d["movers"].items(), key=lambda kv: kv[1][0])
+        up = [f"{s} {pct(v[0])}" for s, v in reversed(ranked) if v[0] > 0][:3]
+        down = [f"{s} {pct(v[0])}" for s, v in ranked if v[0] < 0][:3]
+        out += ["**Top movers today**", "- Up: " + (", ".join(up) or "none"), "- Down: " + (", ".join(down) or "none")]
     while out and out[-1] == "":
         out.pop()
     notes = []
-    if any(not r["stk"] for x in ports for r in x["rows"]):
+    if d["any_opt"]:
         notes.append("options at the last app price or at cost, as labelled")
-    if unpriced:
-        notes.append("no quote for " + ", ".join(sorted(unpriced)) + ", shown at app price or cost")
-    if mode == "pre":
+    if d["unpriced"]:
+        notes.append("no quote for " + ", ".join(sorted(d["unpriced"])) + ", shown at app price or cost")
+    if d["mode"] == "pre":
         notes.append("stocks at the latest extended-hours price vs last close")
     if notes:
         out += ["", "_Notes: " + "; ".join(notes) + "._"]
-    if trades:  # orders that went through, last, only when there are any
-        out += ["", f"**Orders filled since last update** ({since.astimezone(BKK):%a %-d %b %-I:%M %p})"] + trades
-    text = "\n".join(out) if ports else out[0] + "\nNo portfolios to report."
-    return text, "\n".join(levels_out)
+    if d["trades"]:  # orders that went through, last, only when there are any
+        out += ["", f"**Orders filled since last update** ({d['since'].astimezone(BKK):%a %-d %b %-I:%M %p})"]
+        out += [f"- {o['port']}: {o['side']} {o['qty']:g} {o['key']} @ ${o['price']:,.2f}" + (f" ({_bkk(o['ts'])})" if o["ts"] else "")
+                for o in d["trades"]]
+    return "\n".join(out) if d["ports"] else out[0] + "\nNo portfolios to report."
+
+
+def levels_text(d: dict) -> str:
+    out = [f"**VMI buy levels hit · {d['now'].astimezone(BKK):%a %-d %b, %-I:%M %p} Bangkok · {d['label']}**"]
+    for sym in sorted(d["hits"]):
+        h = d["hits"][sym]
+        out.append(f"- {sym} ${h['price']:,.2f} ≤ {', '.join(f'{l:g}' for l in sorted(h['levels'], reverse=True))} ({', '.join(h['in'])})")
+    return "\n".join(out + ([] if d["hits"] else ["- None"]))
+
+
+def build(db, skip, mode, now, quote=yahoo, since=None):
+    d = analyse(db, skip, mode, now, quote, since)
+    return chat_text(d), levels_text(d)
 
 
 def main(argv=None):
@@ -233,16 +277,21 @@ def main(argv=None):
     ap.add_argument("--skip", action="append", default=[])
     ap.add_argument("--mode", choices=["auto", "live", "pre", "close"], default="auto")
     ap.add_argument("--out", default=str(ROOT / "az3"))
+    ap.add_argument("--report-out", default="", help="PDF report, base64 (e.g. az5)")
     ap.add_argument("--levels-out", default=str(ROOT / "az4"), help="buy levels hit, same encoding")
     a = ap.parse_args(argv)
     key = os.environ.get("VMI_KEY", "")
     if not key:
         sys.exit("VMI_KEY is not set")
     now = datetime.now(timezone.utc)
-    text, levels = build(load(a.account, key), {s.strip().lower() for s in a.skip}, session(now) if a.mode == "auto" else a.mode, now,
-                 since=last_update(now - timedelta(hours=24)))
+    d = analyse(load(a.account, key), {s.strip().lower() for s in a.skip}, session(now) if a.mode == "auto" else a.mode, now,
+                since=last_update(now - timedelta(hours=24)))
+    text, levels = chat_text(d), levels_text(d)
     Path(a.out).write_text(base64.b64encode(text.encode()).decode() + "\n")
     Path(a.levels_out).write_text(base64.b64encode(levels.encode()).decode() + "\n")
+    if a.report_out:
+        from phone_report import render  # matplotlib + reportlab, only needed for the PDF
+        Path(a.report_out).write_text(base64.b64encode(render(d)).decode() + "\n")
     print(f"Wrote az3: {len(text.splitlines())} lines")
 
 
