@@ -1,0 +1,38 @@
+name: Phone update (az3)
+
+on:
+  schedule:
+    - cron: "45 0 * * *"    # 07:45 Bangkok, after the US close
+    - cron: "45 8 * * *"    # 15:45 Bangkok, pre-market
+    - cron: "45 14 * * *"   # 21:45 Bangkok, after the US open
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: phone-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q "cryptography>=42"
+      - name: Write az3 (read-only on backups)
+        env:
+          VMI_KEY: ${{ secrets.VMI_KEY }}
+        run: python tools/phone_update.py pinga011 --skip Balanced --skip Mimmi
+      - name: Commit az3
+        run: |
+          git config user.name "vmi-phone-update"
+          git config user.email "actions@users.noreply.github.com"
+          git add az3
+          git diff --cached --quiet && exit 0
+          git commit -q -m "Update az3 [skip ci]"
+          for i in 1 2 3; do git pull -q --rebase origin main && git push -q origin HEAD:main && exit 0; sleep 5; done
+          exit 1
