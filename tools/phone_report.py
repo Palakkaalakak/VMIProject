@@ -687,20 +687,49 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
         if lk and (st["vol"] is None or st["obs"] < 60):
             st.update(vol=lk["vol"], mdd=lk["mdd"], risk_src="1y")
     grades = {p["name"]: grade(p, stats[p["name"]], ex) for p in ports}
-    titles = ["Executive summary"] + (["Market conditions"] if ex and ex["macro"] else []) + \
-             ["Performance overview"] + (["Benchmark comparison"] if ex else []) + ["Today's attribution", "Risk and exposure"] + \
-             (["Income", "Technical watchlist"] if ex else []) + ["Combined holdings"] + [p["name"] for p in ports] + \
-             ["Orders and buy levels", "Methodology and notes"]
-    num = {name: i + 1 for i, name in enumerate(titles)}
-    H = lambda name, level=1: _h(f"{num[name]}. {name}" if level == 1 else name, level)
+    order = ["OlderGrowth", "OlderDef", "Growth", "Defensive"]
+    ports = sorted(ports, key=lambda p: order.index(p["name"]) if p["name"] in order else len(order))
+    pcol = {p["name"]: pcolor(i) for i, p in enumerate(ports)}
+    has_mkt = bool(ex and ex["macro"])
+    # (title, has a per-portfolio breakdown)
+    sections = [("Summary", True)] + ([("Market conditions", False)] if has_mkt else []) + \
+               [("Performance vs SPY and QQQ" if ex else "Performance", True), ("Today's attribution", True), ("Risk and exposure", True)] + \
+               ([("Income", True), ("Technical watchlist", True)] if ex else []) + \
+               [("Holdings", True), ("Orders and buy levels", True), ("Methodology and notes", False)]
+    num = {name: i + 1 for i, (name, _) in enumerate(sections)}
+    sec_title = {k: k for k in num}
+    perf = "Performance vs SPY and QQQ" if ex else "Performance"
+
+    def H(name, level=1):
+        return _h(f"{num[name]}. {name}" if level == 1 else name, level)
+
+    def SUB(sec, i, name=None):
+        """Numbered subheading: x.0 All portfolios, then x.1, x.2 ... one per portfolio in its own colour."""
+        label = name or "All portfolios"
+        c = pcol.get(name, NAVY)
+        st = ParagraphStyle("sub", parent=S["Heading3"], fontSize=12, spaceBefore=7, spaceAfter=2, textColor=colors.HexColor(c))
+        bar = Table([[""]], colWidths=[182 * mm], rowHeights=[0.8])
+        bar.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(c))]))
+        return [CondPageBreak(35 * mm), Paragraph(f"{num[sec]}.{i} {label}", st), bar, Spacer(1, 2 * mm)]
+
+    def color_names(tbl, first_row=1):
+        tbl.setStyle(TableStyle([("TEXTCOLOR", (0, first_row + i), (0, first_row + i), colors.HexColor(pcol[p["name"]]))
+                                 for i, p in enumerate(ports)] + [("FONT", (0, first_row), (0, first_row + len(ports) - 1), "Helvetica-Bold", 7.5)]))
+        return tbl
+
+    def bench(p, k):
+        return (ex["port"][p["name"]]["bench"].get(k) if ex else None)
 
     # Cover
     cover_title = ParagraphStyle("ct", parent=H1, fontSize=26, leading=30, textColor=colors.HexColor(NAVY), alignment=0)
     story = [Spacer(1, 30 * mm), Paragraph("Portfolio Performance Report", cover_title), Spacer(1, 3 * mm),
              Paragraph(f'<font size="12">{when:%A %-d %B %Y} · {when:%-I:%M %p} Bangkok time · {d["label"].capitalize()}</font>', BODY),
              Spacer(1, 8 * mm),
-             _kpis([("Net value", money(t["eq"])), ("Today", pct(t["day_pct"])), ("Since start", pct(t["total_pct"])),
-                    ("CAGR", pct(t.get("cagr")))]), Spacer(1, 8 * mm)]
+             _kpis([("All portfolios", money(t["eq"])), ("Today", pct(t["day_pct"])), ("Since start", pct(t["total_pct"])),
+                    ("CAGR", pct(t.get("cagr")))]), Spacer(1, 2 * mm)]
+    story.append(Table([[Paragraph(f'<font size="7.5" color="{pcol[p["name"]]}"><b>{p["name"]}</b></font><br/>'
+                                   f'<font size="9"><b>{money(p["eq"])}</b> · {pct(p["total_pct"])}</font>', BODY) for p in ports]],
+                       colWidths=[182 / max(len(ports), 1) * mm] * len(ports)))
     meta = [["Report reference", ref], ["Portfolios covered", ", ".join(p["name"] for p in ports)],
             ["Reporting session", d["label"].capitalize()], ["Benchmarks", "SPY (S&P 500), QQQ (Nasdaq 100)"],
             ["Price source", "Yahoo Finance public quotes"], ["Prepared by", "VMI automated reporting (rule-based, no manual input)"]]
@@ -708,41 +737,45 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     mt.setStyle(TableStyle([("FONT", (0, 0), (0, -1), "Helvetica-Bold", 9), ("FONT", (1, 0), (1, -1), "Helvetica", 9),
                             ("LINEBELOW", (0, 0), (-1, -1), 0.4, colors.HexColor("#d0d7de")),
                             ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
-    story += [mt, Spacer(1, 10 * mm), Paragraph("<b>Contents</b>", BODY)] + [Paragraph(f"{num[x]}. {x}", BODY) for x in titles]
+    story += [Spacer(1, 6 * mm), mt, Spacer(1, 8 * mm), Paragraph("<b>Contents</b>", BODY), Spacer(1, 1 * mm)]
+    toc_sub = ParagraphStyle("tocs", parent=SMALL, leftIndent=12, fontSize=7.5, leading=10)
+    for name, split in sections:
+        story.append(Paragraph(f"<b>{num[name]}. {name}</b>", BODY))
+        if split:
+            subs = [f"{num[name]}.0 All portfolios"] + [f'<font color="{pcol[p["name"]]}">{num[name]}.{i + 1} {p["name"]}</font>'
+                                                         for i, p in enumerate(ports)]
+            story.append(Paragraph(" · ".join(subs), toc_sub))
     story += [PageBreak()]
 
-    # Executive summary: each portfolio on its own first; the combined figure comes after, labelled as secondary
-    story += H("Executive summary")
-    story += [Paragraph("Each portfolio is shown on its own below. A combined figure for all portfolios follows, for reference only.", SMALL),
-              Spacer(1, 2 * mm)]
-    for i, p in enumerate(ports):
-        story.append(portfolio_card(p, stats[p["name"]], grades[p["name"]], ex, pcolor(i)))
-    try:
-        story += [overview_chart(ports, ex), Spacer(1, 2 * mm)]
-    except Exception as exc:  # a chart must never stop the report
-        print("overview chart skipped:", exc)
-    story += [CondPageBreak(60 * mm)] + H("Report card", 2)
-    gdata = [["Portfolio", "Grade", "Score", "Since start", "vs SPY", "Max drawdown", "Effective N"]]
-    for p in ports:
-        st, (g, sc) = stats[p["name"]], grades[p["name"]]
-        b = ex["port"][p["name"]]["bench"].get("SPY") if ex else None
-        gdata.append([p["name"], g, str(sc), _color_pct(p["total_pct"]),
-                      _color_pct(p["total_pct"] - b["total"]) if b and p["total_pct"] is not None else "n/a",
-                      f"{st['mdd']:.1f}%" if st["mdd"] is not None else "n/a", f"{st['eff_n']:.1f}" if st["eff_n"] else "n/a"])
-    gt = _table(gdata, [34, 16, 16, 26, 24, 28, 24], num_cols=range(1, 7))
-    gt.setStyle(TableStyle([("TEXTCOLOR", (0, i + 1), (0, i + 1), colors.HexColor(pcolor(i))) for i in range(len(ports))]
-                           + [("FONT", (0, 1), (0, -1), "Helvetica-Bold", 7.5)]))
-    story += [gt, Paragraph("Grades combine return against the S&P 500, drawdown, diversification, the share of winning positions and the cash level. "
-                            "See the methodology section.", SMALL)]
-    story += [CondPageBreak(50 * mm)] + H("All portfolios combined (for reference)", 2)
-    story += [_kpis([("Combined value", money(t["eq"])), ("Today", pct(t["day_pct"])), ("Today $", signed(t["dday"])),
+    # 1. Summary
+    sec = "Summary"
+    story += H(sec) + SUB(sec, 0)
+    story += [_kpis([("Value", money(t["eq"])), ("Today", pct(t["day_pct"])), ("Today $", signed(t["dday"])),
                      ("Since start", pct(t["total_pct"])), ("CAGR", pct(t.get("cagr")))]), Spacer(1, 3 * mm),
               Paragraph(executive_summary(d, comb), BODY), Spacer(1, 2 * mm), Paragraph(overview_comment(d), BODY)]
     if ex and ex.get("spy"):
         story += [Spacer(1, 2 * mm), Paragraph(f"Market backdrop: {market_comment(ex)}", BODY)]
+    try:
+        story += [Spacer(1, 2 * mm), overview_chart(ports, ex)]
+    except Exception as exc:  # a chart must never stop the report
+        print("overview chart skipped:", exc)
+    story += H("Report card", 2)
+    gdata = [["Portfolio", "Grade", "Score", "Since start", "vs SPY", "Max drawdown", "Effective N"]]
+    for p in ports:
+        st, (g, sc) = stats[p["name"]], grades[p["name"]]
+        b = bench(p, "SPY")
+        gdata.append([p["name"], g, str(sc), _color_pct(p["total_pct"]),
+                      _color_pct(p["total_pct"] - b["total"]) if b and p["total_pct"] is not None else "n/a",
+                      f"{st['mdd']:.1f}%" if st["mdd"] is not None else "n/a", f"{st['eff_n']:.1f}" if st["eff_n"] else "n/a"])
+    story += [color_names(_table(gdata, [34, 16, 16, 26, 24, 28, 24], num_cols=range(1, 7))),
+              Paragraph("Grades combine return against the S&P 500, drawdown, diversification, the share of winning positions and the cash level. "
+                        "See the methodology section.", SMALL)]
+    for i, p in enumerate(ports):
+        story += SUB(sec, i + 1, p["name"]) + [portfolio_card(p, stats[p["name"]], grades[p["name"]], ex, pcol[p["name"]]),
+                                               Paragraph(portfolio_comment(p), BODY)]
 
-    # Market conditions
-    if "Market conditions" in num:
+    # 2. Market conditions (one market for all portfolios)
+    if has_mkt:
         story += [PageBreak()] + H("Market conditions")
         story += [Paragraph(market_comment(ex), BODY), Spacer(1, 3 * mm)]
         mdata = [["Market", "Ticker", "Last", "Day", "1 month", "Year to date", "Trend"]]
@@ -751,63 +784,52 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
             mdata.append([m["name"], m["sym"], last, _color_pct(m["day"]), _color_pct(m["r1m"]), _color_pct(m["ytd"]),
                           "above 200-day" if m["above200"] else "below 200-day" if m["above200"] is not None else "n/a"])
         story += [_table(mdata, [36, 22, 24, 18, 20, 24, 28], num_cols=range(2, 6)), Spacer(1, 3 * mm)]
-        sc = sector_chart(ex["sectors"])
-        if sc:
-            story.append(sc)
+        sc_ = sector_chart(ex["sectors"])
+        if sc_:
+            story.append(sc_)
         if ex["sectors"]:
             sdata = [["Sector", "ETF", "Day", "1 month", "Year to date"]] + [
                 [x["name"], x["sym"], _color_pct(x["day"]), _color_pct(x["r1m"]), _color_pct(x["ytd"])]
                 for x in sorted(ex["sectors"], key=lambda x: -(x["ytd"] or -999))]
             story += [Spacer(1, 2 * mm), _table(sdata, [40, 20, 22, 22, 26], num_cols=(2, 3, 4))]
 
-    # Performance overview
-    story += [PageBreak()] + H("Performance overview")
+    # 3. Performance vs SPY and QQQ
+    sec = perf
+    story += [PageBreak()] + H(sec) + SUB(sec, 0)
     summary = [["Portfolio", "Value", "Cash", "Today", "Today $", "Since start", "CAGR", "Since"]]
-    for p in ports + [dict(t, name="All combined", cash=sum(x["cash"] for x in ports), start=None)]:
+    for p in ports + [dict(t, name="All portfolios", cash=sum(x["cash"] for x in ports), start=None)]:
         summary.append([p["name"], money(p["eq"]), money(p["cash"]), _color_pct(p["day_pct"]), signed(p["dday"]),
                         _color_pct(p["total_pct"]), _color_pct(p.get("cagr")), f"{p['start']:%b %Y}" if p.get("start") else ""])
-    tbl = _table(summary, [32, 25, 20, 17, 21, 21, 17, 18], num_cols=range(1, 8))
+    tbl = color_names(_table(summary, [32, 25, 20, 17, 21, 21, 17, 18], num_cols=range(1, 8)))
     tbl.setStyle(TableStyle([("FONT", (0, -1), (-1, -1), "Helvetica-Bold", 7.5),
                              ("LINEABOVE", (0, -1), (-1, -1), 1.2, colors.HexColor("#57606a")),
-                             ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#f6f8fa"))]
-                            + [("TEXTCOLOR", (0, i + 1), (0, i + 1), colors.HexColor(pcolor(i))) for i in range(len(ports))]
-                            + [("FONT", (0, 1), (0, -2), "Helvetica-Bold", 7.5)]))
-    story += [tbl, Paragraph("The last row adds all portfolios together, for reference.", SMALL)]
+                             ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#f6f8fa"))]))
+    story += [tbl]
     if ex:
-        story += [Spacer(1, 3 * mm)] + H("Returns of current holdings by period", 2)
+        bdata = [["Portfolio", "Since start", "SPY same period", "QQQ same period", "vs SPY", "vs QQQ", "CAGR", "SPY CAGR"]]
+        for p in ports:
+            spy, qqq = bench(p, "SPY"), bench(p, "QQQ")
+            ok = p["total_pct"] is not None
+            bdata.append([p["name"], _color_pct(p["total_pct"]), _color_pct(spy["total"]) if spy else "n/a",
+                          _color_pct(qqq["total"]) if qqq else "n/a",
+                          _color_pct(p["total_pct"] - spy["total"]) if spy and ok else "n/a",
+                          _color_pct(p["total_pct"] - qqq["total"]) if qqq and ok else "n/a",
+                          _color_pct(p["cagr"]), _color_pct(spy["cagr"]) if spy else "n/a"])
+        story += H("Against the benchmarks since each portfolio started", 2) + [
+            color_names(_table(bdata, [28, 21, 24, 24, 19, 19, 17, 20], num_cols=range(1, 8)))]
         pdata = [["Portfolio", "1 month", "3 months", "Year to date", "1 year"]]
         for p in ports:
             e = ex["port"][p["name"]]
             pdata.append([p["name"]] + [_color_pct(e[k]) for k in ("r1m", "r3m", "ytd", "r1y")])
-        for name, sym in (("SPY", "SPY"), ("QQQ", "QQQ")):
-            s_ = ex.get("spy_series" if sym == "SPY" else "qqq_series")
+        from report_extras import _ret, _ytd
+        for name, key in (("SPY (benchmark)", "spy_series"), ("QQQ (benchmark)", "qqq_series")):
+            s_ = ex.get(key)
             if s_:
-                from report_extras import _ret, _ytd
-                pdata.append([f"{name} (benchmark)", _color_pct(_ret(s_, 30)), _color_pct(_ret(s_, 91)), _color_pct(_ytd(s_)), _color_pct(_ret(s_, 365))])
-        pt = _table(pdata, [44, 26, 26, 26, 26], num_cols=range(1, 5))
-        pt.setStyle(TableStyle([("TEXTCOLOR", (0, i + 1), (0, i + 1), colors.HexColor(pcolor(i))) for i in range(len(ports))]
-                               + [("FONT", (0, 1), (0, len(ports)), "Helvetica-Bold", 7.5)]))
-        story += [pt,
-                  Paragraph("Weighted price returns of the stocks each portfolio holds today, so they show how the current line-up has behaved, "
-                            "not the portfolio's own history.", SMALL)]
-    hc = history_chart(ports)
-    if hc:
-        story += [Spacer(1, 3 * mm), hc]
-
-    # Benchmark comparison
-    if "Benchmark comparison" in num:
-        story += [PageBreak()] + H("Benchmark comparison")
-        bdata = [["Portfolio", "Since start", "SPY same period", "QQQ same period", "vs SPY", "CAGR", "SPY CAGR"]]
-        for p in ports:
-            b = ex["port"][p["name"]]["bench"]
-            spy, qqq = b.get("SPY"), b.get("QQQ")
-            bdata.append([p["name"], _color_pct(p["total_pct"]), _color_pct(spy["total"]) if spy else "n/a",
-                          _color_pct(qqq["total"]) if qqq else "n/a",
-                          _color_pct(p["total_pct"] - spy["total"]) if spy and p["total_pct"] is not None else "n/a",
-                          _color_pct(p["cagr"]), _color_pct(spy["cagr"]) if spy else "n/a"])
-        story += [_table(bdata, [30, 22, 26, 26, 20, 18, 20], num_cols=range(1, 7)), Spacer(1, 3 * mm)]
-        story += [Paragraph(" ".join(bench_comment(p, ex) for p in ports), BODY), Spacer(1, 3 * mm)]
-        story += H("One-year look-back of today's holdings", 2)
+                pdata.append([name, _color_pct(_ret(s_, 30)), _color_pct(_ret(s_, 91)), _color_pct(_ytd(s_)), _color_pct(_ret(s_, 365))])
+        story += H("Returns of current holdings by period", 2) + [
+            color_names(_table(pdata, [44, 26, 26, 26, 26], num_cols=range(1, 5))),
+            Paragraph("Weighted price returns of the stocks each portfolio holds today, so they show how the current line-up has behaved, "
+                      "not the portfolio's own history.", SMALL)]
         ldata = [["Portfolio", "1y return", "Volatility", "Sharpe", "Max drawdown"]]
         rf = ex["rf"] * 100
         done_bench = False
@@ -818,35 +840,75 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
             for key, label in [("port", p["name"])] + ([] if done_bench else [("spy", "SPY"), ("qqq", "QQQ")]):
                 st = look["stats"].get(key)
                 if st:
-                    ldata.append([label, _color_pct(st["ret"]), f"{st['vol']:.1f}%", f"{(st['ann'] - rf) / st['vol']:.2f}" if st["vol"] else "n/a",
-                                  f"{st['mdd']:.1f}%"])
+                    ldata.append([label, _color_pct(st["ret"]), f"{st['vol']:.1f}%",
+                                  f"{(st['ann'] - rf) / st['vol']:.2f}" if st["vol"] else "n/a", f"{st['mdd']:.1f}%"])
             done_bench = True
         if len(ldata) > 1:
-            story += [_table(ldata, [40, 26, 26, 22, 28], num_cols=range(1, 5)),
-                      Paragraph("What each portfolio would have done over the past year if it had held today's positions and cash throughout. "
-                                f"Sharpe uses the 10-year Treasury yield ({rf:.2f}%) as the risk-free rate.", SMALL)]
-            first = next((p for p in ports if ex["port"][p["name"]]["look"]), None)
-            if first:
-                story += [Spacer(1, 2 * mm), lookback_chart(ex["port"][first["name"]]["look"], f"{first['name']} vs SPY and QQQ, past year (indexed to 100)")]
+            lt = _table(ldata, [40, 26, 26, 22, 28], num_cols=range(1, 5))
+            lt.setStyle(TableStyle([("TEXTCOLOR", (0, r), (0, r), colors.HexColor(pcol[row[0]])) for r, row in enumerate(ldata) if row[0] in pcol]))
+            story += H("One-year look-back of today's holdings", 2) + [
+                lt, Paragraph("What each portfolio would have done over the past year if it had held today's positions and cash throughout. "
+                              f"Sharpe uses the 10-year Treasury yield ({rf:.2f}%) as the risk-free rate.", SMALL)]
+    for i, p in enumerate(ports):
+        e = ex["port"][p["name"]] if ex else None
+        spy, qqq = bench(p, "SPY"), bench(p, "QQQ")
+        vs = lambda b: pct(p["total_pct"] - b["total"]) if b and p["total_pct"] is not None else "n/a"
+        story += SUB(sec, i + 1, p["name"]) + [
+            _kpis([("Value", money(p["eq"])), ("Today", pct(p["day_pct"])), ("Since start", pct(p["total_pct"])),
+                   ("CAGR", pct(p["cagr"])), ("vs SPY", vs(spy)), ("vs QQQ", vs(qqq))]), Spacer(1, 2 * mm)]
+        bc = bench_comment(p, ex)
+        if bc:
+            story += [Paragraph(bc, BODY), Spacer(1, 1.5 * mm)]
+        if e and e["n"]:
+            story += [Paragraph(f"{e['above200']} of {e['n']} stocks trade above their 200-day average. The current line-up returned "
+                                f"{_fmt(e['r1m'])} over a month and {_fmt(e['ytd'])} this year.", BODY), Spacer(1, 1.5 * mm)]
+        charts = []
+        if e and e["look"]:
+            charts.append(lookback_chart(e["look"], f"{p['name']}: today's holdings vs SPY and QQQ, past year (indexed to 100)"))
+        hist = history_chart([p], [pcol[p["name"]]])
+        if hist:
+            charts.append(hist)
+        story += [KeepTogether(charts)] if charts else []
 
-    # Attribution
-    story += [PageBreak()] + H("Today's attribution")
+    # 4. Today's attribution
+    sec = "Today's attribution"
+    story += [PageBreak()] + H(sec) + SUB(sec, 0)
     best, worst = attribution(d)
     if best or worst:
         story.append(Paragraph("The positions below contributed most to today's change in value, in dollars, across all portfolios.", BODY))
         data = [["Contributors", "Portfolio", "$", "%", "Detractors", "Portfolio", "$", "%"]]
-        for i in range(max(len(best), len(worst))):
-            b = best[i] if i < len(best) and best[i][1]["dday"] > 0 else None
-            w = worst[i] if i < len(worst) and worst[i][1]["dday"] < 0 else None
+        for k in range(max(len(best), len(worst))):
+            b = best[k] if k < len(best) and best[k][1]["dday"] > 0 else None
+            w = worst[k] if k < len(worst) and worst[k][1]["dday"] < 0 else None
             data.append([b[1]["sym"] if b else "", b[0] if b else "", signed(b[1]["dday"]) if b else "", _color_pct(b[1]["day"]) if b else "",
                          w[1]["sym"] if w else "", w[0] if w else "", signed(w[1]["dday"]) if w else "", _color_pct(w[1]["day"]) if w else ""])
         story += [Spacer(1, 2 * mm), _table(data, [20, 28, 22, 18, 20, 28, 22, 18], num_cols=(2, 3, 6, 7))]
+    else:
+        story.append(Paragraph("No live price changes to attribute yet in this session.", BODY))
     for chart in (movers_chart(d["movers"]), heatmap_chart(comb)):
         if chart:
             story += [Spacer(1, 3 * mm), chart]
+    for i, p in enumerate(ports):
+        rows = sorted([r for r in p["rows"] if r["how"] == "live" and r["dday"]], key=lambda r: r["dday"])
+        up, down = [r for r in rows[::-1] if r["dday"] > 0][:5], [r for r in rows if r["dday"] < 0][:5]
+        story += SUB(sec, i + 1, p["name"])
+        dp = p["day_pct"] or 0
+        story.append(Paragraph(f"{p['name']} {'gained' if p['dday'] > 0 else 'lost' if p['dday'] < 0 else 'was flat at'} "
+                               f"{money(abs(p['dday'])) if p['dday'] else '$0'} today ({pct(dp)}). "
+                               + (f"{up[0]['sym']} added the most ({signed(up[0]['dday'])}). " if up else "")
+                               + (f"{down[0]['sym']} took away the most ({signed(down[0]['dday'])})." if down else ""), BODY))
+        if up or down:
+            adata = [["Contributors", "$", "%", "Detractors", "$", "%"]]
+            for k in range(max(len(up), len(down))):
+                u = up[k] if k < len(up) else None
+                w = down[k] if k < len(down) else None
+                adata.append([u["sym"] if u else "", signed(u["dday"]) if u else "", _color_pct(u["day"]) if u else "",
+                              w["sym"] if w else "", signed(w["dday"]) if w else "", _color_pct(w["day"]) if w else ""])
+            story += [Spacer(1, 1.5 * mm), _table(adata, [30, 30, 25, 30, 30, 25], num_cols=(1, 2, 4, 5))]
 
-    # Risk
-    story += [PageBreak()] + H("Risk and exposure")
+    # 5. Risk and exposure
+    sec = "Risk and exposure"
+    story += [PageBreak()] + H(sec) + SUB(sec, 0)
     rdata = [["Portfolio", "Positions", "In gain", "Top 5", "Eff. N", "Cash %", "Beta", "Vol.", "Max DD"]]
     for p in ports:
         st = stats[p["name"]]
@@ -855,34 +917,25 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
                       f"{st['eff_n']:.1f}" if st["eff_n"] else "n/a", f"{st['cash_pct']:.1f}%",
                       f"{beta:.2f}" if beta is not None else "n/a",
                       f"{st['vol']:.1f}%" if st["vol"] is not None else "n/a", f"{st['mdd']:.1f}%" if st["mdd"] is not None else "n/a"])
-    story += [_table(rdata, [30, 18, 17, 18, 16, 17, 16, 18, 20], num_cols=range(1, 9))]
+    story += [color_names(_table(rdata, [30, 18, 17, 18, 16, 17, 16, 18, 20], num_cols=range(1, 9)))]
     if any(stats[p["name"]].get("risk_src") == "1y" for p in ports):
         story.append(Paragraph("Volatility and max drawdown use today's holdings over the past year, because the app's own "
                                "history is still short.", SMALL))
-    story.append(Spacer(1, 3 * mm))
-    for p in ports:
-        st = stats[p["name"]]
-        txt = (f"<b>{p['name']}</b> is {_hhi_word(st['eff_n'])}: its {st['n']} positions behave like about "
-               f"{st['eff_n']:.0f} equal-sized holdings, and the five largest make up {st['top5']:.0f}% of value. " if st["eff_n"] else
-               f"<b>{p['name']}</b> holds no positions. ")
-        basis = " based on today's holdings over the past year" if st.get("risk_src") == "1y" else ""
-        txt += f"Volatility is {_vol_word(st['vol'])}{basis}. "
-        if st["mdd"] is not None:
-            txt += (f"Over that year the deepest fall from a high would have been {abs(st['mdd']):.1f}%. " if basis else
-                    f"The deepest fall from a recorded high is {abs(st['mdd']):.1f}%. ")
-        story += [Paragraph(txt + _concentration(p), BODY), Spacer(1, 1.5 * mm)]
+    stress = {}
     if ex:
-        story += H("Stress test", 2)
         sdata = [["Portfolio", "Beta", "Market -5%", "Market -10%", "Market -20%", "Market +10%"]]
         for p in ports:
             beta = ex["port"][p["name"]]["beta"]
             stk = sum(r["mv"] for r in p["rows"] if r["stk"])
             if beta is None:
                 continue
-            sdata.append([p["name"], f"{beta:.2f}"] + [signed(m * beta * stk) for m in (-0.05, -0.10, -0.20, 0.10)])
+            stress[p["name"]] = [m * beta * stk for m in (-0.05, -0.10, -0.20, 0.10)]
+            sdata.append([p["name"], f"{beta:.2f}"] + [signed(v) for v in stress[p["name"]]])
         if len(sdata) > 1:
-            story += [_table(sdata, [34, 18, 28, 28, 28, 28], num_cols=range(1, 6)),
-                      Paragraph("Estimated change in value if the S&P 500 moved by the amount shown, using each stock's one-year beta.", SMALL)]
+            st_t = _table(sdata, [34, 18, 28, 28, 28, 28], num_cols=range(1, 6))
+            st_t.setStyle(TableStyle([("TEXTCOLOR", (0, r), (0, r), colors.HexColor(pcol[row[0]])) for r, row in enumerate(sdata) if row[0] in pcol]))
+            story += H("Stress test", 2) + [st_t, Paragraph("Estimated change in value if the S&P 500 moved by the amount shown, "
+                                                           "using each stock's one-year beta.", SMALL)]
         if ex.get("corr"):
             top, m = ex["corr"]
             story += [Spacer(1, 3 * mm), corr_chart(top, m),
@@ -893,76 +946,103 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
         story += [_table([["Stock", "Portfolios", "Combined value", "Share of total"]] +
                          [[a["sym"], ", ".join(a["ports"]), money(a["mv"]), f"{a['weight']:.1f}%"] for a in overlap[:15]],
                          [20, 100, 30, 30], num_cols=(2, 3))]
+    for i, p in enumerate(ports):
+        st = stats[p["name"]]
+        beta = ex["port"][p["name"]]["beta"] if ex else None
+        story += SUB(sec, i + 1, p["name"]) + [
+            _kpis([("Effective N", f"{st['eff_n']:.1f}" if st["eff_n"] else "n/a"), ("Top 5", f"{st['top5']:.0f}%"),
+                   ("Beta", f"{beta:.2f}" if beta is not None else "n/a"),
+                   ("Volatility", f"{st['vol']:.1f}%" if st["vol"] is not None else "n/a"),
+                   ("Max DD", f"{st['mdd']:.1f}%" if st["mdd"] is not None else "n/a"),
+                   ("If market -10%", signed(stress[p["name"]][1]) if p["name"] in stress else "n/a")]), Spacer(1, 2 * mm)]
+        txt = (f"{p['name']} is {_hhi_word(st['eff_n'])}: its {st['n']} positions behave like about "
+               f"{st['eff_n']:.0f} equal-sized holdings, and the five largest make up {st['top5']:.0f}% of value. " if st["eff_n"] else
+               f"{p['name']} holds no positions. ")
+        basis = " based on today's holdings over the past year" if st.get("risk_src") == "1y" else ""
+        txt += f"Volatility is {_vol_word(st['vol'])}{basis}. "
+        if st["mdd"] is not None:
+            txt += (f"Over that year the deepest fall from a high would have been {abs(st['mdd']):.1f}%. " if basis else
+                    f"The deepest fall from a recorded high is {abs(st['mdd']):.1f}%. ")
+        story.append(Paragraph(txt + _concentration(p), BODY))
 
-    # Income
-    if "Income" in num:
-        story += [PageBreak()] + H("Income")
+    # 6. Income
+    if ex:
+        sec = "Income"
+        story += [PageBreak()] + H(sec) + SUB(sec, 0)
         idata = [["Portfolio", "Yield on value", "Est. annual dividends", "Per month"]]
         tot_inc = 0.0
         for p in ports:
             e = ex["port"][p["name"]]
             tot_inc += e["income"]
             idata.append([p["name"], f"{e['yld']:.2f}%", money(e["income"]), money(e["income"] / 12)])
-        idata.append(["Total", f"{tot_inc / t['eq'] * 100 if t['eq'] else 0:.2f}%", money(tot_inc), money(tot_inc / 12)])
+        idata.append(["All portfolios", f"{tot_inc / t['eq'] * 100 if t['eq'] else 0:.2f}%", money(tot_inc), money(tot_inc / 12)])
+        it = color_names(_table(idata, [40, 30, 40, 30], num_cols=(1, 2, 3)))
+        it.setStyle(TableStyle([("FONT", (0, -1), (-1, -1), "Helvetica-Bold", 7.5),
+                                ("LINEABOVE", (0, -1), (-1, -1), 1.2, colors.HexColor("#57606a"))]))
         story += [Paragraph(f"Based on the dividends each stock paid over the past twelve months, the portfolios would collect about "
-                            f"{money(tot_inc)} a year ({money(tot_inc / 12)} a month) at today's holdings.", BODY), Spacer(1, 2 * mm),
-                  _table(idata, [40, 30, 40, 30], num_cols=(1, 2, 3))]
+                            f"{money(tot_inc)} a year ({money(tot_inc / 12)} a month) at today's holdings.", BODY), Spacer(1, 2 * mm), it]
         payers = sorted([(a["sym"], ex["pos"][a["sym"]]["yld"], a["mv"] * ex["pos"][a["sym"]]["yld"] / 100) for a in comb
                          if a["sym"] in ex["pos"] and ex["pos"][a["sym"]]["yld"] > 0], key=lambda x: -x[2])[:10]
         if payers:
-            story += [Spacer(1, 3 * mm)] + H("Largest dividend payers", 2) + [
+            story += H("Largest dividend payers", 2) + [
                 _table([["Stock", "Yield", "Est. annual income"]] + [[s_, f"{y:.2f}%", money(v)] for s_, y, v in payers], [30, 30, 40], num_cols=(1, 2))]
+        for i, p in enumerate(ports):
+            e = ex["port"][p["name"]]
+            pp = sorted([(r["sym"], ex["pos"][r["sym"]]["yld"], r["mv"] * ex["pos"][r["sym"]]["yld"] / 100) for r in p["rows"]
+                         if r["stk"] and r["sym"] in ex["pos"] and ex["pos"][r["sym"]]["yld"] > 0], key=lambda x: -x[2])
+            story += SUB(sec, i + 1, p["name"]) + [Paragraph(
+                f"{p['name']} yields {e['yld']:.2f}% on its value, about {money(e['income'])} a year or {money(e['income'] / 12)} a month. "
+                + (f"{len(pp)} of its holdings pay a dividend; the largest payer is {pp[0][0]} ({money(pp[0][2])} a year)." if pp
+                   else "None of its holdings paid a dividend in the past year."), BODY)]
+            if pp:
+                story += [Spacer(1, 1.5 * mm), _table([["Stock", "Yield", "Est. annual income"]] +
+                                                      [[s_, f"{y:.2f}%", money(v)] for s_, y, v in pp[:5]], [30, 30, 40], num_cols=(1, 2))]
 
-    # Technical watchlist
-    if "Technical watchlist" in num:
-        story += [Spacer(1, 6 * mm)] + H("Technical watchlist")
+    # 7. Technical watchlist
+    if ex:
+        sec = "Technical watchlist"
+        story += [PageBreak()] + H(sec) + SUB(sec, 0)
         rows = tech_rows(ex, comb)
+        story.append(Paragraph("Holdings showing a notable technical signal: near a 52-week extreme, an RSI reading above 70 or below 30, "
+                               "trading below the 200-day average, or in a confirmed uptrend.", BODY))
         if rows:
-            story += [Paragraph("Holdings showing a notable technical signal: near a 52-week extreme, an RSI reading above 70 or below 30, "
-                                "trading below the 200-day average, or in a confirmed uptrend.", BODY), Spacer(1, 2 * mm),
-                      _table([["Stock", "Price", "RSI", "52-wk range", "Signals"]] + rows, [18, 24, 14, 22, 104], num_cols=(1, 2, 3))]
+            cnt = {}
+            for r in rows:
+                for f in r[4].split(", "):
+                    cnt[f] = cnt.get(f, 0) + 1
+            story += [Spacer(1, 2 * mm), _table([["Signal", "Stocks"]] + [[k, str(v)] for k, v in sorted(cnt.items(), key=lambda x: -x[1])],
+                                                [60, 25], num_cols=(1,))]
         else:
             story.append(Paragraph("No holding shows a notable technical signal.", BODY))
+        for i, p in enumerate(ports):
+            seen, held = set(), []
+            for r in p["rows"]:
+                if r["stk"] and r["sym"] not in seen:
+                    seen.add(r["sym"]); held.append(r)
+            prow = tech_rows(ex, held)
+            story += SUB(sec, i + 1, p["name"])
+            story.append(_table([["Stock", "Price", "RSI", "52-wk range", "Signals"]] + prow, [18, 24, 14, 22, 104], num_cols=(1, 2, 3))
+                         if prow else Paragraph("No holding shows a notable technical signal.", BODY))
 
-    # Combined holdings
-    story += [PageBreak()] + H("Combined holdings")
-    story.append(Paragraph("All stock positions added together across the portfolios covered, largest first.", BODY))
+    # 8. Holdings
+    sec = "Holdings"
+    story += [PageBreak()] + H(sec) + SUB(sec, 0)
+    story.append(Paragraph("All stock positions added together across the portfolios, largest first.", BODY))
     cdata = [["Stock", "Shares", "Price", "Day", "Value", "P/L $", "P/L %", "Of total"]]
     for a in comb:
         cdata.append([a["sym"], f"{a['qty']:,.2f}", f"${a['price']:,.2f}", _color_pct(a["day"]), money(a["mv"]),
                       signed(a["mv"] - a["cost"]), _color_pct(a["gain"]), f"{a['weight']:.1f}%"])
     story += [Spacer(1, 2 * mm), _table(cdata, [20, 22, 24, 17, 24, 24, 18, 18], num_cols=range(1, 8))]
-
-    # Per portfolio
-    for p in ports:
-        st, (g, sc) = stats[p["name"]], grades[p["name"]]
-        e = ex["port"][p["name"]] if ex else None
-        story += [PageBreak()] + H(p["name"])
-        story += [_kpis([("Value", money(p["eq"])), ("Today", pct(p["day_pct"])), ("Since start", pct(p["total_pct"])),
-                         ("CAGR", pct(p["cagr"])), ("Grade", f"{g} ({sc})")]), Spacer(1, 1.5 * mm),
-                  _kpis([("Cash", money(p["cash"])), ("Unrealised P/L", signed(st["unreal"])), ("Realised P/L", signed(st["realized"])),
-                         ("Beta", f"{e['beta']:.2f}" if e and e["beta"] is not None else "n/a"),
-                         ("Div. income/yr", money(e["income"]) if e else "n/a")]),
-                  Spacer(1, 3 * mm), Paragraph(portfolio_comment(p), BODY)]
-        bc = bench_comment(p, ex)
-        if bc:
-            story += [Spacer(1, 1.5 * mm), Paragraph(bc, BODY)]
-        if e and e["n"]:
-            story += [Spacer(1, 1.5 * mm), Paragraph(
-                f"{e['above200']} of {e['n']} stocks trade above their 200-day average. The current line-up returned "
-                f"{_fmt(e['r1m'])} over a month and {_fmt(e['ytd'])} this year.", BODY)]
-        story.append(Spacer(1, 2 * mm))
-        if e and e["look"]:
-            story.append(lookback_chart(e["look"], "Today's holdings vs SPY and QQQ, past year (indexed to 100)"))
-        else:
-            hist = history_chart([p], [pcolor(ports.index(p))])
-            if hist:
-                story.append(hist)
-        a, b = allocation_chart(p), pnl_chart(p)
-        if a or b:
-            story.append(Table([[a or "", b or ""]], colWidths=[91 * mm, 91 * mm]))
+    for i, p in enumerate(ports):
+        st = stats[p["name"]]
+        story += [PageBreak()] + SUB(sec, i + 1, p["name"])
+        story += [_kpis([("Value", money(p["eq"])), ("Cash", money(p["cash"])), ("Positions", str(st["n"])),
+                         ("Unrealised P/L", signed(st["unreal"])), ("Realised P/L", signed(st["realized"]))]), Spacer(1, 2 * mm)]
+        a_, b_ = allocation_chart(p), pnl_chart(p)
+        if a_ or b_:
+            story.append(Table([[a_ or "", b_ or ""]], colWidths=[91 * mm, 91 * mm]))
         if p["rows"]:
-            story += [CondPageBreak(40 * mm)] + H("Positions", 2) + [positions_table(p)]
+            story += H("Positions", 2) + [positions_table(p)]
             if ex:
                 adata = [["Stock", "1 month", "YTD", "1 year", "52-wk range", "vs 200-day", "RSI", "Beta", "Yield"]]
                 for r in p["rows"]:
@@ -976,20 +1056,22 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
                                   f"{x['rsi']:.0f}" if x["rsi"] is not None else "n/a",
                                   f"{x['beta']:.2f}" if x["beta"] is not None else "n/a", f"{x['yld']:.2f}%"])
                 if len(adata) > 1:
-                    story += [Spacer(1, 3 * mm)] + H("Position analytics", 2) + [
+                    story += [CondPageBreak(30 * mm)] + H("Position analytics", 2) + [
                         _table(adata, [20, 20, 20, 20, 22, 22, 14, 16, 18], num_cols=range(1, 9))]
         else:
             story.append(Paragraph("No open positions.", BODY))
 
-    # Orders and buy levels
-    story += [PageBreak()] + H("Orders and buy levels")
+    # 9. Orders and buy levels
+    sec = "Orders and buy levels"
+    story += [PageBreak()] + H(sec) + SUB(sec, 0)
+    since_txt = f"{d['since'].astimezone(BKK):%-d %B, %-I:%M %p}"
     story += H("Orders filled since the last update", 2)
     if d["trades"]:
         story.append(_table([["Portfolio", "Side", "Qty", "Position", "Price"]] +
                             [[o["port"], o["side"], f"{o['qty']:g}", o["key"], f"${o['price']:,.2f}"] for o in d["trades"]],
                             [34, 16, 18, 70, 26], num_cols=(2, 4)))
     else:
-        story.append(Paragraph(f"No orders were filled since {d['since'].astimezone(BKK):%-d %B, %-I:%M %p}.", BODY))
+        story.append(Paragraph(f"No orders were filled since {since_txt}.", BODY))
     story += H("Buy levels reached", 2)
     if d["hits"]:
         story.append(Paragraph("These tickers trade at or below one or more active buy levels in the app's plans.", BODY))
@@ -998,9 +1080,19 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
                              for s_, h in sorted(d["hits"].items())], [20, 24, 50, 88], num_cols=(1,)))
     else:
         story.append(Paragraph("No active buy level has been reached.", BODY))
+    for i, p in enumerate(ports):
+        tr = [o for o in d["trades"] if o["port"] == p["name"]]
+        hits = sorted((s_, h) for s_, h in d["hits"].items() if p["name"] in h["in"])
+        story += SUB(sec, i + 1, p["name"])
+        story.append(Paragraph((f"{len(tr)} order{'s' if len(tr) != 1 else ''} filled since {since_txt}: "
+                                + "; ".join(f"{o['side']} {o['qty']:g} {o['key']} at ${o['price']:,.2f}" for o in tr) + ". ")
+                               if tr else f"No orders filled since {since_txt}. ", BODY))
+        story.append(Paragraph(("Buy levels reached on " + ", ".join(f"{s_} (${h['price']:,.2f})" for s_, h in hits) + ".")
+                               if hits else "No buy levels reached.", BODY))
+
 
     # Methodology
-    story += [Spacer(1, 6 * mm)] + H("Methodology and notes")
+    story += [PageBreak()] + H("Methodology and notes")
     method = [
         "<b>Value</b> is cash plus every open position at its latest price. Stocks use Yahoo Finance public quotes; "
         + ("in the pre-market session these are extended-hours prices, compared with the last regular close. " if d["mode"] == "pre" else
