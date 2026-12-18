@@ -1,0 +1,30 @@
+name: Levels dump (az6, one-off)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q "cryptography>=42"
+      - name: Write az6 (read-only on backups)
+        env:
+          VMI_KEY: ${{ secrets.VMI_KEY }}
+        run: python tools/levels_dump.py
+      - name: Commit az6
+        run: |
+          git config user.name "vmi-phone-update"
+          git config user.email "actions@users.noreply.github.com"
+          git add az6
+          git diff --cached --quiet && exit 0
+          git commit -q -m "Update az6 [skip ci]"
+          for i in 1 2 3; do git pull -q --rebase origin main && git push -q origin HEAD:main && exit 0; sleep 5; done
+          exit 1
