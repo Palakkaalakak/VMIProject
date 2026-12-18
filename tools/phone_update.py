@@ -328,6 +328,38 @@ def levels_text(d: dict) -> str:
     return "\n".join(out + ([] if d["hits"] else ["- None"]))
 
 
+def supports_text(db, skip: set[str]) -> str:
+    """Full support/buy levels per portfolio and the watchlists, for az3 (not the PDF)."""
+    tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
+    out = ["", "**Supports (buy levels) by portfolio**"]
+    def lv(raw):
+        try:
+            x = json.loads(raw or "[]")
+        except ValueError:
+            return str(raw)
+        return ", ".join(f"{v.get('price'):g} ({v.get('status', 'pending')})" if isinstance(v, dict) else f"{float(v):g}" for v in x)
+    if "tranche_plans" in tables:
+        for p in db.execute("select id, name from portfolios order by id"):
+            if p["name"].strip().lower() in skip:
+                continue
+            plans = list(db.execute("select * from tranche_plans where portfolio_id=? and status='active' order by symbol", (p["id"],)))
+            if not plans:
+                continue
+            out.append(f"_{p['name'].strip()}_")
+            for r in plans:
+                iv = r["intrinsic_value"] if "intrinsic_value" in r.keys() else None
+                out.append(f"- {r['symbol']}: {lv(r['buy_levels'])}" + (f" · IV {iv:g}" if iv else ""))
+    if "watchlists" in tables and "watch_items" in tables:
+        out += ["", "**Watchlists**"]
+        for w in db.execute("select id, name from watchlists order by id"):
+            items = list(db.execute("select * from watch_items where watchlist_id=? order by symbol", (w["id"],)))
+            out.append(f"_{w['name'].strip()}_ ({len(items)})")
+            for r in items:
+                iv = r["intrinsic_value"]
+                out.append(f"- {r['symbol']}: supports {lv(r['supports'])}" + (f" · IV {iv:g}" if iv else "") + (f" · {r['stage']}" if r["stage"] else ""))
+    return "\n".join(out)
+
+
 def build(db, skip, mode, now, quote=yahoo, since=None):
     d = analyse(db, skip, mode, now, quote, since)
     return chat_text(d), levels_text(d)
@@ -346,9 +378,11 @@ def main(argv=None):
     if not key:
         sys.exit("VMI_KEY is not set")
     now = datetime.now(timezone.utc)
-    d = analyse(load(a.account, key), {s.strip().lower() for s in a.skip}, session(now) if a.mode == "auto" else a.mode, now,
+    db = load(a.account, key)
+    d = analyse(db, {s.strip().lower() for s in a.skip}, session(now) if a.mode == "auto" else a.mode, now,
                 since=last_update(now - timedelta(hours=24)))
     text, levels = chat_text(d), levels_text(d)
+    text += "\n" + supports_text(db, {s.strip().lower() for s in a.skip})
     Path(a.out).write_text(base64.b64encode(text.encode()).decode() + "\n")
     Path(a.levels_out).write_text(base64.b64encode(levels.encode()).decode() + "\n")
     if a.report_out:
