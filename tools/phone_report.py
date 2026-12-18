@@ -16,7 +16,13 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import (Image, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
                                 CondPageBreak)
+from reportlab.platypus import Paragraph as _RLParagraph
 import math
+import re as _re
+
+
+def Paragraph(text, *a, **k):  # escape a bare & (e.g. S&P) so reportlab does not read it as an entity
+    return _RLParagraph(_re.sub(r"&(?!#?\w+;)", "&amp;", text), *a, **k)
 
 from phone_update import BKK, money, pct, signed
 
@@ -582,6 +588,12 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     t, ports = d["total"], d["ports"]
     comb = combined(d)
     stats = {p["name"]: risk_stats(p) for p in ports}
+    for p in ports:  # short app history: use the one-year look-back of today's holdings for volatility and drawdown
+        st, e = stats[p["name"]], (ex["port"].get(p["name"]) if ex else None)
+        lk = (e or {}).get("look") and e["look"]["stats"].get("port")
+        st["risk_src"] = "app"
+        if lk and (st["vol"] is None or st["obs"] < 60):
+            st.update(vol=lk["vol"], mdd=lk["mdd"], risk_src="1y")
     grades = {p["name"]: grade(p, stats[p["name"]], ex) for p in ports}
     titles = ["Executive summary"] + (["Market conditions"] if ex and ex["macro"] else []) + \
              ["Performance overview"] + (["Benchmark comparison"] if ex else []) + ["Today's attribution", "Risk and exposure"] + \
@@ -734,15 +746,21 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
                       f"{st['eff_n']:.1f}" if st["eff_n"] else "n/a", f"{st['cash_pct']:.1f}%",
                       f"{beta:.2f}" if beta is not None else "n/a",
                       f"{st['vol']:.1f}%" if st["vol"] is not None else "n/a", f"{st['mdd']:.1f}%" if st["mdd"] is not None else "n/a"])
-    story += [_table(rdata, [30, 18, 17, 18, 16, 17, 16, 18, 20], num_cols=range(1, 9)), Spacer(1, 3 * mm)]
+    story += [_table(rdata, [30, 18, 17, 18, 16, 17, 16, 18, 20], num_cols=range(1, 9))]
+    if any(stats[p["name"]].get("risk_src") == "1y" for p in ports):
+        story.append(Paragraph("Volatility and max drawdown use today's holdings over the past year, because the app's own "
+                               "history is still short.", SMALL))
+    story.append(Spacer(1, 3 * mm))
     for p in ports:
         st = stats[p["name"]]
         txt = (f"<b>{p['name']}</b> is {_hhi_word(st['eff_n'])}: its {st['n']} positions behave like about "
                f"{st['eff_n']:.0f} equal-sized holdings, and the five largest make up {st['top5']:.0f}% of value. " if st["eff_n"] else
                f"<b>{p['name']}</b> holds no positions. ")
-        txt += f"Volatility is {_vol_word(st['vol'])}. "
+        basis = " based on today's holdings over the past year" if st.get("risk_src") == "1y" else ""
+        txt += f"Volatility is {_vol_word(st['vol'])}{basis}. "
         if st["mdd"] is not None:
-            txt += f"The deepest fall from a recorded high is {abs(st['mdd']):.1f}%. "
+            txt += (f"Over that year the deepest fall from a high would have been {abs(st['mdd']):.1f}%. " if basis else
+                    f"The deepest fall from a recorded high is {abs(st['mdd']):.1f}%. ")
         story += [Paragraph(txt + _concentration(p), BODY), Spacer(1, 1.5 * mm)]
     if ex:
         story += H("Stress test", 2)
@@ -762,7 +780,7 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
                       Paragraph("Pairs near 1 move together and add little diversification; pairs near 0 or below offset each other.", SMALL)]
     overlap = [a for a in comb if len(a["ports"]) >= 2]
     if overlap:
-        story += H("Shared holdings", 2)
+        story += [CondPageBreak(45 * mm)] + H("Shared holdings", 2)
         story += [_table([["Stock", "Portfolios", "Combined value", "Share of total"]] +
                          [[a["sym"], ", ".join(a["ports"]), money(a["mv"]), f"{a['weight']:.1f}%"] for a in overlap[:15]],
                          [20, 100, 30, 30], num_cols=(2, 3))]
