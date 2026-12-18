@@ -196,7 +196,8 @@ def history_chart(ports, colors_=None):
         ax.plot(xs, ys, lw=1.6, color=c)
         ax.fill_between(xs, ys, min(ys), color=c, alpha=0.08)
         ax.set_title(f"{name}: value over time" if n > 1 else "Value over time", fontsize=8.5, loc="left", color=c)
-        ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"${v/1000:,.0f}k"))
+        nd = 0 if max(ys) - min(ys) >= 20000 else 1 if max(ys) - min(ys) >= 2000 else 2
+        ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _, nd=nd: f"${v/1000:,.{nd}f}k"))
         ax.xaxis.set_major_formatter(matplotlib.dates.DateFormatter("%d %b"))
         ax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(5))
         _style(ax)
@@ -783,7 +784,10 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
             if s_:
                 from report_extras import _ret, _ytd
                 pdata.append([f"{name} (benchmark)", _color_pct(_ret(s_, 30)), _color_pct(_ret(s_, 91)), _color_pct(_ytd(s_)), _color_pct(_ret(s_, 365))])
-        story += [_table(pdata, [44, 26, 26, 26, 26], num_cols=range(1, 5)),
+        pt = _table(pdata, [44, 26, 26, 26, 26], num_cols=range(1, 5))
+        pt.setStyle(TableStyle([("TEXTCOLOR", (0, i + 1), (0, i + 1), colors.HexColor(pcolor(i))) for i in range(len(ports))]
+                               + [("FONT", (0, 1), (0, len(ports)), "Helvetica-Bold", 7.5)]))
+        story += [pt,
                   Paragraph("Weighted price returns of the stocks each portfolio holds today, so they show how the current line-up has behaved, "
                             "not the portfolio's own history.", SMALL)]
     hc = history_chart(ports)
