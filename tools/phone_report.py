@@ -10,6 +10,8 @@ from datetime import datetime
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.dates  # noqa: F401
+import matplotlib.ticker  # noqa: F401
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -171,21 +173,110 @@ def _style(ax):
     ax.grid(axis="y", alpha=0.25)
 
 
-def history_chart(ports):
-    series = [(p["name"], p["history"] + [(None, p["eq"])]) for p in ports if len(p["history"]) >= 2]
+PCOLS = ["#0b5394", "#c27c0e", "#2e7d32", "#8e24aa", "#00838f", "#ad1457", "#5d4037", "#455a64"]
+
+
+def pcolor(i):
+    return PCOLS[i % len(PCOLS)]
+
+
+def history_chart(ports, colors_=None):
+    """One panel per portfolio, each on its own scale and colour, so portfolios of different sizes stay readable."""
+    colors_ = colors_ or [pcolor(i) for i in range(len(ports))]
+    series = [(p["name"], p["history"] + [(None, p["eq"])], c) for p, c in zip(ports, colors_) if len(p["history"]) >= 2]
     if not series:
         return None
-    fig, ax = plt.subplots(figsize=(8, 3))
-    for name, h in series:
-        xs = [datetime.fromisoformat(dd) for dd, _ in h[:-1]]
-        xs.append(datetime.now())
-        ax.plot(xs, [v for _, v in h], lw=1.4, label=name)
-    ax.set_title("Value over time", fontsize=9, loc="left")
-    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"${v/1000:,.0f}k"))
-    ax.legend(fontsize=7, frameon=False)
-    _style(ax)
-    fig.autofmt_xdate()
-    return _png(fig)
+    n = len(series)
+    cols = 1 if n == 1 else 2
+    rows = (n + cols - 1) // cols
+    fig, axes = plt.subplots(rows, cols, figsize=(8, 2.3 * rows if n > 1 else 3), squeeze=False)
+    for ax, (name, h, c) in zip(axes.flat, series):
+        xs = [datetime.fromisoformat(dd) for dd, _ in h[:-1]] + [datetime.now()]
+        ys = [v for _, v in h]
+        ax.plot(xs, ys, lw=1.6, color=c)
+        ax.fill_between(xs, ys, min(ys), color=c, alpha=0.08)
+        ax.set_title(f"{name}: value over time" if n > 1 else "Value over time", fontsize=8.5, loc="left", color=c)
+        ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"${v/1000:,.0f}k"))
+        ax.xaxis.set_major_formatter(matplotlib.dates.DateFormatter("%d %b"))
+        ax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(5))
+        _style(ax)
+    for ax in list(axes.flat)[n:]:
+        ax.axis("off")
+    fig.tight_layout()
+    return _png(fig, 170, 60 * rows if n > 1 else 70)
+
+
+def overview_chart(ports, ex):
+    """Side-by-side bars per portfolio: today, since start against SPY and QQQ over the same period, and CAGR."""
+    names = [p["name"] for p in ports]
+    cols = [pcolor(i) for i in range(len(ports))]
+    fig, (a1, a2, a3) = plt.subplots(1, 3, figsize=(8.4, 2.8), gridspec_kw={"width_ratios": [1, 1.6, 1]})
+    x = list(range(len(ports)))
+    a1.bar(x, [p["day_pct"] or 0 for p in ports], color=cols)
+    a1.set_title("Today (%)", fontsize=8.5, loc="left")
+    w = 0.26
+    a2.bar([i - w for i in x], [p["total_pct"] or 0 for p in ports], w, color=cols, label="Portfolio")
+    if ex:
+        for k, (b, shade) in enumerate((("SPY", "#9aa4ad"), ("QQQ", "#c9d1d9"))):
+            vals = [(ex["port"][p["name"]]["bench"].get(b) or {}).get("total") or 0 for p in ports]
+            a2.bar([i + k * w for i in x], vals, w, color=shade, label=f"{b}, same period")
+        a2.legend(fontsize=6, frameon=False)
+    a2.set_title("Since start vs SPY and QQQ (%)", fontsize=8.5, loc="left")
+    a3.bar(x, [p.get("cagr") or 0 for p in ports], color=cols)
+    a3.set_title("CAGR (% a year)", fontsize=8.5, loc="left")
+    for ax in (a1, a2, a3):
+        ax.set_xticks(x)
+        ax.set_xticklabels(names, fontsize=6.5, rotation=20, ha="right")
+        ax.axhline(0, color="#57606a", lw=0.6)
+        _style(ax)
+    fig.tight_layout()
+    return _png(fig, 180, 62)
+
+
+def short_line(p, st, ex):
+    """One plain line about one portfolio, built from fixed rules."""
+    s = []
+    dp = p["day_pct"] or 0
+    s.append("Flat today" if abs(dp) < 0.1 else f"{'Up' if dp > 0 else 'Down'} {abs(dp):.1f}% today ({signed(p['dday'])})")
+    if p["total_pct"] is not None:
+        since = f"{pct(p['total_pct'])} since {p['start']:%b %Y}" if p.get("start") else f"{pct(p['total_pct'])} since start"
+        if p.get("cagr") is not None:
+            since += f" ({pct(p['cagr'])} a year)"
+        b = (ex["port"][p["name"]]["bench"].get("SPY") if ex else None)
+        if b:
+            gap = p["total_pct"] - b["total"]
+            since += f", {abs(gap):.1f} points {'ahead of' if gap >= 0 else 'behind'} the S&P 500"
+        s.append(since)
+    top = max(p["rows"], key=lambda r: r["mv"], default=None)
+    if top and p["eq"]:
+        s.append(f"Largest holding {top['sym']} at {top['mv'] / p['eq'] * 100:.0f}%, cash {st['cash_pct']:.0f}%")
+    return ". ".join(s) + "."
+
+
+def portfolio_card(p, st, g, ex, color):
+    b = ex["port"][p["name"]]["bench"] if ex else {}
+    vs = lambda k: (pct(p["total_pct"] - b[k]["total"]) if b.get(k) and p["total_pct"] is not None else "n/a")
+    since = pct(p["total_pct"]) + (f" ({pct(p['cagr'])})" if p.get("cagr") is not None else "")
+    head = Paragraph(f'<font size="11.5" color="{color}"><b>{p["name"]}</b></font>'
+                     f'<font size="8" color="{GREY}">&nbsp;&nbsp;Grade {g[0]} ({g[1]})'
+                     + (f' · since {p["start"]:%b %Y}' if p.get("start") else "") + "</font>", BODY)
+    lab = lambda k, v, c=None: Paragraph(f'<font size="6.5" color="{GREY}">{k.upper()}</font><br/>'
+                                         f'<font size="10" color="{c or "#24292f"}"><b>{v}</b></font>', BODY)
+    col = lambda v: GREEN if (v or 0) >= 0 else RED
+    kp = [lab("Value", money(p["eq"])), lab("Today", pct(p["day_pct"]), col(p["day_pct"])),
+          lab("Since start (CAGR)", since, col(p["total_pct"])),
+          lab("vs SPY", vs("SPY"), col(p["total_pct"] - b["SPY"]["total"]) if b.get("SPY") and p["total_pct"] is not None else None),
+          lab("vs QQQ", vs("QQQ"), col(p["total_pct"] - b["QQQ"]["total"]) if b.get("QQQ") and p["total_pct"] is not None else None)]
+    line = Paragraph(f'<font size="8.5">{short_line(p, st, ex)}</font>', BODY)
+    t = Table([[head, "", "", "", ""], kp, [line, "", "", "", ""]], colWidths=[34 * mm, 28 * mm, 44 * mm, 36 * mm, 36 * mm])
+    t.setStyle(TableStyle([("SPAN", (0, 0), (-1, 0)), ("SPAN", (0, 2), (-1, 2)),
+                           ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#d0d7de")),
+                           ("LINEBEFORE", (0, 0), (0, -1), 4, colors.HexColor(color)),
+                           ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#f6f8fa")),
+                           ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                           ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                           ("LEFTPADDING", (0, 0), (-1, -1), 7)]))
+    return KeepTogether([t, Spacer(1, 2.5 * mm)])
 
 
 def allocation_chart(p):
@@ -619,14 +710,17 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     story += [mt, Spacer(1, 10 * mm), Paragraph("<b>Contents</b>", BODY)] + [Paragraph(f"{num[x]}. {x}", BODY) for x in titles]
     story += [PageBreak()]
 
-    # Executive summary
+    # Executive summary: each portfolio on its own first; the combined figure comes after, labelled as secondary
     story += H("Executive summary")
-    story += [_kpis([("Net value", money(t["eq"])), ("Today", pct(t["day_pct"])), ("Today $", signed(t["dday"])),
-                     ("Since start", pct(t["total_pct"])), ("CAGR", pct(t.get("cagr")))]), Spacer(1, 4 * mm),
-              Paragraph(executive_summary(d, comb), BODY), Spacer(1, 2 * mm), Paragraph(overview_comment(d), BODY)]
-    if ex and ex.get("spy"):
-        story += [Spacer(1, 2 * mm), Paragraph(f"Market backdrop: {market_comment(ex)}", BODY)]
-    story += [Spacer(1, 3 * mm)] + H("Report card", 2)
+    story += [Paragraph("Each portfolio is shown on its own below. A combined figure for all portfolios follows, for reference only.", SMALL),
+              Spacer(1, 2 * mm)]
+    for i, p in enumerate(ports):
+        story.append(portfolio_card(p, stats[p["name"]], grades[p["name"]], ex, pcolor(i)))
+    try:
+        story += [overview_chart(ports, ex), Spacer(1, 2 * mm)]
+    except Exception as exc:  # a chart must never stop the report
+        print("overview chart skipped:", exc)
+    story += [CondPageBreak(60 * mm)] + H("Report card", 2)
     gdata = [["Portfolio", "Grade", "Score", "Since start", "vs SPY", "Max drawdown", "Effective N"]]
     for p in ports:
         st, (g, sc) = stats[p["name"]], grades[p["name"]]
@@ -634,9 +728,17 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
         gdata.append([p["name"], g, str(sc), _color_pct(p["total_pct"]),
                       _color_pct(p["total_pct"] - b["total"]) if b and p["total_pct"] is not None else "n/a",
                       f"{st['mdd']:.1f}%" if st["mdd"] is not None else "n/a", f"{st['eff_n']:.1f}" if st["eff_n"] else "n/a"])
-    story += [_table(gdata, [34, 16, 16, 26, 24, 28, 24], num_cols=range(1, 7)),
-              Paragraph("Grades combine return against the S&P 500, drawdown, diversification, the share of winning positions and the cash level. "
-                        "See the methodology section.", SMALL)]
+    gt = _table(gdata, [34, 16, 16, 26, 24, 28, 24], num_cols=range(1, 7))
+    gt.setStyle(TableStyle([("TEXTCOLOR", (0, i + 1), (0, i + 1), colors.HexColor(pcolor(i))) for i in range(len(ports))]
+                           + [("FONT", (0, 1), (0, -1), "Helvetica-Bold", 7.5)]))
+    story += [gt, Paragraph("Grades combine return against the S&P 500, drawdown, diversification, the share of winning positions and the cash level. "
+                            "See the methodology section.", SMALL)]
+    story += [CondPageBreak(50 * mm)] + H("All portfolios combined (for reference)", 2)
+    story += [_kpis([("Combined value", money(t["eq"])), ("Today", pct(t["day_pct"])), ("Today $", signed(t["dday"])),
+                     ("Since start", pct(t["total_pct"])), ("CAGR", pct(t.get("cagr")))]), Spacer(1, 3 * mm),
+              Paragraph(executive_summary(d, comb), BODY), Spacer(1, 2 * mm), Paragraph(overview_comment(d), BODY)]
+    if ex and ex.get("spy"):
+        story += [Spacer(1, 2 * mm), Paragraph(f"Market backdrop: {market_comment(ex)}", BODY)]
 
     # Market conditions
     if "Market conditions" in num:
@@ -660,13 +762,16 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     # Performance overview
     story += [PageBreak()] + H("Performance overview")
     summary = [["Portfolio", "Value", "Cash", "Today", "Today $", "Since start", "CAGR", "Since"]]
-    for p in ports + [dict(t, name="Total", cash=sum(x["cash"] for x in ports), start=None)]:
+    for p in ports + [dict(t, name="All combined", cash=sum(x["cash"] for x in ports), start=None)]:
         summary.append([p["name"], money(p["eq"]), money(p["cash"]), _color_pct(p["day_pct"]), signed(p["dday"]),
                         _color_pct(p["total_pct"]), _color_pct(p.get("cagr")), f"{p['start']:%b %Y}" if p.get("start") else ""])
     tbl = _table(summary, [32, 25, 20, 17, 21, 21, 17, 18], num_cols=range(1, 8))
     tbl.setStyle(TableStyle([("FONT", (0, -1), (-1, -1), "Helvetica-Bold", 7.5),
-                             ("LINEABOVE", (0, -1), (-1, -1), 0.5, colors.HexColor("#d0d7de"))]))
-    story += [tbl]
+                             ("LINEABOVE", (0, -1), (-1, -1), 1.2, colors.HexColor("#57606a")),
+                             ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#f6f8fa"))]
+                            + [("TEXTCOLOR", (0, i + 1), (0, i + 1), colors.HexColor(pcolor(i))) for i in range(len(ports))]
+                            + [("FONT", (0, 1), (0, -2), "Helvetica-Bold", 7.5)]))
+    story += [tbl, Paragraph("The last row adds all portfolios together, for reference.", SMALL)]
     if ex:
         story += [Spacer(1, 3 * mm)] + H("Returns of current holdings by period", 2)
         pdata = [["Portfolio", "1 month", "3 months", "Year to date", "1 year"]]
@@ -846,7 +951,7 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
         if e and e["look"]:
             story.append(lookback_chart(e["look"], "Today's holdings vs SPY and QQQ, past year (indexed to 100)"))
         else:
-            hist = history_chart([p])
+            hist = history_chart([p], [pcolor(ports.index(p))])
             if hist:
                 story.append(hist)
         a, b = allocation_chart(p), pnl_chart(p)
