@@ -707,10 +707,14 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
         """Numbered subheading: x.0 All portfolios, then x.1, x.2 ... one per portfolio in its own colour."""
         label = name or "All portfolios"
         c = pcol.get(name, NAVY)
-        st = ParagraphStyle("sub", parent=S["Heading3"], fontSize=12, spaceBefore=7, spaceAfter=2, textColor=colors.HexColor(c))
+        st = ParagraphStyle("sub", parent=S["Heading3"], fontSize=12, spaceBefore=7, spaceAfter=2, textColor=colors.HexColor(c),
+                            keepWithNext=1)
         bar = Table([[""]], colWidths=[182 * mm], rowHeights=[0.8])
         bar.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(c))]))
-        return [CondPageBreak(35 * mm), Paragraph(f"{num[sec]}.{i} {label}", st), bar, Spacer(1, 2 * mm)]
+        bar.keepWithNext = True
+        gap = Spacer(1, 2 * mm)
+        gap.keepWithNext = True
+        return [CondPageBreak(50 * mm), Paragraph(f"{num[sec]}.{i} {label}", st), bar, gap]
 
     def color_names(tbl, first_row=1):
         tbl.setStyle(TableStyle([("TEXTCOLOR", (0, first_row + i), (0, first_row + i), colors.HexColor(pcol[p["name"]]))

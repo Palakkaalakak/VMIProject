@@ -77,7 +77,7 @@ def money(x: float) -> str:
 
 
 def pct(x) -> str:
-    return "n/a" if x is None else f"{x:+.1f}%"
+    return "n/a" if x is None else f"{(0.0 if abs(x) < 0.05 else x):+.1f}%"
 
 
 def signed(x: float) -> str:
