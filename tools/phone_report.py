@@ -138,7 +138,9 @@ def portfolio_comment(x):
 
 
 def overview_comment(d):
-    t, ports = d["total"], d["ports"]
+    # A combined CAGR mixes portfolios that started years apart, so the total shows the dollar gain instead
+    t = d["total"] = dict(d["total"], cagr=None)
+    ports = d["ports"]
     s = [f"Across {len(ports)} portfolios the combined value is {money(t['eq'])}, with {_tone(t['day_pct'])} "
          f"({signed(t['dday'])}). " + _total_line(t, "The total")]
     if len(ports) > 1 and all(p["day_pct"] is not None for p in ports):
@@ -264,7 +266,7 @@ def portfolio_card(p, st, g, ex, color):
     lab = lambda k, v, c=None: Paragraph(f'<font size="6.5" color="{GREY}">{k.upper()}</font><br/>'
                                          f'<font size="10" color="{c or "#24292f"}"><b>{v}</b></font>', BODY)
     col = lambda v: GREEN if (v or 0) >= 0 else RED
-    kp = [lab("Value", money(p["eq"])), lab("Today", pct(p["day_pct"]), col(p["day_pct"])),
+    kp = [lab("Value", money(p["eq"])), lab("Today", day_txt(p["day_pct"], p["dday"]), col(p["day_pct"])),
           lab("Since start (CAGR)", since, col(p["total_pct"])),
           lab("vs SPY", vs("SPY"), col(p["total_pct"] - b["SPY"]["total"]) if b.get("SPY") and p["total_pct"] is not None else None),
           lab("vs QQQ", vs("QQQ"), col(p["total_pct"] - b["QQQ"]["total"]) if b.get("QQQ") and p["total_pct"] is not None else None)]
@@ -641,6 +643,31 @@ def tech_rows(ex, comb):
     return rows
 
 
+
+def day_txt(pc, dollars):
+    """Today's change that never reads as a bare +0.0%: small moves get two decimals and the dollar amount."""
+    if pc is None:
+        return "n/a"
+    p_ = f"{pc:+.2f}%" if abs(pc) < 0.1 else pct(pc)
+    return f"{signed(dollars)} ({p_})"
+
+
+def total_kpis(t, n):
+    gain = t["eq"] - t["paid"] if t.get("paid") else None
+    return [(f"All {n} portfolios combined", money(t["eq"])), ("Today", day_txt(t["day_pct"], t["dday"])),
+            ("Gain since start", f"{signed(gain)} ({pct(t['total_pct'])})" if gain is not None else pct(t["total_pct"])),
+            ("Money put in", money(t["paid"]) if t.get("paid") else "n/a")]
+
+
+def cagr_note(ports):
+    starts = {}
+    for p in ports:
+        if p.get("start"):
+            starts.setdefault(f"{p['start']:%B %Y}", []).append(p["name"])
+    when = "; ".join(f"{' and '.join(v)} in {k}" for k, v in starts.items())
+    return (f"The combined line adds the {len(ports)} portfolios together. They started at different times ({when}), "
+            "so CAGR is shown for each portfolio, not for the total.")
+
 def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     if extras is None:
         try:
@@ -729,10 +756,10 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     story = [Spacer(1, 30 * mm), Paragraph("Portfolio Performance Report", cover_title), Spacer(1, 3 * mm),
              Paragraph(f'<font size="12">{when:%A %-d %B %Y} · {when:%-I:%M %p} Bangkok time · {d["label"].capitalize()}</font>', BODY),
              Spacer(1, 8 * mm),
-             _kpis([("All portfolios", money(t["eq"])), ("Today", pct(t["day_pct"])), ("Since start", pct(t["total_pct"])),
-                    ("CAGR", pct(t.get("cagr")))]), Spacer(1, 2 * mm)]
+             _kpis(total_kpis(t, len(ports))), Spacer(1, 1 * mm), Paragraph(cagr_note(ports), SMALL), Spacer(1, 2 * mm)]
     story.append(Table([[Paragraph(f'<font size="7.5" color="{pcol[p["name"]]}"><b>{p["name"]}</b></font><br/>'
-                                   f'<font size="9"><b>{money(p["eq"])}</b> · {pct(p["total_pct"])}</font>', BODY) for p in ports]],
+                                   f'<font size="9"><b>{money(p["eq"])}</b> · {pct(p["total_pct"])}'
+                                   + (f' ({pct(p["cagr"])} CAGR)' if p.get("cagr") is not None else "") + '</font>', BODY) for p in ports]],
                        colWidths=[182 / max(len(ports), 1) * mm] * len(ports)))
     meta = [["Report reference", ref], ["Portfolios covered", ", ".join(p["name"] for p in ports)],
             ["Reporting session", d["label"].capitalize()], ["Benchmarks", "SPY (S&P 500), QQQ (Nasdaq 100)"],
@@ -754,8 +781,7 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
     # 1. Summary
     sec = "Summary"
     story += H(sec) + SUB(sec, 0)
-    story += [_kpis([("Value", money(t["eq"])), ("Today", pct(t["day_pct"])), ("Today $", signed(t["dday"])),
-                     ("Since start", pct(t["total_pct"])), ("CAGR", pct(t.get("cagr")))]), Spacer(1, 3 * mm),
+    story += [_kpis(total_kpis(t, len(ports))), Paragraph(cagr_note(ports), SMALL), Spacer(1, 3 * mm),
               Paragraph(executive_summary(d, comb), BODY), Spacer(1, 2 * mm), Paragraph(overview_comment(d), BODY)]
     if ex and ex.get("spy"):
         story += [Spacer(1, 2 * mm), Paragraph(f"Market backdrop: {market_comment(ex)}", BODY)]
