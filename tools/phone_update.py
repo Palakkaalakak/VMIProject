@@ -1,4 +1,5 @@
-"""Phone update on one account's portfolios, written to az3 (base64 of plain text, not encryption).
+"""Phone update on one account's portfolios, written to az3 (base64 of plain text, not encryption);
+buy levels hit go to az4, encoded the same way.
 
 Runs in GitHub Actions (.github/workflows/phone-update.yml). Read-only: decrypts the account's backup with the
 VMI_KEY secret exactly as the app does, prices stocks with Yahoo's free chart endpoint, and writes only az3.
@@ -202,16 +203,15 @@ def build(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, quot
         out.append("- Up: " + (", ".join(up) or "none"))
         out.append("- Down: " + (", ".join(down) or "none"))
         out.append("")
-    out.append("**Buy levels hit**")
-    if hits:
-        for sym in sorted(hits):
-            h = hits[sym]
-            lv = ", ".join(f"{l:g}" for l in sorted(h["levels"], reverse=True))
-            out.append(f"- {sym} ${h['price']:,.2f} ≤ {lv} ({', '.join(h['in'])})")
-    else:
-        out.append("- None")
-    out += ["", f"**Trades since last update** ({since.astimezone(BKK):%a %-d %b %-I:%M %p})"]
-    out += trades or ["- None"]
+    levels_out = [f"**VMI buy levels hit · {now.astimezone(BKK):%a %-d %b, %-I:%M %p} Bangkok · {label}**"]
+    for sym in sorted(hits):
+        h = hits[sym]
+        lv = ", ".join(f"{l:g}" for l in sorted(h["levels"], reverse=True))
+        levels_out.append(f"- {sym} ${h['price']:,.2f} ≤ {lv} ({', '.join(h['in'])})")
+    if not hits:
+        levels_out.append("- None")
+    while out and out[-1] == "":
+        out.pop()
     notes = []
     if any(not r["stk"] for x in ports for r in x["rows"]):
         notes.append("options at the last app price or at cost, as labelled")
@@ -221,7 +221,10 @@ def build(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, quot
         notes.append("stocks at the latest extended-hours price vs last close")
     if notes:
         out += ["", "_Notes: " + "; ".join(notes) + "._"]
-    return "\n".join(out) if ports else out[0] + "\nNo portfolios to report."
+    if trades:  # orders that went through, last, only when there are any
+        out += ["", f"**Orders filled since last update** ({since.astimezone(BKK):%a %-d %b %-I:%M %p})"] + trades
+    text = "\n".join(out) if ports else out[0] + "\nNo portfolios to report."
+    return text, "\n".join(levels_out)
 
 
 def main(argv=None):
@@ -230,14 +233,16 @@ def main(argv=None):
     ap.add_argument("--skip", action="append", default=[])
     ap.add_argument("--mode", choices=["auto", "live", "pre", "close"], default="auto")
     ap.add_argument("--out", default=str(ROOT / "az3"))
+    ap.add_argument("--levels-out", default=str(ROOT / "az4"), help="buy levels hit, same encoding")
     a = ap.parse_args(argv)
     key = os.environ.get("VMI_KEY", "")
     if not key:
         sys.exit("VMI_KEY is not set")
     now = datetime.now(timezone.utc)
-    text = build(load(a.account, key), {s.strip().lower() for s in a.skip}, session(now) if a.mode == "auto" else a.mode, now,
+    text, levels = build(load(a.account, key), {s.strip().lower() for s in a.skip}, session(now) if a.mode == "auto" else a.mode, now,
                  since=last_update(now - timedelta(hours=24)))
     Path(a.out).write_text(base64.b64encode(text.encode()).decode() + "\n")
+    Path(a.levels_out).write_text(base64.b64encode(levels.encode()).decode() + "\n")
     print(f"Wrote az3: {len(text.splitlines())} lines")
 
 
