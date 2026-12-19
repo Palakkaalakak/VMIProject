@@ -122,6 +122,8 @@ In **Portfolios → Positions**, choose **Rebalance** next to a stock and enter 
 
 New manual and automated stock buys for the trimmed ticker are blocked for 30 calendar days by default. Change this per portfolio under **Plans & sizing → Sizing and automation defaults**, or set it to `0` to disable it. **Update since last run** skips price checks when there is no free cash and keeps its checkpoint so you can retry later.
 
+Admins can choose **Undo trim** or **Undo order** in **Portfolios → Trades** or in the **Ledger**. Enter a reason to remove the mistaken paper fill and replay cash, positions and history without placing a new order. Undoing a trim removes the no-buy period from that trim, and any linked plan level returns to pending. The original fill and reason remain in the audit trail. Undo is blocked if later trades would become invalid, an option would lose collateral, or the same option contract has a later trade. Automatic expiry and assignment entries are not undoable orders.
+
 ## Options scanner
 
 In **Options → Options opportunities · paper portfolio**, pick a portfolio and one watchlist or **All watchlists**.

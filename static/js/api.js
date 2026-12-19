@@ -130,6 +130,7 @@ export const api = {
   heatmap: (metric) => request("GET", `/api/heatmap${qs({ metric })}`),
   premarket: (id) => request("GET", `/api/portfolios/${id}/premarket`),
   trades: (id) => request("GET", `/api/portfolios/${id}/trades`),
+  undoOrder: (id, tid, body) => request("POST", `/api/portfolios/${id}/trades/${tid}/undo`, body),
   stockOrder: (id, body) => request("POST", `/api/portfolios/${id}/orders/stock`, body),
   optionOrder: (id, body) => request("POST", `/api/portfolios/${id}/orders/option`, body),
   // watchlists

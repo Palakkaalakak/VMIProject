@@ -13,10 +13,12 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from json import dumps
 from math import inf, isfinite
 from typing import Any, Iterable
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 from vmi import store
 
@@ -456,6 +458,80 @@ def delete_trade(trade_id: int, reason: str, allow_negative_cash: bool = False) 
         s.commit()
         pid = p.id
     return {"trade_id": trade_id, "state": rebuild(pid, f"after delete #{trade_id}: {reason}")}
+
+
+def undo_token(row: dict) -> str:
+    """Identify the exact fill shown for confirmation, even when SQLite reuses a trade ID."""
+    fields = {c.name: row[c.name] for c in store.Trade.__table__.columns}
+    fields["ts"] = _ts(fields["ts"])
+    for key in ("qty", "price", "mid", "fees", "slippage"):
+        fields[key] = float(fields[key])
+    return sha256(dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def _option_shortfalls(state: Replay, symbol: str) -> tuple[float, float]:
+    puts = calls = 0.0
+    for pos in state.positions.values():
+        if pos.sec_type == "OPT" and pos.qty < 0:
+            if pos.right == "P" and pos.strike:
+                puts -= pos.qty * pos.multiplier * pos.strike
+            elif pos.right == "C" and pos.symbol == symbol:
+                calls -= pos.qty * pos.multiplier
+    stock = state.positions.get(symbol)
+    return (max(0.0, puts - state.cash) if puts else 0.0,
+            max(0.0, calls - (stock.qty if stock else 0.0)) if calls else 0.0)
+
+
+def _replay_undo(p: store.Portfolio, rows: list[dict], trade: store.Trade, allow_negative_cash: bool) -> dict:
+    original = Replay(p.starting_cash)
+    corrected = Replay(p.starting_cash, allow_negative_cash)
+    check_collateral = any(row.get("sec_type") == "OPT" for row in rows)
+    removed = False
+    for row in _order(rows):
+        is_target = "deposit" not in row and row["id"] == trade.id
+        if check_collateral:
+            original.apply(row)
+        if is_target:
+            removed = True
+        else:
+            if removed and trade.sec_type == "OPT" and row.get("key") == trade.key:
+                raise LedgerError(f"Cannot undo this option order while later trade #{row['id']} exists for the same contract.")
+            corrected.apply(row)
+        if removed and check_collateral:
+            old_cash, old_shares = _option_shortfalls(original, trade.symbol)
+            cash, shares = _option_shortfalls(corrected, trade.symbol)
+            if cash > old_cash + 1e-6:
+                raise LedgerError("Undo would leave insufficient cash collateral for a cash-secured put.")
+            if shares > old_shares + 1e-6:
+                raise LedgerError(f"Undo would leave insufficient {trade.symbol} shares to cover an open call.")
+    if corrected.errors:
+        raise LedgerError("; ".join(corrected.errors[:5]))
+    return corrected.result()
+
+
+def undo_trade(pid: int, trade_id: int, token: str, reason: str, allow_negative_cash: bool = False) -> dict:
+    """Remove a mistaken order, replay the ledger and reconcile links in one transaction."""
+    if not reason.strip():
+        raise LedgerError("A reason is required to undo an order.")
+    with store.session() as s:
+        # Hold SQLite's write reservation from validation through commit.
+        s.execute(text("BEGIN IMMEDIATE"))
+        t = s.get(store.Trade, trade_id)
+        if t is None or t.portfolio_id != pid:
+            raise LedgerError("Trade not found in this portfolio; it may already have been undone.")
+        if t.kind != "fill":
+            raise LedgerError("Only order fills can be undone; settlement and adjustment rows are not orders.")
+        before = _row(t)
+        if undo_token(before) != token:
+            raise LedgerError("This order changed since it was displayed. Refresh and review it before trying again.")
+        p = _portfolio(s, pid)
+        rep = _replay_undo(p, _replay_rows(s, pid), t, allow_negative_cash)
+        _reconcile_links(s, pid, trade_id, None)
+        _apply_replay(s, p, rep)
+        s.add(store.TradeAudit(portfolio_id=pid, trade_id=trade_id, action="undo", reason=reason.strip(), before=before))
+        s.delete(t)
+        s.commit()
+    return {"trade_id": trade_id, "cash": rep["cash"]}
 
 
 def ledger(pid: int) -> list[dict]:

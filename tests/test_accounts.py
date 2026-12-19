@@ -344,6 +344,20 @@ def test_targeted_admin_session_copy_and_ledger_override(tmp_path, monkeypatch, 
     assert "alice-portfolio" in portfolios and "bob-portfolio" not in portfolios
     assert bob.get(f"/api/portfolios/{pid}/verify").json()["cash_replay"] == 30
 
+    base = f"/api/portfolios/{pid}"
+    fill = admin.get(base + "/trades").json()[0]
+    assert "undo_token" not in alice.get(base + "/trades").json()[0]
+    assert admin.get(base + "/ledger").json()[0]["undo_token"] == fill["undo_token"]
+    undo = f"{base}/trades/{fill['id']}/undo"
+    payload = {"token": fill["undo_token"], "reason": "wrong workspace order"}
+    assert alice.post(undo, json=payload).status_code == 403
+    assert admin.post(undo, json={**payload, "reason": "   "}).status_code == 400
+    assert admin.post(f"/api/portfolios/{pid + 100}/trades/{fill['id']}/undo", json=payload).status_code == 400
+    assert admin.post(undo, json=payload).json() == {"trade_id": fill["id"], "cash": 50}
+    assert alice.get(base + "/ledger").json() == []
+    assert bob.get(base + "/ledger").json()[0]["id"] == fill["id"]
+    assert admin.post(undo, json=payload).status_code == 400
+
 
 def test_ai_chats_sync_encrypted_across_installations_with_revision_and_scope(tmp_path, monkeypatch, remote_repo):
     from vmi.api.accounts import COOKIE

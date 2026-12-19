@@ -46,11 +46,12 @@ async function draw(root, id, admin) {
     { key: "cash_after", label: "Cash after", cls: "num", render: (r) => fmt.money(r.cash_after) },
     { key: "kind", label: "Kind", render: (r) => esc(`${r.kind}${r.source && r.source !== "paper" ? " · " + r.source : ""}`) },
     { key: "tags", label: "Tags / why", render: (r) => esc([r.tags, r.thesis || r.note].filter(Boolean).join(" — ")) },
-    { key: "_a", label: "", render: () => `<button class="small secondary" data-action="edit">Edit</button> <button class="small danger" data-action="del">Delete</button>` },
+    { key: "_a", label: "", render: (r) => `<button class="small secondary" data-action="edit">Edit</button> ${admin && r.undo_token ? undoOrderButton(r) : '<button class="small danger" data-action="del">Delete</button>'}` },
   ];
   $("#lg-table", root).appendChild(table(cols, rows, {
     initialSort: { key: "ts", desc: true }, empty: "No trades yet.",
-    actions: { edit: (r) => editModal(root, id, r, admin), del: (r) => deleteModal(root, id, r, admin) },
+    actions: { edit: (r) => editModal(root, id, r, admin), del: (r) => deleteModal(root, id, r, admin),
+      undo: (r) => undoOrderDialog(id, r, () => draw(root, id, admin)) },
   }));
   $("#lg-audit", root).appendChild(table([
     { key: "ts", label: "Recorded time (UTC)", render: (r) => esc(String(r.ts).replace("T", " ").slice(0, 19)) },
@@ -186,6 +187,28 @@ function editModal(root, id, r, admin) {
     if (d.ts === toIso(isoLocal(r.ts))) delete d.ts;  // keep original sub-second timestamp if unchanged
     run(e.submitter, async () => { await api.ledgerUpdate(r.id, { changes: d, reason, allow_negative_cash }); m.close(); toast("Trade updated; portfolio rebuilt", "ok"); draw(root, id, admin); });
   });
+}
+
+export const undoOrderButton = (r) => r.undo_token
+  ? `<button class="small danger" data-action="undo">${r.source === "rebalance" ? "Undo trim" : "Undo order"}</button>` : "";
+
+export function undoOrderDialog(id, r, refresh) {
+  const trim = r.source === "rebalance";
+  const m = modal(`${trim ? "Undo trim" : "Undo paper order"} #${r.id}`, `<p>${esc(r.side)} ${fmt.num(r.qty, 4)} ${esc(label(r))} @ ${fmt.money(r.price, 4)} · ${esc(String(r.ts).replace("T", " ").slice(0, 19))} UTC</p>
+    <p>This removes the original fill and recalculates cash and positions without placing a new order.
+      ${trim ? "The no-buy period from this trim will also be removed." : "Any linked plan level will return to pending."} The original fill and your reason are kept in the audit trail.</p>
+    <form><label><b>Reason (required)</b> <input name="reason" required></label>
+      ${negativeCashControl}<button class="danger">${trim ? "Undo trim" : "Undo order"}</button></form>`);
+  $("form", m.el).onsubmit = (e) => {
+    e.preventDefault();
+    const { reason, neg } = e.currentTarget.elements;
+    run(e.submitter, async () => {
+      await api.undoOrder(id, r.id, { token: r.undo_token, reason: reason.value, allow_negative_cash: neg.checked });
+      m.close();
+      toast(trim ? "Trim undone" : "Paper order undone", "ok");
+      await refresh();
+    });
+  };
 }
 
 function deleteModal(root, id, r, admin) {

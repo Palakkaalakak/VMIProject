@@ -36,6 +36,76 @@ def test_replay_matches_live_engine(pid, fake_options):
     assert v["ok"], v
 
 
+def _undo(pid, fill, **kw):
+    return ledger.undo_trade(pid, fill["id"], ledger.undo_token(fill), "mistaken fill", **kw)
+
+
+def test_undo_trim_replays_cash_and_removes_cooldown(pid):
+    initial = engine.trade_stock(pid, "AAA", "BUY", 10, quote=q(100))
+    trim = engine.trade_stock(pid, "AAA", "SELL", quote=q(120), trim_percent=25, fees=1.5)["trade"]
+    with pytest.raises(engine.TradeError, match="no-buy period"):
+        engine.trade_stock(pid, "AAA", "BUY", 1, quote=q(100))
+    assert _undo(pid, trim)["cash"] == pytest.approx(initial["cash"])
+    assert ledger.verify(pid)["ok"]
+    assert ledger.ledger(pid)[-1]["position_after"] == 10
+    audit = ledger.audit(pid)[0]
+    assert audit["action"] == "undo" and audit["reason"] == "mistaken fill"
+    assert audit["before"]["source"] == "rebalance" and audit["before"]["fees"] == 1.5
+    assert audit["after"] is None
+    with pytest.raises(ledger.LedgerError, match="already have been undone"):
+        _undo(pid, trim)
+    # A repeat request must not undo a different order, even if SQLite reuses the ID.
+    replacement = engine.trade_stock(pid, "AAA", "BUY", 1, quote=q(100))["trade"]
+    assert replacement["id"] == trim["id"]
+    with pytest.raises(ledger.LedgerError, match="changed since"):
+        _undo(pid, trim)
+    assert ledger.ledger(pid)[-1]["position_after"] == 11
+
+
+def test_undo_rejects_dependent_stock_sale_without_changing_ledger(pid):
+    buy = engine.trade_stock(pid, "AAA", "BUY", 100, quote=q(40))["trade"]
+    engine.trade_stock(pid, "AAA", "SELL", 50, quote=q(50))
+    before = ledger.ledger(pid)
+    with pytest.raises(ledger.LedgerError, match="but only .* held"):
+        _undo(pid, buy, allow_negative_cash=True)
+    assert ledger.ledger(pid) == before and ledger.audit(pid) == []
+    assert ledger.verify(pid)["ok"]
+
+
+def test_undo_sale_requires_explicit_negative_cash_override(pid):
+    engine.trade_stock(pid, "AAA", "BUY", 100, quote=q(10))
+    sale = engine.trade_stock(pid, "AAA", "SELL", 100, quote=q(50))["trade"]
+    engine.trade_stock(pid, "BBB", "BUY", 100, quote=q(110))
+    with pytest.raises(ledger.LedgerError, match="cash goes negative"):
+        _undo(pid, sale)
+    assert ledger.audit(pid) == []
+    assert _undo(pid, sale, allow_negative_cash=True)["cash"] < 0
+    assert ledger.verify(pid)["ok"]
+
+
+def test_undo_protects_covered_calls_and_later_contract_fills(pid, fake_options):
+    stock = engine.trade_stock(pid, "AAA", "BUY", 100, quote=q(40))["trade"]
+    opening = engine.trade_option(pid, "AAA", "20991219", 80, "C", "SELL", 1)["trade"]
+    with pytest.raises(ledger.LedgerError, match="shares to cover"):
+        _undo(pid, stock)
+    closing = engine.trade_option(pid, "AAA", "20991219", 80, "C", "BUY", 1)["trade"]
+    with pytest.raises(ledger.LedgerError, match="later trade"):
+        _undo(pid, opening)
+    _undo(pid, closing)
+    assert ledger.ledger(pid)[-1]["position_after"] == -1
+    _undo(pid, opening)
+    assert ledger.verify(pid)["ok"]
+
+
+def test_undo_protects_cash_secured_put_collateral(pid, fake_options):
+    engine.trade_stock(pid, "AAA", "BUY", 100, quote=q(50))
+    sale = engine.trade_stock(pid, "AAA", "SELL", 50, quote=q(90))["trade"]
+    engine.trade_option(pid, "AAA", "20991219", 80, "P", "SELL", 1)
+    with pytest.raises(ledger.LedgerError, match="cash collateral"):
+        _undo(pid, sale, allow_negative_cash=True)
+    assert ledger.verify(pid)["ok"]
+
+
 def test_backdated_buy_changes_cost_and_cash_and_is_audited(pid):
     engine.trade_stock(pid, "AAA", "BUY", 10, quote=q(100))
     ts = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()

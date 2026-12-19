@@ -6,11 +6,12 @@ import { pieChart, bindChartTips } from "../charts.js";
 import { mountHistoryChart, stockChartColor } from "../chart_view.js";
 
 import { mountAssistant } from "./assistant.js";
+import { undoOrderButton, undoOrderDialog } from "./ledger.js";
 
 let disposeHistory;
 export function destroy() { disposeHistory?.(); disposeHistory = undefined; }
 
-export async function render(root, params = {}) {
+export async function render(root, params = {}, account = {}) {
   root.innerHTML = loading("Loading portfolios…");
   await refreshPortfolios();
   const sel = params.id ? +params.id : state.portfolios[0]?.id;
@@ -24,7 +25,7 @@ export async function render(root, params = {}) {
     <div id="pf-detail"></div>`;
   $("#pf-new", root).addEventListener("click", (e) => run(e.target, () => createPortfolio()));
   const tabs = $("#pf-tabs", root);
-  if (sel) detail($("#pf-detail", root), sel).catch((error) => {
+  if (sel) detail($("#pf-detail", root), sel, account.admin).catch((error) => {
     paintBadge(tabs, { id: sel });
     const box = $("#pf-detail", root);
     if (tabs.isConnected && box) box.textContent = error.message;
@@ -62,7 +63,8 @@ async function createPortfolio() {
   location.hash = `#/portfolios/${p.id}`;
 }
 
-async function detail(box, id) {
+async function detail(box, id, admin) {
+  const refresh = () => detail(box, id, admin);
   destroy();
   box.innerHTML = loading("Marking positions to market…");
   const [p, trades, lists] = await Promise.all([api.portfolio(id), api.trades(id), api.watchlists().catch(() => [])]);
@@ -104,8 +106,9 @@ async function detail(box, id) {
       <div class="inline"><span class="seg" id="pf-by">${BY.map(([k, l]) => `<button type="button" class="secondary small ${k === "sector" ? "on" : ""}" data-v="${k}">${esc(l)}</button>`).join("")}</span></div>
       <div class="pf-break"><div id="pf-pie"></div><div id="pf-tags"></div></div></section>
     <section class="card"><h3>Trades</h3><div id="pf-trades"></div></section>`;
-  $("#pf-pos", box).appendChild(table(POS_COLS, p.positions || [], { actions: posActions(p, () => detail(box, id)), empty: "No positions — analyse a stock and buy a tranche.", initialSort: { key: "market_value" } }));
-  $("#pf-trades", box).appendChild(table(TRADE_COLS, trades || [], { empty: "No trades yet", initialSort: { key: "ts" } }));
+  $("#pf-pos", box).appendChild(table(POS_COLS, p.positions || [], { actions: posActions(p, refresh), empty: "No positions — analyse a stock and buy a tranche.", initialSort: { key: "market_value" } }));
+  $("#pf-trades", box).appendChild(table(admin ? [...TRADE_COLS, { key: "_act", label: "", render: undoOrderButton }] : TRADE_COLS,
+    trades || [], { actions: { undo: (r) => undoOrderDialog(id, r, refresh) }, empty: "No trades yet", initialSort: { key: "ts", desc: true } }));
   breakdownCard(box, id, p.equity);
   const history = $("#pf-history", box);
   disposeHistory = historyCard(history, p);
@@ -125,7 +128,7 @@ async function detail(box, id) {
     } catch (err) { out.innerHTML = `<p class="small neg">${esc(err.message)}</p>`; }
     btn.disabled = false;
   });
-  $("#pf-deposit", box).onclick = () => depositDialog(id, () => detail(box, id));
+  $("#pf-deposit", box).onclick = () => depositDialog(id, refresh);
   $("#pf-rename", box).onclick = () => renameDialog("portfolio", p.name, (name) => api.renamePortfolio(id, name), ({ name }) => {
     p.name = name;
     const tab = $(`[data-pf-name="${id}"]`, box.parentElement);
@@ -135,7 +138,7 @@ async function detail(box, id) {
     toast("Portfolio renamed", "ok");
   });
   $("#pf-reset", box).addEventListener("click", (e) => confirm(`Reset ${p.name} to ${fmt.money(p.starting_cash, 0)}? All positions, trades and deposits are deleted.`) &&
-    run(e.target, async () => { await api.resetPortfolio(id); detail(box, id); }));
+    run(e.target, async () => { await api.resetPortfolio(id); await refresh(); }));
   $("#pf-delete", box).addEventListener("click", (e) => confirm(`Delete ${p.name}?`) &&
     run(e.target, async () => { await api.deletePortfolio(id); location.hash = "#/portfolios"; }));
 }

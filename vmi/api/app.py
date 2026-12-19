@@ -807,9 +807,9 @@ def portfolio_premarket(pid: int):
 
 
 @pr.get("/{pid}/trades")
-def portfolio_trades(pid: int):
+def portfolio_trades(pid: int, request: Request):
     from vmi.paper import engine
-    return engine.trades(pid)
+    return _with_undo_tokens(request, engine.trades(pid))
 
 
 @pr.post("/{pid}/orders/stock")
@@ -889,6 +889,10 @@ class AdminReason(BaseModel):
     allow_negative_cash: bool = False
 
 
+class UndoOrder(AdminReason):
+    token: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class StartingCash(AdminReason):
     amount: float = Field(ge=0, allow_inf_nan=False)
 
@@ -919,9 +923,25 @@ def record_deposit(pid: int, body: DepositIn):
 
 
 @pr.get("/{pid}/ledger")
-def pf_ledger(pid: int):
+def pf_ledger(pid: int, request: Request):
     from vmi.paper import ledger
-    return ledger.ledger(pid)
+    return _with_undo_tokens(request, ledger.ledger(pid))
+
+
+def _with_undo_tokens(request: Request, rows: list[dict]) -> list[dict]:
+    from vmi.paper import ledger
+    if getattr(request.state, "admin", False):
+        for row in rows:
+            if row["kind"] == "fill":
+                row["undo_token"] = ledger.undo_token(row)
+    return rows
+
+
+@pr.post("/{pid}/trades/{trade_id}/undo")
+def portfolio_undo_order(pid: int, trade_id: int, body: UndoOrder, request: Request):
+    from vmi.paper import ledger
+    auth.require_admin(request)
+    return ledger.undo_trade(pid, trade_id, body.token, body.reason, body.allow_negative_cash)
 
 
 @pr.post("/{pid}/ledger")
