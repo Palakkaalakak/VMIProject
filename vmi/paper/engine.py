@@ -407,7 +407,7 @@ def tab_valuations(exclude: int | None = None) -> list[dict]:
     return [{"id": pid, **_unrealized_return(cash, *totals[pid])} for pid, cash in starting.items()]
 
 
-def summary(pid: int, quotes: bool = True, *, settle: bool = True) -> dict[str, Any]:
+def summary(pid: int, quotes: bool = True, *, settle: bool = True, dividends: bool = False) -> dict[str, Any]:
     if quotes and settle:
         settle_expired(pid)
     with store.session() as s:
@@ -445,7 +445,14 @@ def summary(pid: int, quotes: bool = True, *, settle: bool = True) -> dict[str, 
                 r["position_full"] = autotrade.is_full(r["qty"] * r["avg_cost"], target)
                 if r["position_full"]:
                     r["allocation_used"] = 1.0
-        return {**store.to_dict(p), "equity": equity, "market_value": mv, "unrealized_pnl": unreal,
+        extra = {}
+        if dividends:
+            from vmi.paper import dividends as divs_mod
+            dv = divs_mod.received(pid)
+            gain = investment_pnl + dv["total"]
+            extra = {"dividends_received": dv["total"], "dividends_by_symbol": dv["by_symbol"], "dividends_since": dv["since"],
+                     "investment_pnl_with_dividends": gain, "total_return_with_dividends": gain / paid_in if paid_in else None}
+        return {**store.to_dict(p), **extra, "equity": equity, "market_value": mv, "unrealized_pnl": unreal,
                 **_unrealized_return(paid_in, unreal, sum(r["price"] is None for r in rows), len(rows)),
                 "realized_pnl": realized, "total_return": investment_pnl / paid_in if paid_in else None,
                 "external_deposits": deposits, "capital_contributed": paid_in, "investment_pnl": investment_pnl,

@@ -81,6 +81,8 @@ async function detail(box, id) {
         <div class="kpi"><span>External deposits</span><b>${fmt.money(p.external_deposits)}</b></div>
         <div class="kpi"><span>Investment P&amp;L</span><b>${fmt.money(p.investment_pnl)}</b></div>
         <div class="kpi"><span>Return on paid-in capital</span><b class="${signClass(p.total_return)}">${fmt.pct(p.total_return)}</b></div>
+        ${p.dividends_received != null ? `<div class="kpi" title="Dividends the stocks paid while this portfolio held them, worked out from the trades. Not added to cash."><span>Dividends received</span><b>${fmt.money(p.dividends_received)}</b></div>
+        <div class="kpi" title="Investment P&amp;L plus dividends received, divided by paid-in capital."><span>Return incl. dividends</span><b class="${signClass(p.total_return_with_dividends)}">${fmt.pct(p.total_return_with_dividends)}</b></div>` : ""}
         <div class="kpi"><span>Full allocation</span><b>${fmt.money(p.full_allocation, 0)}</b><small>${p.target_positions} positions · ${esc(p.style)}</small></div>
       </div>
       <div class="inline">

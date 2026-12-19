@@ -776,7 +776,7 @@ def pf_tab_valuations(exclude: int | None = None):
 @pr.get("/{pid}")
 def get_portfolio(pid: int):
     from vmi.paper import engine
-    return engine.summary(pid)
+    return engine.summary(pid, dividends=True)
 
 
 @pr.patch("/{pid}")
