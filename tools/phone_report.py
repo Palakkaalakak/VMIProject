@@ -1202,6 +1202,11 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
 
 
 # ------------------------------------------------------------------ bite-sized one-page report (az6)
+def _left(t):
+    t.hAlign = "LEFT"
+    return t
+
+
 def render_brief(d: dict) -> bytes:
     """One page: today's move per portfolio with SPY and QQQ, the biggest movers, and price vs intrinsic value."""
     buf = io.BytesIO()
@@ -1218,7 +1223,7 @@ def render_brief(d: dict) -> bytes:
         rows.append([p["name"].strip(), _color_pct(p["day_pct"]), signed(p["dday"])])
     for b in ("SPY", "QQQ"):
         rows.append([b, _color_pct((d.get("bench_day") or {}).get(b)), ""])
-    story += [Paragraph("Today's moves", head), _table(rows, [50, 30, 30], num_cols=(1, 2))]
+    story += [Paragraph("Today's moves", head), _left(_table(rows, [50, 30, 30], num_cols=(1, 2)))]
     # 2. Biggest movers among the holdings
     mv = sorted(d["movers"].items(), key=lambda kv: -abs(kv[1][0]))[:8]
     if mv:
@@ -1230,17 +1235,18 @@ def render_brief(d: dict) -> bytes:
         rows = [["Stock", "Today, %", "Price", "Held in"]]
         for sym, (day, last) in mv:
             rows.append([sym, _color_pct(day), f"${last:,.2f}", ", ".join(held.get(sym, []))])
-        story += [Paragraph("Biggest movers", head), _table(rows, [22, 22, 26, 70], num_cols=(1, 2))]
-    # 3. Valuation of every holding, most undervalued first
+        story += [Paragraph("Biggest movers", head), _left(_table(rows, [22, 22, 26, 70], num_cols=(1, 2)))]
+    # 3. Valuation of every holding, most undervalued first, one compact paragraph per portfolio
     story.append(Paragraph("Price vs intrinsic value", head))
     for p in ports:
         vals = sorted((r for r in p["rows"] if r["stk"] and r.get("val") is not None), key=lambda r: r["val"])
         if not vals:
             continue
-        rows = [[p["name"].strip(), "Price", "IV", "vs IV"]]
-        rows += [[r["sym"], f"${r['price']:,.2f}", f"${r['iv']:,.2f}", _val_cell(r["val"])] for r in vals]
-        story += [KeepTogether([_table(rows, [40, 26, 26, 24], num_cols=(1, 2, 3)), Spacer(1, 2 * mm)])]
-    story.append(Paragraph("Red means the price is above the stock's intrinsic value in the app; green means below. "
+        under = ", ".join(f'<font color="{GREEN}">{r["sym"]} {-r["val"]:.0f}%</font>' for r in vals if r["val"] < 0)
+        over = ", ".join(f'<font color="{RED}">{r["sym"]} {r["val"]:.0f}%</font>' for r in vals if r["val"] >= 0)
+        txt = f"<b>{p['name'].strip()}</b>. " + (f"Under: {under}. " if under else "") + (f"Over: {over}." if over else "")
+        story += [Paragraph(txt, BODY), Spacer(1, 1.5 * mm)]
+    story.append(Paragraph("Under (green) means the price is below the stock's intrinsic value in the app, by that much; over (red) means above. "
                            "For information only, not investment advice.", SMALL))
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=16 * mm, rightMargin=16 * mm, topMargin=14 * mm, bottomMargin=12 * mm,
                             title=f"VMI Today in brief {when:%Y-%m-%d %H:%M}", author="VMI automated reporting")
