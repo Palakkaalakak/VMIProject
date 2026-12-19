@@ -3,7 +3,7 @@
 // and the equity curve.
 import { api } from "../api.js";
 import { $, esc, fmt, loading, run, table, signClass } from "../ui.js";
-import { lineChart } from "../charts.js";
+import { mountHistoryChart } from "../chart_view.js";
 import { mountMargin } from "./margin_whatif.js";
 import { refreshPortfolios, state } from "../state.js";
 
@@ -42,8 +42,13 @@ export async function render(root, params = {}) {
     <section class="card"><h3>Breakdowns</h3><div id="rv-groups"></div></section>
     <section class="card"><h3>Every lot (FIFO)</h3><div id="rv-lots"></div></section>`;
   if (curve?.points?.length) {
-    $("#rv-curve", root).innerHTML = `<p class="small muted">${esc(curve.source)} · max drawdown ${fmt.pct(curve.max_drawdown)}</p>` +
-      lineChart({ series: [{ name: "Equity $", xs: curve.points.map((_, i) => i), ys: curve.points.map((p) => p.equity) }], zero: false, xLabel: `${curve.points[0].day} → ${curve.points.at(-1).day}`, fmtX: (v) => curve.points[Math.round(v)]?.day.slice(2) || "" });
+    const equity = $("#rv-curve", root);
+    equity.innerHTML = `<p class="small muted">${esc(curve.source)} · max drawdown ${fmt.pct(curve.max_drawdown)}</p><div data-equity-plot></div>`;
+    const plot = $("[data-equity-plot]", equity);
+    mountHistoryChart(plot, null, { initialType: "area", title: "Equity curve" }).then((chart) => chart?.setData({
+      entries: [{ name: "Equity", data: curve.points.map(({ day, equity }) => ({ time: day, value: equity })) }],
+      format: (v) => fmt.money(v), drawingKey: `${id}.review-equity`,
+    })).catch((e) => { plot.textContent = e.message; });
   } else $("#rv-curve", root).innerHTML = `<p class="muted">Not enough history yet.</p>`;
   mountMargin($("#rv-margin", root), id);
   groups($("#rv-groups", root), s.breakdowns);

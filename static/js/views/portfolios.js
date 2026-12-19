@@ -461,7 +461,7 @@ function historyCard(box, portfolio) {
   });
   benchmarkChoice.addEventListener("change", chat.suggest);
   const performance = holdingsPerformance(box, id, name, selectDay);
-  mountHistoryChart(chart, selectDay).then((mounted) => {
+  mountHistoryChart(chart, selectDay, { title: "Portfolio history" }).then((mounted) => {
     if (destroyed) { mounted?.destroy(); return; }
     widget = mounted;
     paintChart();
@@ -540,7 +540,7 @@ function holdingsPerformance(box, id, name, selectDay) {
       if (all) selected = new Set(report.stocks.map((s) => s.symbol));
       list.innerHTML = report.stocks.map(({ symbol }) => `<label><input type="checkbox" value="${esc(symbol)}"> ${esc(symbol)}</label>`).join("");
       sync(); status.textContent = "";
-      mounted ||= mountHistoryChart(chart, selectDay).then((result) => {
+      mounted ||= mountHistoryChart(chart, selectDay, { title: "Holdings & benchmark" }).then((result) => {
         if (stopped) { result?.destroy(); return; }
         widget = result; paint();
       }).catch((e) => { if (!stopped) status.textContent = e.message; });

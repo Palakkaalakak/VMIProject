@@ -1,7 +1,7 @@
 // View-only margin what-if (IBKR Reg T). Reads only; nothing is traded or saved.
 import { api } from "../api.js";
 import { $, esc, fmt, loading } from "../ui.js";
-import { lineChart } from "../charts.js";
+import { mountHistoryChart } from "../chart_view.js";
 
 const kpi = (label, value, cls = "") => `<div class="kpi"><span>${label}</span><b class="${cls}">${value}</b></div>`;
 const pct = (x) => x == null ? "—" : fmt.pct(x, 1);
@@ -35,12 +35,6 @@ function show({ crashes, now: n, replay: r, unlevered: u, curve, levels, start, 
   const count = r.liquidations.length;
   const verdict = r.blown ? blownBanner(` on ${esc(r.blown.date)}: equity ${fmt.money(r.blown.equity)}, debt still owed ${fmt.money(r.blown.debt)}`)
     : `<p class="${count ? "neg" : "pos"}" style="font-size:1.4em"><b>${count ? `LIQUIDATED ${count} time${count > 1 ? "s" : ""}, account survived` : "SURVIVED: never liquidated"}</b></p>`;
-  const time = (d) => Date.parse(d), day = (x) => new Date(x).toISOString().slice(0, 10), xs = curve.map((p) => time(p.day));
-  const marks = r.liquidations.map((e) => ({ x: time(e.date), label: count <= 6 ? "sold" : "" }));
-  if (r.blown) marks.push({ x: time(r.blown.date), label: "BLOWN" });
-  const chart = lineChart({ series: [{ name: "With margin", xs, ys: curve.map((p) => p.equity) }, { name: "Without margin", xs, ys: curve.map((p) => p.unlevered) }],
-    vlines: marks, zero: false, yLabel: "Account value ($)", fmtX: day, fmtY: (v) => fmt.money(v, 0) });
-
   const moves = curve.slice(1).map((p, i) => ({ day: p.day, move: curve[i].equity > 0 ? p.equity / curve[i].equity - 1 : 0 }));
   const worst = moves.reduce((a, b) => b.move < a.move ? b : a, { move: 0 });
   const deepest = curve.reduce((a, b) => b.drawdown > a.drawdown ? b : a);
@@ -69,7 +63,7 @@ function show({ crashes, now: n, replay: r, unlevered: u, curve, levels, start, 
     ${table(["", "Total return", "CAGR (per year)", "Max drawdown", "Final value"], [["With margin", r.blown ? dead(r.blown) : pct(r.return), r.blown ? dead(r.blown) : pct(r.cagr), pct(r.max_drawdown), fmt.money(r.ending_equity)],
       ["Without margin", pct(u.return), pct(u.cagr), pct(u.max_drawdown), fmt.money(u.ending_equity)]])}
     <p class="small">Interest ${fmt.money(r.interest)} · losses from forced sales ${fmt.money(r.liquidation_loss)} · buys cut by margin limits ${r.reduced_buys}${r.cagr == null && !r.blown ? " · CAGR needs at least one year" : ""}</p>
-    ${chart}
+    <div data-margin-plot></div>
     <h4>Important moments</h4>${moments.length ? table(["Date", "What happened"], moments.map(([d, t]) => [esc(d), t])) : `<p class="small muted">None.</p>`}
     <h4>Other leverage levels over the same history</h4>
     ${table(["Leverage", "Blown?", "Forced sales", "Total return", "Max drawdown"], levels.map((l) => [`${l.leverage}x`,
@@ -98,16 +92,31 @@ export function mountMargin(box, id) {
       IBKR's real requirement can be higher (volatile, concentrated, small-cap names) and differs by country of residence: check TWS and override.</p>
     <div data-out></div>`;
   const form = $("form", box), out = $("[data-out]", box);
+  let request = 0;
   form.onsubmit = async (e) => {
+    const version = ++request;
     e.preventDefault();
     const f = form.elements, share = (x) => x === "" ? undefined : Number(x) / 100;
     out.innerHTML = loading("Replaying with margin…");
     try {
-      out.innerHTML = show(await api.marginWhatIf(id, {
+      const result = await api.marginWhatIf(id, {
         leverage: f.leverage.value, initial: share(f.initial.value), maintenance: share(f.maintenance.value),
         overrides: f.overrides.value, plan: f.plan.value, benchmark: share(f.benchmark.value), flat: share(f.flat.value),
         start: f.start.value, end: f.end.value,
-      }));
-    } catch (err) { out.innerHTML = `<p class="small neg">${esc(err.message)}</p>`; }
+      });
+      if (!out.isConnected || version !== request) return;
+      out.innerHTML = show(result);
+      const plot = $("[data-margin-plot]", out);
+      try {
+        const chart = await mountHistoryChart(plot, null, { title: "Margin replay" });
+        if (!chart || version !== request) return;
+        const marker = (time, text, color) => ({ time, text, color, position: "aboveBar", shape: "arrowDown" });
+        const markers = result.replay.liquidations.map(({ date }) => marker(date, "Forced sale", "#fb923c"));
+        if (result.replay.blown) markers.push(marker(result.replay.blown.date, "Account blown", "#f05b69"));
+        chart.setData({ entries: [["With margin", "equity"], ["Without margin", "unlevered"]].map(([name, key]) => ({
+          name, data: result.curve.map((p) => ({ time: p.day, value: p[key] })),
+        })), markers, format: (v) => fmt.money(v), drawingKey: `${id}.margin.${result.start}.${result.end}.${f.leverage.value}` });
+      } catch (err) { plot.textContent = err.message; }
+    } catch (err) { if (version === request) out.innerHTML = `<p class="small neg">${esc(err.message)}</p>`; }
   };
 }

@@ -1,33 +1,52 @@
-// Tiny dependency-free SVG line chart shared by the review and option-book views.
+// Dependency-free SVG chart for numeric domains such as option payoff (underlying price, not time).
 // lineChart({series: [{name, xs, ys, color, dash}], width, height, xLabel, yLabel, zero: true, vlines: [{x, label}]})
-const COLORS = ["#2563eb", "#16a34a", "#d97706", "#9333ea", "#dc2626", "#0891b2"];
+const COLORS = ["#60a5fa", "#26a69a", "#fb923c", "#c084fc", "#f05b69", "#22d3ee"];
 
-export function lineChart({ series, width = 760, height = 320, xLabel = "", yLabel = "", zero = true, vlines = [], fmtX = (v) => v.toFixed(0), fmtY = (v) => v.toFixed(0) }) {
+export function lineChart({ series, width = 760, height = 320, xLabel = "", yLabel = "", zero = true, vlines = [], fmtX = (v) => v.toFixed(0), fmtY = (v) => v.toFixed(0), fmtTipX = fmtX, fmtTipY = fmtY }) {
   const pad = { l: 64, r: 14, t: 12, b: 36 };
-  const all = series.flatMap((s) => s.xs.map((x, i) => [x, s.ys[i]])).filter(([x, y]) => x != null && y != null);
+  const all = series.flatMap((s) => s.xs.map((x, i) => [x, s.ys[i]])).filter(([x, y]) => Number.isFinite(x) && Number.isFinite(y));
   if (!all.length) return `<p class="muted">No data.</p>`;
   const xmin = Math.min(...all.map((p) => p[0])), xmax = Math.max(...all.map((p) => p[0]));
   let ymin = Math.min(...all.map((p) => p[1])), ymax = Math.max(...all.map((p) => p[1]));
   if (zero) { ymin = Math.min(ymin, 0); ymax = Math.max(ymax, 0); }
-  if (ymin === ymax) { ymin -= 1; ymax += 1; }
+  const axis = niceTicks(ymin, ymax);
+  ymin = axis.min; ymax = axis.max;
   const X = (x) => pad.l + ((x - xmin) / (xmax - xmin || 1)) * (width - pad.l - pad.r);
   const Y = (y) => height - pad.b - ((y - ymin) / (ymax - ymin)) * (height - pad.t - pad.b);
   const ticks = (a, b, n) => Array.from({ length: n + 1 }, (_, i) => a + ((b - a) * i) / n);
-  const grid = ticks(ymin, ymax, 5).map((v) => `<line x1="${pad.l}" x2="${width - pad.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="currentColor" opacity=".12"/>
-    <text x="${pad.l - 6}" y="${Y(v) + 4}" text-anchor="end" font-size="11" fill="currentColor">${fmtY(v)}</text>`).join("");
-  const xt = ticks(xmin, xmax, 6).map((v) => `<text x="${X(v)}" y="${height - pad.b + 16}" text-anchor="middle" font-size="11" fill="currentColor">${fmtX(v)}</text>`).join("");
+  const grid = axis.ticks.map((v) => `<line x1="${pad.l}" x2="${width - pad.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="currentColor" opacity=".16"/>
+    <text x="${pad.l - 6}" y="${Y(v) + 4}" text-anchor="end" font-size="11" fill="currentColor">${esc(fmtY(v))}</text>`).join("");
+  const xt = ticks(xmin, xmax, 6).map((v) => `<text x="${X(v)}" y="${height - pad.b + 16}" text-anchor="middle" font-size="11" fill="currentColor">${esc(fmtX(v))}</text>`).join("");
   const zeroLine = zero ? `<line x1="${pad.l}" x2="${width - pad.r}" y1="${Y(0)}" y2="${Y(0)}" stroke="currentColor" opacity=".55"/>` : "";
-  const vl = vlines.map((v) => `<line x1="${X(v.x)}" x2="${X(v.x)}" y1="${pad.t}" y2="${height - pad.b}" stroke="#888" stroke-dasharray="4 3"/>
-    <text x="${X(v.x) + 4}" y="${pad.t + 11}" font-size="11" fill="currentColor">${v.label || ""}</text>`).join("");
+  const vl = vlines.filter((v) => v.x >= xmin && v.x <= xmax).map((v) => `<line x1="${X(v.x)}" x2="${X(v.x)}" y1="${pad.t}" y2="${height - pad.b}" stroke="#888" stroke-dasharray="4 3"/>
+    <text x="${X(v.x) + 4}" y="${pad.t + 11}" font-size="11" fill="currentColor">${esc(v.label)}</text>`).join("");
   const lines = series.map((s, k) => {
-    const pts = s.xs.map((x, i) => (s.ys[i] == null ? null : `${X(x).toFixed(1)},${Y(s.ys[i]).toFixed(1)}`)).filter(Boolean).join(" ");
-    return `<polyline fill="none" stroke="${s.color || COLORS[k % COLORS.length]}" stroke-width="2" ${s.dash ? `stroke-dasharray="${s.dash}"` : ""} points="${pts}"/>`;
+    let started = false;
+    const path = s.xs.map((x, i) => {
+      if (!Number.isFinite(x) || !Number.isFinite(s.ys[i])) { started = false; return ""; }
+      const cmd = started ? "L" : "M";
+      started = true;
+      return `${cmd}${X(x).toFixed(1)},${Y(s.ys[i]).toFixed(1)}`;
+    }).join(" ");
+    return `<path fill="none" stroke="${s.color || COLORS[k % COLORS.length]}" stroke-width="2" ${s.dash ? `stroke-dasharray="${s.dash}"` : ""} d="${path}"/>`;
   }).join("");
-  const legend = series.map((s, k) => `<span style="margin-right:1rem"><span style="display:inline-block;width:14px;height:3px;background:${s.color || COLORS[k % COLORS.length]};vertical-align:middle"></span> ${s.name}</span>`).join("");
-  return `<div class="small">${legend}</div><svg viewBox="0 0 ${width} ${height}" style="width:100%;max-width:${width}px;color:inherit" role="img">
-    ${grid}${zeroLine}${vl}${lines}${xt}
-    <text x="${(width + pad.l) / 2}" y="${height - 2}" text-anchor="middle" font-size="11" fill="currentColor">${xLabel}</text>
-    <text x="12" y="${height / 2}" transform="rotate(-90 12 ${height / 2})" text-anchor="middle" font-size="11" fill="currentColor">${yLabel}</text></svg>`;
+  const byX = new Map();
+  series.forEach((s, k) => s.xs.forEach((x, i) => {
+    if (!Number.isFinite(x) || !Number.isFinite(s.ys[i])) return;
+    if (!byX.has(x)) byX.set(x, []);
+    byX.get(x).push(`<i style="background:${s.color || COLORS[k % COLORS.length]}"></i>${esc(s.name)}: <b>${esc(fmtTipY(s.ys[i]))}</b>`);
+  }));
+  const prices = [...byX.keys()].sort((a, b) => a - b);
+  const hits = prices.map((x, i) => {
+    const left = i ? (X(prices[i - 1]) + X(x)) / 2 : pad.l;
+    const right = i + 1 < prices.length ? (X(x) + X(prices[i + 1])) / 2 : width - pad.r;
+    return `<rect class="chart-hit" x="${left}" y="${pad.t}" width="${right - left}" height="${height - pad.t - pad.b}" fill="transparent" data-tip="${esc(`<strong>${esc(fmtTipX(x))}</strong><br>${byX.get(x).join("<br>")}`)}"/>`;
+  }).join("");
+  const legend = series.map((s, k) => `<span class="lg"><i style="background:${s.color || COLORS[k % COLORS.length]}"></i>${esc(s.name)}</span>`).join("");
+  return `<div class="chart-legend small">${legend}</div><div class="chart-box payoff-plot"><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(`${xLabel} by ${yLabel}`)}">
+    ${grid}${zeroLine}${vl}${lines}${xt}${hits}
+    <text x="${(width + pad.l) / 2}" y="${height - 2}" text-anchor="middle" font-size="11" fill="currentColor">${esc(xLabel)}</text>
+    <text x="12" y="${height / 2}" transform="rotate(-90 12 ${height / 2})" text-anchor="middle" font-size="11" fill="currentColor">${esc(yLabel)}</text></svg></div>`;
 }
 
 /** Heat colour for a P&L cell: green positive, red negative, intensity relative to the largest absolute value. */

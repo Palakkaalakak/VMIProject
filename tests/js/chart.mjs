@@ -35,3 +35,25 @@ eq(m.main[25], 7, 'MACD EMA difference'); eq(m.signal[32] ?? -1, -1, 'signal war
 eq(m.signal[33], 7, 'signal seed'); eq(m.histogram[33], 0, 'MACD histogram');
 const dc = donchian([{ high: 10, low: 2 }, { high: 7, low: 3 }, { high: 8, low: 4 }], 2);
 eq(dc[1].high, 10, 'rolling high'); eq(dc[2].low, 3, 'rolling low drops expired data');
+
+import assert from 'node:assert/strict';
+import { heikinAshi, hollowCandles, normalizeMarketBars } from '../../static/js/chart_view.js';
+const raw = [
+  { time: '2026-11-02', open: 10, high: 16, low: 9, close: 15, volume: 230 },
+  { time: '2026-11-03', open: 9, high: 13, low: 8, close: 11, volume: 700 },
+  { time: '2026-11-04', open: 14, high: 15, low: 11, close: 12, volume: null },
+];
+assert.deepEqual(heikinAshi(raw), [
+  { time: raw[0].time, open: 12.5, high: 16, low: 9, close: 12.5 },
+  { time: raw[1].time, open: 12.5, high: 13, low: 8, close: 10.25 },
+  { time: raw[2].time, open: 11.375, high: 15, low: 11, close: 13 },
+]);
+assert.equal(raw[1].open, 9, 'synthetic bars must not change source OHLC');
+const hollow = hollowCandles(raw, '#101010');
+assert.equal(hollow[1].color, '#101010', 'rises from the open, so the body is hollow');
+assert.notEqual(hollow[1].wickColor, hollow[2].wickColor, 'wick direction follows the previous close');
+assert.equal(hollow[2].color, hollow[2].wickColor, 'falls from the open, so the body is filled');
+assert.deepEqual(normalizeMarketBars([raw[2], raw[0], { ...raw[1], close: null }, { ...raw[0], volume: 0 },
+  { ...raw[1], time: 1760000000 }, { ...raw[1], low: 12 }], false), [{ ...raw[0], volume: 0 }, raw[2]]);
+assert.deepEqual(normalizeMarketBars([raw[0], { ...raw[1], time: 1760000000, volume: -1 }], true),
+  [{ ...raw[1], time: 1760000000, volume: null }]);

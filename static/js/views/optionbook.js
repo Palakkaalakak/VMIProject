@@ -2,7 +2,7 @@
 // date), so positions can be analysed with no IBKR connection and no live quotes.
 import { api } from "../api.js";
 import { $, esc, fmt, loading, run, table, toast, signClass } from "../ui.js";
-import { heat, lineChart } from "../charts.js";
+import { bindChartTips, heat, lineChart } from "../charts.js";
 import { refreshPortfolios, state } from "../state.js";
 
 const today = () => new Date().toISOString().slice(0, 10);
@@ -63,9 +63,10 @@ async function open(root, sid, over = {}) {
       <div class="kpi"><span>Max loss (range)</span><b class="neg">${fmt.money(r.max_loss_in_range)}</b></div>
       <div class="kpi"><span>Breakevens</span><b>${r.breakevens.map((b) => fmt.money(b)).join(" / ") || "—"}</b></div>
       <div class="kpi"><span>Δ / Γ / Θ per day / ν per vol pt</span><b class="small">${["delta", "gamma", "theta", "vega"].map((k) => fmt.num(r.greeks[k], 2)).join(" / ")}</b></div></div>
-    ${lineChart({ series: keys.map((k, i) => ({ name: names[k] || `Date ${k}`, xs: r.spots, ys: r.curves[k], dash: k === "expiry" ? "" : i ? "5 3" : "" })), xLabel: "Underlying price", yLabel: "P&L $", vlines: [{ x: used.spot, label: "spot" }], fmtX: (v) => v.toFixed(0) })}
+    <div data-payoff-chart>${lineChart({ series: keys.map((k, i) => ({ name: names[k] || `Date ${k}`, xs: r.spots, ys: r.curves[k], dash: k === "expiry" ? "" : i ? "5 3" : "" })), xLabel: "Underlying price", yLabel: "P&L $", vlines: [{ x: used.spot, label: "spot" }], fmtX: (v) => v.toFixed(0), fmtTipX: (v) => fmt.money(v), fmtTipY: (v) => fmt.money(v) })}</div>
     <p class="small muted">Legs (IV used per leg): ${esc(inp.legs.map((l) => (l.type === "STK" ? `${l.qty} sh @ ${l.entry}` : `${l.qty} × ${l.strike}${l.right} ${l.expiry} @ ${l.entry} (IV ${fmt.pct(l.iv, 0)}${l.iv_source ? ", " + l.iv_source : ""})`)).join("; "))}</p></section>
     <section class="card"><h3>Scenario grids: underlying move × IV change</h3><div class="inline">${keys.map((k, i) => `<button class="secondary ${i ? "" : "active"}" data-k="${k}">${esc(names[k] || k)}</button>`).join("")}</div><div id="ob-grid"></div></section>`;
+  bindChartTips($("[data-payoff-chart]", box));
   const grid = (k) => {
     const sc = r.scenarios, g = sc.grids[k], max = Math.max(...g.flat().map(Math.abs));
     $("#ob-grid", root).innerHTML = `<table class="compact"><thead><tr><th>Move \\ IV</th>${sc.iv_shifts.map((s) => `<th class="num">${s > 0 ? "+" : ""}${(s * 100).toFixed(0)} pts</th>`).join("")}</tr></thead><tbody>

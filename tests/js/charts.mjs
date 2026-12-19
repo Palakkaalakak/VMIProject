@@ -1,4 +1,4 @@
-import { niceTicks, linearScale, fmtMillions, alignPrices, sparkPoints, barChart } from "../../static/js/charts.js";
+import { niceTicks, linearScale, fmtMillions, alignPrices, sparkPoints, barChart, lineChart } from "../../static/js/charts.js";
 const eq = (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) { console.log("FAIL", m, JSON.stringify(a), JSON.stringify(b)); process.exitCode = 1; } };
 
 const t = niceTicks(0, 87, 5);
@@ -30,3 +30,9 @@ eq(rects.length, 2, "two bars");
 eq(rects[1][0] < rects[0][0] + rects[0][1] + 0.01 && rects[1][0] >= rects[0][0] + rects[0][1] - 0.01, true, "negative bar starts at the zero line");
 eq(barChart({ categories: [], series: [] }).includes("No data"), true, "empty message");
 console.log("done");
+
+const payoff = lineChart({ series: [{ name: "Short <put>", xs: [50, 100, 150], ys: [-5000, null, 100] }],
+  vlines: [{ x: 100, label: "spot" }, { x: 200, label: "off screen" }], fmtTipX: (x) => `$${x.toFixed(2)}` });
+eq((payoff.match(/class="chart-hit"/g) || []).length, 2, "only finite payoff points are inspectable");
+eq(payoff.includes("$50.00") && payoff.includes("Short &lt;put&gt;"), true, "payoff hover shows the formatted sample and escapes labels");
+eq(payoff.includes("off screen"), false, "out-of-range spot marker is not drawn");

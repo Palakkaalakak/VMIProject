@@ -63,6 +63,18 @@ and can be triggered from **Admin → Sync now**. Keep one writer per workspace;
 rather than overwritten. If the repository is public, anyone can see the unencrypted fundamentals cache and the filenames
 of encrypted backups, which can include VMI usernames. Only share market data your provider agreement permits.
 
+## Interactive charts
+
+Analysis and Moat use the vendored, open-source TradingView Lightweight Charts engine. Switch between candles, hollow candles,
+OHLC bars, Heikin Ashi, line, step, area, baseline and columns from **Chart type**. The indicator panel keeps VMI's moving averages,
+volume and optional studies. Heikin Ashi uses synthetic OHLC for display only; the studies, volume and tranche levels still use
+actual market data. Intraday chart times are in UTC.
+
+Portfolio History, Holdings & Benchmark, Trade Review equity and the margin replay use the same chart tools. Select a primary
+series style without changing the values or comparison lines. Baseline shading is relative to the primary series' first loaded
+value. Focus a chart and use the arrow keys (or Home/End) to inspect points; where snapshots are available, press Enter or click
+on a date to open one. Drawings are browser-local. **Reset zoom** fits the loaded range, and Escape exits fullscreen.
+
 ## Temporary Streamlit portfolio viewer
 
 This read-only browser viewer uses the existing encrypted backups in the deployed Git checkout. It shows saved paper portfolios, positions, equity history, recent trades and watchlists for the signed-in VMI account only. Admin still needs both passwords and can view only the admin workspace here. No samples, live quotes, IBKR, AI, or trading. New backups appear after the deployment picks up the updated `main` branch; changes that never synced can't be shown.
