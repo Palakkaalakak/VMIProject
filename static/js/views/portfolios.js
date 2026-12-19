@@ -192,6 +192,8 @@ const HISTORY_METRICS = {
   realized_pnl: ["Realised P&L", "Profit or loss already locked in by closing trades."],
   unrealized_pnl: ["Unrealised P&L", "Paper profit or loss on open positions at the historical mark."],
   total_return: ["Total return", "Investment gain or loss divided by paid-in capital. Deposits are not earnings."],
+  total_return_with_dividends: ["Total return incl. dividends", "Investment gain plus dividends received, divided by paid-in capital. Dividends are not added to cash."],
+  dividends: ["Dividends received", "Dividends the stocks paid while the portfolio held them, added up since the start."],
   drawdown: ["Drawdown", "How far equity is below its highest point in this date range. Zero means a peak."],
 };
 const historyKpi = (label, value) => `<div class="kpi"><span>${label}</span><b>${value}</b></div>`;
@@ -288,7 +290,7 @@ function historyCard(box, portfolio) {
     const a = rel && left.find((p) => p.day === common), b = rel && right.find((p) => p.day === common);
     const comparable = a?.equity > 0 && b?.equity > 0;
     const keys = Object.keys(HISTORY_METRICS).filter((key) => metrics.has(key));
-    const percent = (key) => ["total_return", "drawdown"].includes(key) || (rel && key === "equity");
+    const percent = (key) => ["total_return", "total_return_with_dividends", "drawdown"].includes(key) || (rel && key === "equity");
     const mixed = keys.some(percent) && keys.some((key) => !percent(key));
     const groups = keys.map((key) => {
       const relative = rel && key === "equity", pct = percent(key), format = pct ? pct2 : fmt.money;
@@ -370,6 +372,8 @@ function historyCard(box, portfolio) {
       performance.setRange({ start: first.day, end: last.day });
       stats.innerHTML = `<div class="kpis">${historyKpi("Ending equity", fmt.money(last.equity))}
         ${historyKpi("Range return", pct2(data.period_return))}${historyKpi("CAGR (time-weighted)", pct2(data.cagr))}
+        ${historyKpi("Range return incl. dividends", pct2(data.period_return_with_dividends))}${historyKpi("CAGR incl. dividends", pct2(data.cagr_with_dividends))}
+        ${historyKpi("Dividends (range)", fmt.money(data.range_dividends))}
         ${historyKpi("Investment P&L (excl. deposits)", fmt.money(data.range_investment_pnl))}
         ${historyKpi("Deposits (range)", fmt.money(data.range_deposits))}${historyKpi("Max drawdown (range)", pct2(data.max_drawdown))}
         ${historyKpi("Days with cost estimates", data.estimated_days)}</div>
@@ -379,6 +383,7 @@ function historyCard(box, portfolio) {
         { key: "day", label: "Date (ET)", render: (p) => `<button type="button" class="small secondary" data-action="snapshot">${esc(p.day)}</button>` },
         numCol("equity", "Equity"), numCol("cash", "Cash"), numCol("free_cash", "Free cash"), numCol("market_value", "Market value"),
         numCol("realized_pnl", "Realised"), numCol("unrealized_pnl", "Unrealised"), numCol("total_return", "Return", pct2),
+        numCol("dividends", "Dividends"), numCol("total_return_with_dividends", "Return incl. div.", pct2),
         numCol("drawdown", "Drawdown", pct2), { key: "estimated_positions", label: "Estimated marks", cls: "num" },
       ], data.points.slice(-1000), { initialSort: { key: "day", desc: true }, actions: { snapshot: (p) => selectDay(p.day) } }));
       if (data.points.length > 1000) days.insertAdjacentHTML("afterbegin", `<p class="small muted">Showing the latest 1,000 rows. Narrow the range or download CSV for all rows.</p>`);

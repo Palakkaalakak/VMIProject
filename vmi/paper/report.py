@@ -82,10 +82,13 @@ def build(pid: int, start: date | None, end: date | None, benchmark: str | None 
     movement = f"{change} by {_money(abs(delta))}" if delta else change
     kpis = [("Ending equity", _money(last["equity"])), ("Change in equity", _money(delta)),
             ("External deposits", _money(report["range_deposits"])), ("Period return", _pct(report["period_return"])), ("CAGR (time-weighted)", _pct(report["cagr"])),
-            ("Investment P&L (excl. deposits)", _money(report["range_investment_pnl"])), ("Maximum drawdown", _pct(report["max_drawdown"]))]
+            ("Investment P&L (excl. deposits)", _money(report["range_investment_pnl"])), ("Maximum drawdown", _pct(report["max_drawdown"])),
+            ("Dividends received", _money(report["range_dividends"])), ("Return incl. dividends", _pct(report["period_return_with_dividends"])),
+            ("CAGR incl. dividends", _pct(report["cagr_with_dividends"]))]
     cards = ''.join(f'<div class="kpi">{label}<strong>{value}</strong></div>' for label, value in kpis)
     equity = [("Account equity", "#155b80", [p["equity"] for p in points])]
-    returns = [("Portfolio return", "#155b80", [p["period_return"] for p in points])]
+    returns = [("Portfolio return", "#155b80", [p["period_return"] for p in points]),
+               ("Portfolio return incl. dividends", "#2e7d32", [p["period_return_with_dividends"] for p in points])]
     bm = report["benchmark"]
     benchmark_text = ""
     if bm:
@@ -139,5 +142,6 @@ def build(pid: int, start: date | None, end: date | None, benchmark: str | None 
 <p>Stock charts show price moves, not your investment returns. The dollar contribution includes position value changes and actual buy/sell cash flows and fees. It includes positions sold during the period.</p>
 <div class="stocks">{''.join(stock_panels) or '<p>No stocks were held or traded during the range.</p>'}</div></section>
 <section><h2>How to read this report</h2><p>Positions and cash are replayed from effective trade dates, including admin corrections and Backdater fills. Stock prices use eligible daily closes; recorded marks may be used where applicable. Where prices are unavailable, account valuations may use cost: {report['estimated_days']} day(s) in this range include a cost estimate.</p>
-<p>Portfolio period return uses equity immediately before the range. Stocks and benchmarks use the last eligible close before the range, or the first available close in the range; dividends are not included in these comparison lines. A benchmark is context, not a recommended investment.</p></section>
+<p>Dividends are counted on each ex-dividend date for the shares held the day before, worked out from the trades; they are shown alongside the returns and are not added to cash.</p>
+<p>Portfolio period return uses equity immediately before the range. Stocks and benchmarks use the last eligible close before the range, or the first available close in the range; the stock and benchmark comparison lines are price-only. A benchmark is context, not a recommended investment.</p></section>
 </main></body></html>'''

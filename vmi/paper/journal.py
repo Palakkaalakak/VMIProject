@@ -258,9 +258,41 @@ def _valuation(state: ledger.Replay, starting_cash: float, cutoff: datetime, clo
     return out
 
 
+def _dividend_flows(rows: list, starting_cash: float, symbols: set[str], end: date,
+                    dividends_fn: Callable | None) -> tuple[list[date], list[float]]:
+    """Cumulative dividends the portfolio earned, by ex-date: shares held at the end of the day before each ex-date times
+    the per-share amount. Read-only (not booked into cash). Uses the same split basis as the daily closes."""
+    if dividends_fn is None or not symbols:
+        return [], []
+
+    def load(sym):
+        try:
+            return sym, [(date.fromisoformat(str(x["date"])[:10]), float(x["amount"])) for x in dividends_fn(sym) or []
+                         if x.get("amount")]
+        except Exception:
+            return sym, []
+
+    names = sorted(symbols)
+    with WorkspaceExecutor(max_workers=min(8, len(names))) as pool:
+        events = sorted((d, sym, amt) for sym, rows_ in pool.map(load, names) for d, amt in rows_ if d <= end)
+    if not events:
+        return [], []
+    state, i, total, days, cum = ledger.Replay(starting_cash), 0, 0.0, [], []
+    for ex, sym, amt in events:
+        while i < len(rows) and rows[i][0].date() < ex:
+            state.apply(rows[i][1])
+            i += 1
+        held = sum(p.qty for p in state.positions.values() if p.sec_type == "STK" and p.symbol == sym and p.qty > 0)
+        if held:
+            total += held * amt
+            days.append(ex)
+            cum.append(total)
+    return days, cum
+
+
 def history(pid: int, start: date | None = None, end: date | None = None, *, history_fn: Callable | None = None,
             include_positions: bool = False, now: datetime | None = None, include_performance: bool = False,
-            benchmark: str | None = None, include_attribution: bool = False) -> dict:
+            benchmark: str | None = None, include_attribution: bool = False, dividends_fn: Callable | None = None) -> dict:
     """Read-only daily timeline. Replaying orders once keeps past corrections immediately visible everywhere."""
     now = (now or datetime.now(ET)).astimezone(ET)
     end = end or now.date()
@@ -284,6 +316,16 @@ def history(pid: int, start: date | None = None, end: date | None = None, *, his
     if benchmark and (not include_performance or benchmark not in BENCHMARKS):
         raise ValueError("Choose SPY, QQQ or VTI as the benchmark.")
     closes = _closes(symbols | ({benchmark} if benchmark else set()), history_fn)
+    if dividends_fn is None and history_fn is None:  # live prices: live dividends too (tests pass their own)
+        from vmi.data import market
+        dividends_fn = market.dividends
+    every_stock = {row["symbol"] for _, row in rows if row.get("sec_type") == "STK"}
+    div_days, div_cum = _dividend_flows(rows, port["starting_cash"], every_stock, end, dividends_fn)
+
+    def divs_to(day: date) -> float:
+        k = bisect_right(div_days, day)
+        return div_cum[k - 1] if k else 0.0
+
     opening_values = {}
     opening_day = start - timedelta(days=1) if start > date.min else None
     opening_point = (_valuation(state, port["starting_cash"], _end_of_day(opening_day), closes, observed,
@@ -295,6 +337,8 @@ def history(pid: int, start: date | None = None, end: date | None = None, *, his
     flows: dict[str, float] = defaultdict(float)
     stock_pnl = {sym: [] for sym in sorted(symbols)} if include_performance else {}
     previous, nav, peak, range_deposits, points = opening, 1.0, 1.0, 0.0, []
+    opening_divs = divs_to(opening_day) if opening_day else 0.0
+    previous_d, nav_d = opening + opening_divs, 1.0
     funded_from = opening_day if opening > 0 and opening_day and opening_day >= first else None
     annualizable = True
     for n in range((end - start).days + 1):
@@ -330,13 +374,25 @@ def history(pid: int, start: date | None = None, end: date | None = None, *, his
         range_deposits += day_deposits
         previous = equity
         peak = max(peak, nav)
-        point.update(drawdown=1 - nav / peak, period_return=nav - 1, deposits_today=day_deposits)
+        cum_divs = divs_to(at.date())
+        if (base_d := previous_d + day_deposits) > 0:
+            nav_d *= (equity + cum_divs) / base_d
+        previous_d = equity + cum_divs
+        contributed = point["capital_contributed"]
+        point.update(drawdown=1 - nav / peak, period_return=nav - 1, deposits_today=day_deposits, dividends=cum_divs,
+                     total_return_with_dividends=(equity + cum_divs - contributed) / contributed if contributed else None,
+                     period_return_with_dividends=nav_d - 1)
         points.append(point)
     period_return = points[-1]["period_return"] if opening > 0 or range_deposits > 0 else None
     elapsed_days = (end - funded_from).days if funded_from is not None else 0
     cagr = (math.expm1(math.log(nav) * 365.2425 / elapsed_days)
             if elapsed_days >= 365 and annualizable and math.isfinite(nav) and nav > 0 else None)
-    report = {"source": HISTORY_SOURCE, "timezone": "America/New_York", "first_day": str(first), "points": points,
+    cagr_d = (math.expm1(math.log(nav_d) * 365.2425 / elapsed_days)
+              if elapsed_days >= 365 and annualizable and math.isfinite(nav_d) and nav_d > 0 else None)
+    report = {"range_dividends": points[-1]["dividends"] - opening_divs, "dividends_total": points[-1]["dividends"],
+              "period_return_with_dividends": points[-1]["period_return_with_dividends"] if period_return is not None else None,
+              "cagr_with_dividends": cagr_d,
+              "source": HISTORY_SOURCE, "timezone": "America/New_York", "first_day": str(first), "points": points,
               "period_return": period_return, "cagr": cagr, "cagr_days": elapsed_days,
               "range_investment_pnl": points[-1]["equity"] - opening - range_deposits,
               "range_deposits": range_deposits, "max_drawdown": max(p["drawdown"] for p in points),
