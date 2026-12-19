@@ -248,6 +248,18 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
     tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
     cols = {r[1] for r in db.execute("pragma table_info(portfolios)")}
     ports, hits, trades, movers, unpriced = [], {}, [], {}, set()
+    # Intrinsic values: the portfolio's own tranche plan first, else the first watchlist that has one
+    plan_iv, watch_iv, watch = {}, {}, []
+    if "tranche_plans" in tables and "intrinsic_value" in {r[1] for r in db.execute("pragma table_info(tranche_plans)")}:
+        for r in db.execute("select portfolio_id, symbol, intrinsic_value from tranche_plans where intrinsic_value > 0"):
+            plan_iv[(r[0], r[1])] = float(r[2])
+    if "watch_items" in tables and "watchlists" in tables:
+        for r in db.execute("select w.name, i.symbol, i.intrinsic_value from watch_items i join watchlists w "
+                            "on w.id = i.watchlist_id order by w.id, i.symbol"):
+            iv = float(r[2]) if r[2] and float(r[2]) > 0 else None
+            if iv:
+                watch_iv.setdefault(r[1], iv)
+            watch.append(dict(list=r[0].strip(), sym=r[1], iv=iv))
     for p in db.execute("select * from portfolios order by id"):
         if p["name"].strip().lower() in skip:
             continue
@@ -284,6 +296,8 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
                              day=day, gain=(mv - cost) / abs(cost) * 100 if cost else None, pnl=mv - cost,
                              realized=float(r["realized_pnl"] or 0) if "realized_pnl" in r.keys() else 0.0,
                              dday=mv - (ref or last) * qty * mult))
+            iv = (plan_iv.get((pid, r["symbol"])) or watch_iv.get(r["symbol"])) if stk else None
+            rows[-1].update(iv=iv, val=(last / iv - 1) * 100 if iv and last else None)
             if stk and day is not None and how == "live":
                 movers[r["symbol"]] = (day, last)
         deposits = sum(float(x[0] or 0) for x in db.execute(
@@ -340,14 +354,22 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
     tday = sum(x["dday"] for x in ports)
     tpaid = sum(x["paid"] for x in ports)
     starts = [x["start"] for x in ports if x["start"]]
-    bench_ytd = {}
+    bench_ytd, bench_day = {}, {}
     for b in ("SPY", "QQQ"):
         try:
-            last, base = quote(b, mode)[0], close_on(b, f"{now.year - 1}-12-31")
+            last, ref = px(b)
+            bench_day[b] = (last / ref - 1) * 100 if last and ref else None
+        except Exception:
+            bench_day[b] = None
+        try:
+            last, base = px(b)[0], close_on(b, f"{now.year - 1}-12-31")
             bench_ytd[b] = (last / base - 1) * 100 if last and base else None
         except Exception:
             bench_ytd[b] = None
-    return dict(now=now, mode=mode, bench_ytd=bench_ytd, label={"live": "market open", "pre": "pre-market", "close": "after close"}[mode],
+    for w in watch:  # price vs intrinsic value for every watchlist stock with one
+        last = px(w["sym"])[0] if w["iv"] else None
+        w.update(price=last, val=(last / w["iv"] - 1) * 100 if last and w["iv"] else None)
+    return dict(now=now, mode=mode, bench_ytd=bench_ytd, bench_day=bench_day, watch=watch, label={"live": "market open", "pre": "pre-market", "close": "after close"}[mode],
                 since=since, ports=ports, hits=hits, trades=trades, movers=movers, unpriced=unpriced,
                 any_opt=any(not r["stk"] for x in ports for r in x["rows"]),
                 total=dict(eq=tot, dday=tday, day_pct=tday / (tot - tday) * 100 if tot - tday else None, paid=tpaid,
@@ -411,6 +433,30 @@ def levels_text(d: dict) -> str:
     return "\n".join(out + ([] if d["hits"] else ["- None"]))
 
 
+def val_word(v) -> str:
+    """Price vs intrinsic value: +12% over / 8% under."""
+    return "" if v is None else (f"{v:.0f}% over IV" if v >= 0.5 else f"{-v:.0f}% under IV" if v <= -0.5 else "at IV")
+
+
+def valuation_text(d: dict) -> str:
+    """Price vs intrinsic value for each watchlist stock and each holding, for az3."""
+    out = ["", "**Valuation (price vs intrinsic value)**"]
+    for x in d["ports"]:
+        rows = [r for r in x["rows"] if r["stk"] and r.get("val") is not None]
+        if rows:
+            out.append(f"_{x['name'].strip()} holdings_")
+            out += [f"- {r['sym']}: ${r['price']:,.2f} vs IV {r['iv']:g}, {val_word(r['val'])}" for r in sorted(rows, key=lambda r: r["val"])]
+    lists: dict[str, list] = {}
+    for w in d.get("watch", []):
+        lists.setdefault(w["list"], []).append(w)
+    for name, items in lists.items():
+        out.append(f"_{name} watchlist_")
+        for w in sorted(items, key=lambda w: (w["val"] is None, w["val"] or 0)):
+            out.append(f"- {w['sym']}: " + (f"${w['price']:,.2f} vs IV {w['iv']:g}, {val_word(w['val'])}" if w["val"] is not None
+                                            else f"IV {w['iv']:g}, no price" if w["iv"] else "no IV"))
+    return "\n".join(out)
+
+
 def supports_text(db, skip: set[str]) -> str:
     """Full support/buy levels per portfolio and the watchlists, for az3 (not the PDF)."""
     tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
@@ -455,6 +501,7 @@ def main(argv=None):
     ap.add_argument("--mode", choices=["auto", "live", "pre", "close"], default="auto")
     ap.add_argument("--out", default=str(ROOT / "az3"))
     ap.add_argument("--report-out", default="", help="PDF report, base64 (e.g. az5)")
+    ap.add_argument("--brief-out", default="", help="one-page bite-sized PDF, base64 (e.g. az6)")
     ap.add_argument("--levels-out", default=str(ROOT / "az4"), help="buy levels hit, same encoding")
     a = ap.parse_args(argv)
     key = os.environ.get("VMI_KEY", "")
@@ -465,12 +512,15 @@ def main(argv=None):
     d = analyse(db, {s.strip().lower() for s in a.skip}, session(now) if a.mode == "auto" else a.mode, now,
                 since=last_update(now - timedelta(hours=24)))
     text, levels = chat_text(d), levels_text(d)
-    text += "\n" + supports_text(db, {s.strip().lower() for s in a.skip})
+    text += "\n" + valuation_text(d) + "\n" + supports_text(db, {s.strip().lower() for s in a.skip})
     Path(a.out).write_text(base64.b64encode(text.encode()).decode() + "\n")
     Path(a.levels_out).write_text(base64.b64encode(levels.encode()).decode() + "\n")
     if a.report_out:
         from phone_report import render  # matplotlib + reportlab, only needed for the PDF
         Path(a.report_out).write_text(base64.b64encode(render(d)).decode() + "\n")
+    if a.brief_out:
+        from phone_report import render_brief
+        Path(a.brief_out).write_text(base64.b64encode(render_brief(d)).decode() + "\n")
     for x in d["ports"]:
         print(f"{x['name']}: start {x['start']:%Y-%m-%d}" if x["start"] else f"{x['name']}: no start date")
     print(f"Wrote az3: {len(text.splitlines())} lines")
