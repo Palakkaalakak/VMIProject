@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
-from math import isfinite
+from math import inf, isfinite
 from typing import Any, Iterable
 
 from sqlalchemy import select, update
@@ -178,6 +178,24 @@ def _replay_rows(s, pid: int) -> list[dict]:
     t = store.Trade
     q = select(t.id, t.ts, t.key, t.symbol, t.sec_type, t.side, t.qty, t.price, t.multiplier, t.fees, t.kind)
     return [dict(row) for row in s.execute(q.where(t.portfolio_id == pid)).mappings()] + _deposit_entries(s, pid)
+
+
+def buy_cash_budget(s, portfolio: store.Portfolio, when: datetime | None = None) -> float:
+    """Cash available for an added buy, without borrowing against later ledger entries or open puts."""
+    from vmi.paper.engine import reserved_cash
+
+    free = portfolio.cash - reserved_cash(portfolio)
+    if when is None or free <= 0:
+        return max(0.0, free)
+    cutoff = _ts(when)
+    cash = portfolio.starting_cash
+    lowest = inf
+    for row in _order(_replay_rows(s, portfolio.id)):
+        if _ts(row["ts"]) > cutoff:
+            lowest = min(lowest, cash)  # also check the balance immediately before the first later entry
+        cash += row["deposit"] if "deposit" in row else cash_delta(
+            row["side"], row["qty"], row["price"], row["multiplier"], row["fees"])
+    return max(0.0, min(free, lowest, cash))
 
 
 def deposits(pid: int) -> list[dict]:

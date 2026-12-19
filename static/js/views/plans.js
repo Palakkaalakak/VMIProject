@@ -52,6 +52,10 @@ async function draw(root, id) {
         </div></fieldset>
         <fieldset><legend>Automation defaults</legend><div class="grid">
           <label>When a plan follows the portfolio <select name="auto_trade"><option value="false" ${c.auto_trade ? "" : "selected"}>Notify me only</option><option value="true" ${c.auto_trade ? "selected" : ""}>Fill eligible paper orders</option></select></label>
+          <label>When cash is below a planned tranche <select name="leftover_cash_mode">
+            <option value="first" ${c.leftover_cash_mode !== "split" ? "selected" : ""}>Use it on the first eligible support</option>
+            <option value="split" ${c.leftover_cash_mode === "split" ? "selected" : ""}>Split it equally among eligible stocks</option></select>
+            <small>For automatic buys and the Backdater. The split uses one support per stock in the same check or historical session. Position limits and put collateral still apply.</small></label>
           <label>Live checks during regular hours only <select name="market_hours_only"><option value="true" ${c.market_hours_only ? "selected" : ""}>Yes</option><option value="false" ${c.market_hours_only ? "" : "selected"}>No</option></select></label>
           <label>Weekdays between buys at the same tranche <input name="tranche_cooldown_days" type="number" min="0" max="30" required value="${c.tranche_cooldown_days ?? 3}"><small>0 allows buys on consecutive sessions. The same level can fill at most once per session.</small></label>
           <label>Weekdays between buys at the second-last tranche <input name="second_last_cooldown_days" type="number" min="0" max="30" value="${c.second_last_cooldown_days ?? ""}"><small>Blank uses the wait above. Applies to each stock's second-lowest buy level (3rd of 4, 4th of 5).</small></label>
@@ -124,6 +128,7 @@ async function draw(root, id) {
       await api.savePfSettings(id, { auto_trade: f.auto_trade.value === "true", sizing_mode: f.sizing_mode.value, watchlist_id: num(f.watchlist_id.value),
         ...(f.manual_allocation.disabled ? {} : { manual_allocation: num(f.manual_allocation.value) }),
         ...(f.target_positions.disabled ? {} : { target_positions: +f.target_positions.value }),
+        leftover_cash_mode: f.leftover_cash_mode.value,
         rebalance_cooldown_days: f.rebalance_cooldown_days.valueAsNumber,
         tranches: +f.tranches.value, dynamic_tranches: f.dynamic_tranches.value === "true", market_hours_only: f.market_hours_only.value === "true", backfill: f.backfill.value === "true", first_tranche_twice: f.first_tranche_twice.checked, tranche_cooldown_days: +f.tranche_cooldown_days.value, second_last_cooldown_days: f.second_last_cooldown_days.value === "" ? null : +f.second_last_cooldown_days.value });
       toast("Defaults saved", "ok"); await draw(root, id);

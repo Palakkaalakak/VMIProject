@@ -411,14 +411,13 @@ def test_backdater_one_timeline_in_order_of_hits_with_limited_cash(pid):
             "CCC": _day_bars([(110, 105), (110, 105), (99, 98)]),      # last day, gap at the open
             "DDD": _day_bars([(110, 105), (110, 105), (101, 99)])}     # last day, 1% drop
     r = autotrade.backdate(pid, 30, history_fn=hist.get)
-    assert [e["symbol"] for e in r["events"]] == ["BBB", "CCC"]
-    assert "no cash" in r["reasons"]["DDD"][0] and "no cash" in r["reasons"]["AAA"][0]
-    assert all(p["buy_levels"][0]["status"] == "pending" for p in autotrade.get_plans(pid) if p["symbol"] in ("AAA", "DDD"))
-    with store.session() as s:                                          # a later run with more cash still fills them
-        s.get(store.Portfolio, pid).starting_cash = 500_000
-        s.commit()
+    assert [e["symbol"] for e in r["events"]] == ["BBB", "CCC", "DDD"]
+    ddd = next(t for t in _trades(pid) if t["symbol"] == "DDD")
+    assert ddd["qty"] * ddd["price"] == pytest.approx(20_000, abs=0.04)
+    assert next(p for p in autotrade.get_plans(pid) if p["symbol"] == "AAA")["buy_levels"][0]["status"] == "pending"
+    ledger.correct_starting_cash(pid, 500_000, "correct starting balance")
     r = autotrade.backdate(pid, 30, history_fn=hist.get)
-    assert [e["symbol"] for e in r["events"]] == ["DDD", "AAA"]
+    assert [e["symbol"] for e in r["events"]] == ["AAA"]
 
 
 def test_backdater_creates_plans_and_fills_each_support_when_first_hit(pid):
@@ -479,11 +478,12 @@ def test_backdater_retries_after_sell_and_uses_updated_holdings(pid):
     autotrade.upsert_plan(pid, "AAA", sell_levels=[{"price": 100, "fraction": 0.5}, {"price": 105, "fraction": 0.5}])
     autotrade.upsert_plan(pid, "BBB", buy_levels=[100], allocation=50_000)
 
-    r = autotrade.backdate(pid, 30, history_fn=lambda sym: bars)
+    buy_bars = bars.copy()
+    buy_bars.iloc[0] = [102, 104, 101, 102]  # no buy on the first day
+    r = autotrade.backdate(pid, 30, history_fn=lambda sym: bars if sym == "AAA" else buy_bars)
     assert [e["event"] for e in r["events"]] == ["backfill_sell", "backfill_sell", "backfill_buy"]
     assert all(e["day"] == str(bars.index[1].date()) for e in r["events"])
     assert sorted(t["qty"] for t in _trades(pid) if t["side"] == "SELL") == [175, 350]
-    assert "no cash" in r["reasons"]["BBB"][0]
     assert ledger.verify(pid)["ok"]
 
 
@@ -618,8 +618,10 @@ def test_recovery_does_not_spend_reserved_cash_or_settle_options(pid, monkeypatc
     monkeypatch.setattr(engine, "_mark", lambda *args: 100)
     bars = pd.DataFrame([{"open": 100, "high": 105, "low": 94}], index=["2026-11-18"])
     result = autotrade.backdate(pid, 10, mode="additive", now=now, history_fn=lambda _: bars)
-    assert result["buys"] == 0 and len(_trades(pid)) == 1
-    assert "insufficient free cash" in result["reasons"]["AAA"][0]
+    assert result["buys"] == 1
+    buy = next(t for t in _trades(pid) if t["symbol"] == "AAA")
+    assert buy["qty"] * buy["price"] == pytest.approx(4100, abs=0.01)
+    assert 96_000 <= ledger.verify(pid)["cash_stored"] < 96_000.01
 
 
 def test_recovery_clears_old_gap_schedule_and_checks_execution_price_iv(pid):
@@ -689,3 +691,71 @@ def test_rebalance_cooldown_uses_the_proposed_fill_time(pid):
     assert any("no-buy period" in reason for reason in replay["reasons"]["AAA"])
     engine.trade_stock(pid, "AAA", "BUY", qty=1, quote=quote(94)("AAA"), ts=trimmed_at + timedelta(days=2))
     assert ledger.verify(pid)["ok"]
+
+
+@pytest.mark.parametrize("path", ["live", "routine", "full", "additive", "update"])
+@pytest.mark.parametrize("cash_mode, expected", [("first", {"BBB": 1000}), ("split", {"AAA": 500, "BBB": 500})])
+def test_auto_buys_use_residual_after_previous_fills(pid, path, cash_mode, expected):
+    from sqlalchemy import select
+
+    now = datetime(2026, 11, 20, 20, tzinfo=timezone.utc)
+    autotrade.update_settings(pid, {"auto_trade": True, "leftover_cash_mode": cash_mode})
+    assert autotrade.settings(pid)["leftover_cash_mode"] == cash_mode
+    for sym, support in (("AAA", 95), ("BBB", 98), ("ABOVE_IV", 100)):
+        autotrade.upsert_plan(pid, sym, allocation=5_000, intrinsic_value=80 if sym == "ABOVE_IV" else 120,
+                              buy_levels=[{"price": support, "fraction": .25}, {"price": 85, "fraction": .25}])
+    for sym, qty, price in (("AAA", 12.5, 100), ("BBB", 12.5, 100), ("OTHER", 955, 100)):
+        ledger.add_trade(pid, {"symbol": sym, "side": "BUY", "qty": qty, "price": price,
+                               "ts": "2026-11-06T18:00:00Z"}, reason="seed existing portfolio")
+    for sym, support in (("AAA", 95), ("BBB", 98)):
+        for price, stamp in ((support, "2026-11-09T18:00:00Z"), (85, "2026-11-10T18:00:00Z")):
+            # Keep both levels already marked filled while leaving room below the position cap.
+            ledger.add_trade(pid, {"symbol": sym, "side": "BUY", "qty": 250 / price, "price": price, "ts": stamp},
+                             reason="seed an earlier support fill")
+    with store.session() as s:
+        for plan in s.scalars(select(store.TranchePlan)):
+            plan.last_checked = datetime(2026, 11, 19, 18, tzinfo=timezone.utc)
+        s.commit()
+    bars = pd.DataFrame([{"open": 100, "high": 102, "low": 90, "close": 94}], index=["2026-11-19"])
+    if path == "live":
+        events = autotrade.run(pid, quote_fn=quote(94), history_fn=no_history, in_session=lambda: True, now=now)
+        if cash_mode == "first":  # simultaneous live hits use symbol order; replay uses distance from the open
+            expected = {"AAA": 1000}
+    elif path == "routine":
+        events = autotrade.run(pid, quote_fn=quote(105), history_fn=lambda _: bars, in_session=lambda: True, now=now)
+    else:
+        events = autotrade.backdate(pid, 1, mode=path, history_fn=lambda _: bars, now=now)["events"]
+    trades = {t["symbol"]: t["qty"] * t["price"] for t in _trades(pid) if t["source"] in ("auto", "auto-backfill")}
+    assert [e for e in events if e["event"] == "error"] == []
+    assert trades == pytest.approx(expected, abs=0.01)
+    result = ledger.verify(pid)
+    assert result["ok"] and -1e-8 <= result["cash_stored"] < 0.02
+
+
+def test_split_redistributes_unused_share_and_rejects_invalid_mode(pid):
+    now = datetime(2026, 11, 20, 20, tzinfo=timezone.utc)
+    with pytest.raises(autotrade.PlanError, match="Leftover cash"):
+        autotrade.update_settings(pid, {"leftover_cash_mode": "invalid"})
+    autotrade.update_settings(pid, {"auto_trade": True, "backfill": False, "leftover_cash_mode": "split"})
+    ledger.add_trade(pid, {"symbol": "OTHER", "side": "BUY", "qty": 990, "price": 100,
+                           "ts": "2026-11-06T18:00:00Z"}, reason="seed existing portfolio")
+    autotrade.upsert_plan(pid, "AAA", allocation=1250, buy_levels=[95])
+    autotrade.upsert_plan(pid, "BBB", allocation=200, buy_levels=[95])
+    autotrade.upsert_plan(pid, "CCC", allocation=1250, buy_levels=[95], status="paused")
+    autotrade.run(pid, quote_fn=quote(94), in_session=lambda: True, now=now)
+    assert {t["symbol"]: t["qty"] * t["price"] for t in _trades(pid) if t["source"] == "auto"} == pytest.approx(
+        {"AAA": 800, "BBB": 200}, abs=0.01)
+
+
+def test_backdater_residual_respects_later_ledger_low_before_deposit(pid):
+    now = datetime(2026, 11, 20, 20, tzinfo=timezone.utc)
+    ledger.add_trade(pid, {"symbol": "OTHER", "side": "BUY", "qty": 990, "price": 100,
+                           "ts": "2026-11-18T18:00:00Z"}, reason="existing buy after missed support")
+    ledger.add_deposit(pid, 10_000, datetime(2026, 11, 19, 18, tzinfo=timezone.utc))
+    autotrade.upsert_plan(pid, "AAA", auto=True, allocation=1250, buy_levels=[95])
+    bars = pd.DataFrame([{"open": 100, "high": 102, "low": 94, "close": 95}], index=["2026-11-17"])
+    result = autotrade.backdate(pid, 5, mode="additive", now=now, history_fn=lambda _: bars)
+    assert result["buys"] == 1
+    buy = next(t for t in _trades(pid) if t["symbol"] == "AAA")
+    assert buy["qty"] * buy["price"] == pytest.approx(1000, abs=0.01)
+    assert ledger.verify(pid)["lowest_cash"]["cash"] >= 0

@@ -34,6 +34,10 @@ server rather than a Workers app. Without IB the app still works, falling back t
 Settings come from environment variables or `.env` with the `VMI_` prefix (see `vmi/config.py`): `VMI_IB_HOST`,
 `VMI_IB_PORT`, `VMI_IB_CLIENT_ID`, `VMI_IB_PORTAL_WORKERS`, `VMI_SEC_USER_AGENT`, `VMI_PORT`, …
 
+Under **Plans → Sizing and automation defaults**, set what happens when free cash falls below the next eligible
+paper tranche: use it on the first support (default), or split it across eligible stocks in the same live check or
+historical session. This also applies to the Backdater. Position limits, cooldowns, and reserved put collateral still apply.
+
 ## Accounts and shared data
 
 VMI asks you to sign in or create an account every time you open it. The browser remembers only the last username;
