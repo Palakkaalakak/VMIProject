@@ -7,51 +7,75 @@ import { state, refreshPortfolios } from "../state.js";
 export async function render(root, params = {}) {
   if (!state.portfolios.length) await refreshPortfolios();
   root.innerHTML = `
-    <section class="card">
-      <form id="opt-form" class="inline">
-        <input id="opt-symbol" placeholder="Ticker" value="${esc(params.symbol || "")}" required>
-        <select id="opt-exp"><option value="">nearest ~30 DTE</option></select>
-        <select id="opt-right"><option value="P">Puts (CSP)</option><option value="C">Calls (CC)</option><option value="">Both</option></select>
-        <label>Strike window <select id="opt-width"><option value="0.15">±15%</option><option value="0.3" selected>±30%</option><option value="0.5">±50%</option></select></label>
-        <button class="primary">Load chain</button>
-        <button type="button" id="opt-suggest" class="secondary">Review this ticker</button>
-        <a class="button" href="#/optionbook">Option book (saved payoff graphs)</a>
-      </form>
-      <p class="small muted">VMI rules: sell cash-secured puts at strikes on your buy levels / below IV on stocks you want to own; covered calls only above your cost and IV-relevant resistance.</p>
+    <header class="card options-header"><div class="inline"><div><p class="options-eyebrow">PAPER TRADING</p><h2>Options</h2></div><span class="spacer"></span>
+      <a href="#/optionbook">Saved payoffs →</a></div>
+      <div class="options-nav" role="group" aria-label="Options workspace">
+        <button type="button" data-option-view="screen">Find contracts</button>
+        <button type="button" data-option-view="chain">Option chain</button>
+        <button type="button" data-option-view="monitor">Portfolio monitor</button>
+      </div></header>
+    <section class="card" data-option-panel="screen">
+      <h3>Find contracts that fit your rules</h3>
+      <p class="muted">Pick a watchlist and define the puts or calls you would sell. This screen does not change alerts or place trades.</p>
+      <div id="opt-scan-controls"></div><div id="opt-scan-results" aria-live="polite"></div>
     </section>
-    <section class="card" id="opt-watchlists">
-      <h3>Options opportunities · paper portfolio</h3>
-      <p class="muted">Review liquid contracts at planned stock entry prices or on slower-growing holdings with shares available. A scan or alert never places an order.</p>
+    <div data-option-panel="chain" hidden>
+      <section class="card"><h3>Option chain</h3>
+        <form id="opt-form" class="inline options-chain-form">
+          <label>Ticker <input id="opt-symbol" placeholder="e.g. AAPL" value="${esc(params.symbol || "")}" required></label>
+          <label>Expiration <select id="opt-exp"><option value="">Nearest ~30 days</option></select></label>
+          <label>Side <select id="opt-right"><option value="P">Puts</option><option value="C">Calls</option><option value="">Both</option></select></label>
+          <label>Strike window <select id="opt-width"><option value="0.15">±15%</option><option value="0.3" selected>±30%</option><option value="0.5">±50%</option></select></label>
+          <button class="primary">Load chain</button>
+          <label>Paper portfolio <select id="opt-review-portfolio">${portfolioChoices(Number(params.portfolio_id))}</select></label>
+          <button type="button" id="opt-suggest" class="secondary">Check sell eligibility</button>
+        </form>
+      </section><section id="opt-suggestions"></section>
+      <section class="card"><div id="opt-chain" class="muted">Enter a ticker to browse available contracts.</div></section>
+    </div>
+    <section class="card" id="opt-watchlists" data-option-panel="monitor" hidden>
+      <h3>Portfolio monitor</h3>
+      <p class="muted">Run the portfolio’s saved income screen or monitor it during US market hours. This is separate from your custom rules.</p>
       <div data-controls></div><div data-results aria-live="polite"></div>
-    </section>
-    <details id="opt-scan-panel" class="card">
-      <summary>Options scanner · editable presets</summary>
-      <div id="opt-scan-controls" class="muted"></div>
-      <div id="opt-scan-results" aria-live="polite"></div>
-    </details>
-    <section id="opt-suggestions"></section>
-    <section class="card"><div id="opt-chain" class="muted">Enter a ticker.</div></section>`;
+    </section>`;
+  let scannerReady, monitorReady;
+  function show(view) {
+    root.querySelectorAll("[data-option-view]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.optionView === view)));
+    root.querySelectorAll("[data-option-panel]").forEach((p) => { p.hidden = p.dataset.optionPanel !== view; });
+    if (view === "screen") scannerReady ||= setupScanner(root, params, (r) => {
+      $("#opt-symbol", root).value = r.symbol;
+      $("#opt-right", root).value = r.right;
+      $("#opt-suggestions", root).replaceChildren();
+      root._reviewGeneration = (root._reviewGeneration || 0) + 1;
+      root._selectedStrike = r.strike;
+      show("chain");
+      loadChain(root, r.symbol, r.expiry);
+      $("#opt-symbol", root).focus();
+    }).catch((e) => {
+      scannerReady = null; $("#opt-scan-controls", root).textContent = `${e.message}. Switch views and return to retry.`;
+    });
+    if (view === "monitor") monitorReady ||= setupWatchlistScan(root, params).catch((e) => {
+      monitorReady = null; $("[data-results]", root).textContent = `${e.message}. Switch views and return to retry.`;
+    });
+  }
+  root.querySelectorAll("[data-option-view]").forEach((b) => { b.onclick = () => show(b.dataset.optionView); });
+  show(params.symbol ? "chain" : "screen");
   const form = $("#opt-form", root);
   const sym = () => $("#opt-symbol", root).value.trim().toUpperCase();
   form.addEventListener("submit", (e) => { e.preventDefault(); run(e.submitter, () => loadChain(root, sym())); });
   $("#opt-symbol", root).addEventListener("change", () => {
-    $("#opt-exp", root).value = "";
+    root._chain = null;
+    root._selectedStrike = null;
+    root._chainGeneration = (root._chainGeneration || 0) + 1;
+    $("#opt-exp", root).innerHTML = '<option value="">Nearest ~30 days</option>';
+    $("#opt-chain", root).textContent = "Load the chain for this ticker.";
+    $("#opt-suggestions", root).replaceChildren();
+    root._reviewGeneration = (root._reviewGeneration || 0) + 1;
     loadExpirations(root, sym());
   });
+  for (const id of ["#opt-exp", "#opt-width"]) $(id, root).addEventListener("change", () => { if (sym()) loadChain(root, sym()); });
   $("#opt-right", root).addEventListener("change", () => root._chain && drawChain(root, root._chain));
   $("#opt-suggest", root).addEventListener("click", (e) => run(e.target, () => loadSuggestions(root, sym())));
-  const panel = $("#opt-scan-panel", root);
-  panel.addEventListener("toggle", async () => {
-    if (panel.open && !panel.dataset.ready) {
-      panel.dataset.ready = "loading";
-      try { await setupScanner(root, sym); panel.dataset.ready = "yes"; }
-      catch (e) {
-        delete panel.dataset.ready;
-        $("#opt-scan-controls", root).textContent = `Could not load presets: ${e.message}. Close and reopen to retry.`;
-      }
-    }
-  });
-  setupWatchlistScan(root, params).catch((e) => { $("[data-results]", root).textContent = e.message; });
   if (params.symbol && params.portfolio_id) {
     const contract = params.expiry && params.strategy && params.strike
       ? { expiry: params.expiry, strategy: params.strategy, strike: params.strike } : {};
@@ -59,110 +83,159 @@ export async function render(root, params = {}) {
     if (contract.strategy) $("#opt-right", root).value = contract.strategy === "CSP" ? "P" : "C";
     loadSuggestions(root, params.symbol, Number(params.portfolio_id), contract).catch((e) => toast(e.message, "error"));
     loadExpirations(root, params.symbol).then(() => {
-      if (contract.expiry) $("#opt-exp", root).value = contract.expiry;
+      const exp = $("#opt-exp", root);
+      if (contract.expiry && [...exp.options].some((o) => o.value === contract.expiry)) exp.value = contract.expiry;
     });
   } else if (params.symbol) {
-    loadChain(root, params.symbol.toUpperCase()).catch((e) => toast(e.message, "error"));
+    if (Number(params.strike) > 0) root._selectedStrike = Number(params.strike);
+    if (params.strategy) $("#opt-right", root).value = params.strategy === "CC" ? "C" : "P";
+    loadChain(root, params.symbol.toUpperCase(), /^\d{8}$/.test(params.expiry || "") ? params.expiry : null).catch((e) => toast(e.message, "error"));
   }
 }
 
-async function setupScanner(root, symbol) {
-  const controls = $("#opt-scan-controls", root);
-  controls.innerHTML = loading("Loading scanner presets…");
-  const [catalog, watchlists] = await Promise.all([api.optionScanPresets(), api.watchlists().catch(() => [])]);
-  controls.innerHTML = `<form id="opt-scan-form">
-    <div class="inline">
-      <label>Strategy <select name="strategy"><option value="CSP">Cash-secured puts</option><option value="CC">Covered calls</option></select></label>
-      <label>Preset <select name="preset">${Object.entries(catalog.presets).map(([key, p]) =>
-        `<option value="${esc(key)}" ${key === "balanced" ? "selected" : ""}>${esc(p.label)}</option>`).join("")}</select></label>
-      <button type="button" name="reset" class="secondary">Reset filters to preset</button>
-      <button class="primary">Scan ticker</button>
-    </div>
-    <p class="small" id="opt-scan-desc"></p>
-    <div class="inline">
-      <label>Expiry <select name="expiry_mode"><option value="auto">Auto: one expiry near 37 DTE</option><option value="selected">Use chain expiry above</option></select></label>
-      <label>Watchlist <select name="watchlist_id"><option value="">First matching watchlist</option>${watchlists.map((w) =>
-        `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join("")}</select></label>
-      <label id="opt-buy-target">Buy target ($) <input name="buy_target" type="number" min="0" step="any" placeholder="Watchlist"></label>
-      <label>Intrinsic value ($) <input name="intrinsic_value" type="number" min="0" step="any" placeholder="Watchlist"></label>
-      <label>IV rank override <input name="iv_rank" type="number" min="0" max="100" step="any" placeholder="IB history"></label>
-    </div>
-    <p class="small">Edit any filter below. Clear a numeric field to turn that filter off. IV rank is based on the underlying’s 52-week implied-volatility range, not a contract’s IV.</p>
-    <div class="inline" id="opt-scan-fields"></div>
-    <p class="small">Screens quoted contracts only. Check the chart setup, company quality, earnings, cash or shares and call cost basis separately. Results are not orders.</p>
+const STRATEGIES = { CSP: "Cash-secured puts", CC: "Covered calls" };
+const CONTRACT_FIELDS = ["min_dte", "max_dte", "min_otm", "max_otm", "min_delta", "max_delta"];
+const INCOME_FIELDS = ["min_strike", "max_strike", "min_premium", "min_monthly_yield", "max_spread", "min_open_interest"];
+const STOCK_FIELDS = ["max_target_distance", "limit_strike_to_target", "require_valuation", "min_iv_rank", "min_price", "min_market_cap_bn", "min_avg_volume", "allow_stale"];
+const LABELS = {
+  min_dte: "Min days to expiry", max_dte: "Max days to expiry", min_otm: "Min out of the money (%)", max_otm: "Max out of the money (%)",
+  min_delta: "Min absolute delta (0–100)", max_delta: "Max absolute delta (0–100)", min_monthly_yield: "Min 30-day yield (%)",
+  min_open_interest: "Min open interest", max_spread: "Max bid/ask spread (%)", min_premium: "Min bid per share ($)",
+};
+
+async function setupScanner(root, params, openChain) {
+  const controls = $("#opt-scan-controls", root), box = $("#opt-scan-results", root);
+  controls.innerHTML = loading("Loading watchlists and presets…");
+  const [catalog, lists] = await Promise.all([api.optionScanPresets(), api.watchlists()]);
+  controls.innerHTML = `<form id="opt-scan-form" class="option-builder">
+    <fieldset><legend>1. Choose what to sell</legend><div class="option-field-grid">
+      <label>Watchlist <select name="watchlist_id" required><option value="">Choose a watchlist…</option>${lists.map((w) =>
+        `<option value="${esc(w.id)}" ${String(w.id) === params.watchlist_id ? "selected" : ""}>${esc(w.name)} (${esc((w.count ?? 0) + (w.review_count ?? 0))})</option>`).join("")}</select></label>
+      <label>Strategy <select name="strategy">${Object.entries(STRATEGIES).map(([key, text]) => `<option value="${key}">${text}</option>`).join("")}</select></label>
+      <label>Starting preset <select name="preset"><option value="custom">Custom · no preset limits</option>${Object.entries(catalog.presets).map(([key, p]) =>
+        `<option value="${esc(key)}" ${key === "flexible" ? "selected" : ""}>${esc(p.label)}</option>`).join("")}</select></label>
+      <label>Exact expiration (optional) <input name="expiry" type="date"></label>
+    </div><p id="opt-scan-desc" class="small muted"></p>${lists.length ? "" : '<p>Create a <a href="#/watchlists">watchlist</a> to start screening.</p>'}</fieldset>
+    <fieldset><legend>2. Set your contract requirements</legend>
+      <div class="option-field-grid" data-contract></div>
+      <p class="small muted">Blank = no limit. Enter 30 for a delta of 0.30. The screen only looks for out-of-the-money contracts.</p>
+      <div class="option-field-grid" data-income></div>
+      <p class="small muted">Yield uses the bid, not the midpoint: bid ÷ put strike or stock price × 30 ÷ days to expiry. This is not a guaranteed fill or return.</p>
+      <details><summary>Stock, valuation &amp; quote filters</summary><div class="option-field-grid" data-stock></div></details>
+    </fieldset>
+    <fieldset><legend>3. Check paper collateral (optional)</legend><div class="option-field-grid">
+      <label>Paper portfolio <select name="portfolio_id"><option value="">No collateral check</option>${portfolioChoices(Number(params.portfolio_id))}</select></label>
+      <label data-min-contracts hidden>Minimum contracts <input type="number" name="min_contracts" min="1" max="100" value="1" required></label>
+      <label data-above-cost hidden><input type="checkbox" name="above_cost"> Require call strike at or above share cost</label>
+    </div><p class="small muted" data-collateral-hint></p></fieldset>
+    <div class="inline option-submit"><button type="submit" class="primary" ${lists.length ? "" : "disabled"}>Scan watchlist</button>
+      <button type="button" name="reset" class="secondary">Reset to preset</button><span class="small muted">Matches are candidates for review, not recommendations.</span></div>
   </form>`;
-  const form = $("#opt-scan-form", root);
-  const input = (key) => form.elements.namedItem(key);
-  const putOnly = (key) => ["max_target_distance", "limit_strike_to_target"].includes(key);
-  const fields = () => catalog.fields.filter((f) => input("strategy").value === "CSP" || !putOnly(f.key));
+  const form = $("#opt-scan-form", controls), input = (key) => form.elements.namedItem(key);
+  const fields = () => catalog.fields.filter((f) => input("strategy").value === "CSP" || !["max_target_distance", "limit_strike_to_target"].includes(f.key));
+  const collateral = () => {
+    const enabled = !!input("portfolio_id").value, calls = input("strategy").value === "CC";
+    $("[data-min-contracts]", form).hidden = input("min_contracts").disabled = !enabled;
+    $("[data-above-cost]", form).hidden = !(enabled && calls);
+    $("[data-collateral-hint]", form).textContent = !enabled ? "Without a portfolio, matches do not verify cash or shares." : calls ?
+      "Counts shares not already reserved by short calls. Each standard contract requires 100 shares." :
+      "Checks free cash against strike × 100 per contract, before fees. Each match is assessed independently.";
+  };
   function populate() {
-    const preset = catalog.presets[input("preset").value];
-    const values = preset.filters[input("strategy").value];
-    $("#opt-scan-desc", root).textContent = preset.description;
-    $("#opt-buy-target", root).hidden = input("strategy").value !== "CSP";
-    $("#opt-scan-fields", root).innerHTML = fields().map(({ key, label, boolean }) => `<label>${esc(label)} <input
-      name="${esc(key)}" ${boolean ? `type="checkbox" ${values[key] ? "checked" : ""}` :
-        `type="number" min="0" step="${key.endsWith("_dte") ? "1" : "any"}" value="${esc(values[key] ?? "")}" placeholder="Off"`}></label>`).join("");
-  }
-  input("strategy").addEventListener("change", populate);
-  input("preset").addEventListener("change", populate);
-  input("reset").addEventListener("click", populate);
-  populate();
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const ticker = symbol();
-    if (!ticker) return toast("Enter a ticker above", "error");
-    const box = $("#opt-scan-results", root);
-    const number = (key) => input(key).value === "" ? null : input(key).valueAsNumber || Number(input(key).value);
-    const expiry = input("expiry_mode").value === "selected" ? $("#opt-exp", root).value : null;
-    if (expiry === "") return toast("Choose a chain expiration above or use Auto", "error");
-    const body = {
-      strategy: input("strategy").value, preset: input("preset").value, expiry,
-      watchlist_id: input("watchlist_id").value ? Number(input("watchlist_id").value) : null,
-      buy_target: input("strategy").value === "CSP" ? number("buy_target") : null,
-      intrinsic_value: number("intrinsic_value"), iv_rank: number("iv_rank"),
-      filters: Object.fromEntries(fields().map(({ key, boolean }) => [key, boolean ? input(key).checked : number(key)])),
+    const preset = catalog.presets[input("preset").value], values = preset?.filters[input("strategy").value] || {};
+    $("#opt-scan-desc", form).textContent = preset?.description || "Start with blank limits. Stale quotes remain excluded unless you enable them.";
+    const byKey = new Map(fields().map((f) => [f.key, f]));
+    const make = (key) => {
+      const f = byKey.get(key);
+      if (!f) return "";
+      const dte = key.endsWith("_dte"), pct = ["min_otm", "max_otm", "min_delta", "max_delta", "min_iv_rank", "max_target_distance"].includes(key);
+      const text = esc(LABELS[key] || f.label);
+      return f.boolean ? `<label class="option-check"><input name="${key}" type="checkbox" ${values[key] ? "checked" : ""}>${text}</label>` :
+        `<label>${text}<input name="${key}" type="number" min="${dte ? 1 : 0}" ${dte || pct ? `max="${dte ? 1095 : 100}"` : ""} step="${dte ? 1 : "any"}" value="${esc(values[key] ?? "")}" placeholder="No limit"></label>`;
     };
-    run(event.submitter, async () => {
-      box.innerHTML = loading(`Scanning ${ticker}…`);
-      try { drawScan(box, await api.scanOptions(ticker, body)); }
-      catch (e) { box.textContent = e.message; }
-    });
-  });
+    for (const [group, keys] of [["contract", CONTRACT_FIELDS], ["income", INCOME_FIELDS], ["stock", STOCK_FIELDS]]) $(`[data-${group}]`, form).innerHTML = keys.map(make).join("");
+    collateral();
+  }
+  input("strategy").onchange = populate;
+  input("preset").onchange = populate;
+  input("portfolio_id").onchange = collateral;
+  input("reset").onclick = populate;
+  populate();
+  let running = false;
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (running) return;
+    const btn = event.submitter, pid = Number(input("portfolio_id").value) || null;
+    const filters = Object.fromEntries(fields().map(({ key, boolean }) => [key, boolean ? input(key).checked : (input(key).value === "" ? null : input(key).valueAsNumber)]));
+    for (const pair of [["dte", "Days to expiry"], ["delta", "Delta"], ["otm", "Strike distance"], ["strike", "Strike"]]) {
+      const lo = filters[`min_${pair[0]}`], hi = filters[`max_${pair[0]}`];
+      if (lo != null && hi != null && lo > hi) { box.textContent = `${pair[1]}: minimum cannot exceed maximum.`; return; }
+    }
+    const body = { strategy: input("strategy").value, preset: input("preset").value === "custom" ? "flexible" : input("preset").value,
+      watchlist_id: Number(input("watchlist_id").value), portfolio_id: pid, expiry: input("expiry").value.replaceAll("-", "") || null,
+      filters, min_contracts: pid ? input("min_contracts").valueAsNumber : 1,
+      above_cost: !!pid && input("strategy").value === "CC" && input("above_cost").checked };
+    running = true; btn.disabled = true;
+    box.textContent = "Starting watchlist scan…";
+    try {
+      let job = await api.customWatchlistScan(body);
+      while (job.state === "running" && root.isConnected) {
+        box.textContent = `Scanned ${job.scanned} of ${job.total} tickers${job.current ? ` · checking ${job.current}` : ""}…`;
+        await new Promise((resolve) => setTimeout(resolve, 1100));
+        if (!root.isConnected) return;
+        job = await api.customWatchlistStatus(job.id);
+      }
+      if (job.state === "error") throw new Error(job.error);
+      if (root.isConnected) drawScan(box, job, pid, openChain);
+    } catch (e) { box.textContent = e.message; }
+    finally { running = false; btn.disabled = false; }
+  };
 }
 
-function drawScan(box, scan) {
-  box.innerHTML = `<h3>${esc(scan.symbol)} · ${esc(scan.strategy)}${scan.expiry ? ` · ${fmt.expiry(scan.expiry)} (${scan.dte} DTE)` : ""}</h3>
-    <p class="small">${scan.picks.length} matches / ${scan.checked} contracts checked${scan.source ? ` · ${esc(scan.source)}` : ""}
-    ${scan.iv_rank != null ? ` · underlying IV rank ${fmt.num(scan.iv_rank, 1)}` : ""}
-    ${scan.target_distance_pct != null ? ` · ${fmt.num(scan.target_distance_pct, 1)}% above buy target` : ""}</p>
-    ${scan.notes.map((note) => `<p class="note">${esc(note)}</p>`).join("")}`;
-  if (!scan.picks.length) return;
-  const cols = chainCols();
-  cols.splice(cols.findIndex((c) => c.key === "annualized_pct"), 0,
-    { key: "monthly_yield", label: "30-day yield", cls: "num", render: (r) => fmt.pct(r.monthly_yield, 2) });
-  box.appendChild(table(cols, scan.picks, {
-    initialSort: { key: "monthly_yield", desc: true },
-    actions: { sell: (r, b) => order(r, "SELL", b), buy: (r, b) => order(r, "BUY", b) },
-  }));
+function drawScan(box, scan, pid, openChain) {
+  const matched = scan.coverage.filter((r) => r.matches).length, incomplete = scan.coverage.filter((r) => r.incomplete).length;
+  box.innerHTML = `<div class="option-results"><h3>${esc(scan.watchlist)} · ${STRATEGIES[scan.strategy]}</h3>
+    <div class="kpis"><div class="kpi"><span>Stocks with matches</span><b>${matched} / ${scan.total}</b></div>
+    <div class="kpi"><span>Matching contracts</span><b>${scan.matches}</b></div><div class="kpi"><span>Contracts checked</span><b>${scan.checked}</b></div></div>
+    ${incomplete ? `<p class="note">Incomplete quote or expiration coverage for ${incomplete} ticker(s). See coverage below.</p>` : ""}
+    ${scan.picks.length < scan.matches ? `<p class="small muted">Showing up to 100 contracts per ticker and 500 overall, ranked by bid yield.</p>` : ""}
+    ${!pid ? '<p class="small muted">No paper collateral check was requested.</p>' : ""}<p class="small muted option-scroll-hint">Scroll the table to see all columns and open the chain.</p><div data-match-table></div></div>`;
+  $("[data-match-table]", box).appendChild(table([
+    { key: "symbol", label: "Stock" }, { key: "expiry", label: "Expiry", render: (r) => fmt.expiry(r.expiry) }, { key: "dte", label: "Days" },
+    { key: "strike", label: "Strike", render: (r) => fmt.money(r.strike) + (r.stale ? ' <span class="badge na">stale</span>' : "") },
+    { key: "otm_pct", label: "OTM", render: (r) => fmt.pct(r.otm_pct) }, { key: "delta", label: "Delta", render: (r) => fmt.num(r.delta, 2) },
+    { key: "bid", label: "Bid / share", render: (r) => fmt.money(r.bid) }, { key: "monthly_yield", label: "30-day bid yield", render: (r) => fmt.pct(r.monthly_yield, 2) },
+    { key: "spread_pct", label: "Spread", render: (r) => fmt.pct(r.spread_pct) }, { key: "open_interest", label: "Open interest", render: (r) => fmt.num(r.open_interest, 0) },
+    ...(pid ? [{ key: "max_contracts", label: "Capacity" }] : []),
+    { key: "source", label: "Source" }, { key: "actions", label: "", render: () => '<button type="button" class="secondary small" data-action="chain">Open chain</button>' },
+  ], scan.picks, { actions: { chain: openChain }, initialSort: { key: "monthly_yield", desc: true }, empty: scan.total ? "No contracts matched your rules." : "This watchlist is empty." }));
+  box.insertAdjacentHTML("beforeend", `<details class="option-coverage" ${scan.matches ? "" : "open"}><summary>Ticker-by-ticker coverage</summary><ul>${scan.coverage.map((r) =>
+    `<li><strong>${esc(r.symbol)}</strong> · ${r.matches} matches · ${r.expiries} expiries checked${r.notes.length ? ` · ${r.notes.map(esc).join(" ")}` : ""}</li>`).join("")}</ul></details>`);
 }
 
 async function loadExpirations(root, symbol) {
   if (!symbol) return;
   const exps = await api.expirations(symbol).catch(() => []);
-  $("#opt-exp", root).innerHTML = `<option value="">nearest ~30 DTE</option>` +
+  if ($("#opt-symbol", root).value.trim().toUpperCase() !== symbol.toUpperCase() || root._chain?.symbol === symbol.toUpperCase()) return;
+  $("#opt-exp", root).innerHTML = `<option value="">Nearest ~30 days</option>` +
     exps.map((e) => `<option value="${e}">${fmt.expiry(e)}</option>`).join("");
 }
 
-async function loadChain(root, symbol) {
+async function loadChain(root, symbol, selectedExpiry = null) {
   const box = $("#opt-chain", root);
   box.innerHTML = loading(`Loading ${symbol} chain…`);
-  const t0 = performance.now();
-  const c = await api.chain(symbol, $("#opt-exp", root).value || null, $("#opt-width", root).value);
-  c._clientMs = Math.round(performance.now() - t0);
+  root._chain = null;
+  const generation = root._chainGeneration = (root._chainGeneration || 0) + 1;
+  const expiry = selectedExpiry || $("#opt-exp", root).value || null;
+  let c;
+  try { c = await api.chain(symbol, expiry, $("#opt-width", root).value); }
+  catch (e) { if (generation === root._chainGeneration) box.textContent = e.message; return; }
+  if (generation !== root._chainGeneration) return;
   root._chain = c;
-  if (!$("#opt-exp", root).value && c.expirations?.length && $("#opt-exp", root).options.length <= 1) {
-    $("#opt-exp", root).innerHTML = c.expirations.map((e) => `<option value="${e}" ${e === c.expiry ? "selected" : ""}>${fmt.expiry(e)}</option>`).join("");
+  if (c.expirations?.length) {
+    const available = [...new Set([...c.expirations, c.expiry].filter(Boolean))].sort();
+    $("#opt-exp", root).innerHTML = '<option value="">Nearest ~30 days</option>' + available.map((e) =>
+      `<option value="${esc(e)}" ${e === c.expiry ? "selected" : ""}>${fmt.expiry(e)}</option>`).join("");
   }
   drawChain(root, c);
 }
@@ -171,9 +244,14 @@ function drawChain(root, c) {
   const right = $("#opt-right", root).value;
   const rows = (c.rows || []).filter((r) => !right || r.right === right);
   const box = $("#opt-chain", root);
-  box.innerHTML = `<p class="small">${esc(c.symbol)} spot <b>${fmt.money(c.spot)}</b> · expiry <b>${fmt.expiry(c.expiry)}</b> (${c.dte} DTE) ·
-    source ${esc(c.source)} · ${rows.length} rows · server ${c.ms} ms / total ${c._clientMs} ms</p>`;
-  box.appendChild(table(chainCols(), rows, {
+  box.innerHTML = `<h3>${esc(c.symbol)} <span class="muted">${fmt.money(c.spot)}</span></h3><p class="small muted"><b>${fmt.expiry(c.expiry)}</b> · ${c.dte} days to expiry · ${rows.length} contracts · ${esc(c.source)}</p>
+    <label class="small"><input type="checkbox" data-chain-greeks ${root._chainGreeks ? "checked" : ""}> Show greeks &amp; pricing details</label>`;
+  $("[data-chain-greeks]", box).onchange = (e) => { root._chainGreeks = e.target.checked; drawChain(root, c); };
+  const columns = chainCols().filter((col) => root._chainGreeks || !["theta", "prob_itm", "yield_pct", "annualized_pct", "breakeven", "iv", "mid", "spread_pct"].includes(col.key));
+  const selected = rows.find((r) => r.strike === root._selectedStrike);
+  if (selected) box.insertAdjacentHTML("beforeend", `<p class="note">From your scan: <strong>${fmt.money(selected.strike)} ${selected.right === "P" ? "put" : "call"}</strong> · bid ${fmt.money(selected.bid)} · ask ${fmt.money(selected.ask)}</p>`);
+  else if (root._selectedStrike) box.insertAdjacentHTML("beforeend", `<p class="note">The ${fmt.money(root._selectedStrike)} strike from your scan is not shown. Try widening the strike window or reloading quotes.</p>`);
+  box.appendChild(table(columns, rows, {
     initialSort: { key: "strike", desc: false },
     actions: { sell: (r, b) => order(r, "SELL", b), buy: (r, b) => order(r, "BUY", b) },
   }));
@@ -313,18 +391,20 @@ async function setupWatchlistScan(root, params) {
   await refresh();
 }
 
-async function loadSuggestions(root, symbol, pid = Number($("[name=portfolio]", root)?.value), contract = {}) {
+async function loadSuggestions(root, symbol, pid = Number($("#opt-review-portfolio", root)?.value), contract = {}) {
   if (!symbol || !pid) return toast("Enter a ticker and select a paper portfolio", "error");
   if (!state.portfolios.some((p) => p.id === pid)) return toast("This paper portfolio no longer exists", "error");
   const box = $("#opt-suggestions", root);
+  const generation = root._reviewGeneration = (root._reviewGeneration || 0) + 1;
   box.className = "card";
   box.innerHTML = loading("Checking current portfolio capacity and quotes…");
   try {
     const result = await api.optionReview(symbol.toUpperCase(), pid, contract);
+    if (generation !== root._reviewGeneration) return;
     showOpportunities(box, result, pid, true);
     box.insertAdjacentHTML("afterbegin", `<h3>${esc(symbol.toUpperCase())} · Portfolio review</h3>
       <p class="muted">Check the chart, earnings date, assignment price and available collateral before placing an order. Each row is evaluated independently.</p>`);
-  } catch (e) { box.textContent = e.message; }
+  } catch (e) { if (generation === root._reviewGeneration) box.textContent = e.message; }
 }
 
 function order(r, side, btn, pid) {

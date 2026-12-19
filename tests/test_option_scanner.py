@@ -240,3 +240,81 @@ def test_portfolio_screen_presets_save_widen_and_reset(temp_db):
     with pytest.raises(ValueError):
         opportunities.set_presets(pid, {"put_below_min": 30})
     assert opportunities.set_presets(pid, None)["presets"] == opportunities.PRESETS
+
+
+def test_custom_watchlist_scans_other_expiries_and_explains_rejections(temp_db, monkeypatch):
+    import time
+
+    from vmi.api.app import app
+    from vmi.paper import engine
+    from vmi.workspaces import workspace
+
+    monkeypatch.setattr(scanner, "_BATCH", {})
+    wid = service.create("First list")["id"]
+    other = service.create("Other list")["id"]
+    service.upsert_item(wid, "AAA", supports=[95], intrinsic_value=130)
+    service.upsert_item(wid, "BBB", supports=[95], intrinsic_value=130, stage="review")
+    service.upsert_item(other, "CCC")
+    pid = engine.create_portfolio("Cash", cash=10_000)["id"]
+    near, far = expiry(37), expiry(43)
+    calls = []
+    monkeypatch.setattr(chain, "expirations", lambda _: [near, far])
+    monkeypatch.setattr(market, "last_price", lambda sym: 100. if sym == "AAA" else None)
+
+    def snapshot(sym, exp, *, scope):
+        calls.append((sym, exp))
+        return {"source": "fixture", "rows": [
+            {"right": "P", "strike": 95., "bid": 1. if exp == near else 2., "ask": 2.1, "mid": 9., "delta": -.25},
+            {"right": "P", "strike": 90., "bid": 8., "ask": 8.1, "delta": -.25, "stale": True},
+            {"right": "P", "strike": 89., "bid": 3., "ask": 2.9, "delta": -.25},
+        ]}
+
+    monkeypatch.setattr(chain, "chain", snapshot)
+    client = TestClient(app)
+    url = "/api/options/custom-watchlist"
+    assert client.post(url, json={"watchlist_id": 999}).status_code == 404
+    assert client.post(url, json={"watchlist_id": wid, "strategy": "CC", "above_cost": True}).status_code == 422
+    assert client.post(url, json={"watchlist_id": wid, "filters": {"min_strike": 99, "max_strike": 95}}).status_code == 422
+
+    def completed(**kwargs):
+        body = {"watchlist_id": wid, "portfolio_id": pid, "filters": {"min_premium": 1.80, "min_monthly_yield": 1}, **kwargs}
+        start = client.post(url, json=body)
+        assert start.status_code == 202, start.text
+        job_id = start.json()["id"]
+        for _ in range(300):
+            job = client.get(f"{url}/{job_id}").json()
+            if job["state"] == "done":
+                return job
+            time.sleep(.01)
+        pytest.fail("Custom scan did not finish")
+
+    result = completed()
+    assert calls == [("AAA", near), ("AAA", far)]
+    assert result["total"] == 2 and result["matches"] == 1
+    row, = result["picks"]
+    assert row["expiry"] == far and row["max_contracts"] == 1
+    assert row["monthly_yield"] == pytest.approx(2 / 95 * 30 / 43)
+    assert "price unavailable" in result["coverage"][1]["notes"][0]
+    token = workspace.set("other-account")
+    try:
+        assert scanner.watchlist_status(result["id"]) is None
+    finally:
+        workspace.reset(token)
+    assert not completed(min_contracts=2)["picks"]
+    assert not completed(expiry=near)["picks"]
+    assert not engine.trades(pid) and not service.alerts()
+
+
+def test_custom_covered_calls_require_shares_and_respect_cost(quotes, monkeypatch):
+    monkeypatch.setattr(chain, "chain", lambda *a, **kw: {"source": "fixture", "rows": [
+        dict(right="C", strike=120, bid=2, ask=2.1, delta=.3),
+        dict(right="C", strike=125, bid=2.5, ask=2.6, delta=.25),
+    ]})
+    req = scanner.WatchlistScanRequest(strategy="CC", watchlist_id=1, filters={"min_delta": None, "min_monthly_yield": None})
+    capacity = dict(contracts=2, cost=122, min_contracts=2, above_cost=True)
+    args = dict(buy_levels=[], watchlist_iv=110, all_expiries=True, bid_only=True)
+    result = scanner.scan("TEST", req, scanner.effective_filters(req), capacity=capacity, **args)
+    assert {r["strike"] for r in result["picks"]} == {125}
+    assert all(r["max_contracts"] == 2 for r in result["picks"])
+    result = scanner.scan("TEST", req, scanner.effective_filters(req), capacity={**capacity, "contracts": 1}, **args)
+    assert not result["picks"] and "unreserved shares" in result["notes"][0]

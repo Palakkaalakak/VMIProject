@@ -3,12 +3,20 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
+from uuid import uuid4
 from datetime import date, datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from vmi.options import chain
+from vmi.workspaces import WorkspaceExecutor, workspace
+
+_BATCH_LOCK = threading.RLock()
+_BATCH_POOL = WorkspaceExecutor(max_workers=3, thread_name_prefix="custom-option-scan")
+_BATCH: dict = {}
+MAX_EXPIRIES = 8
 
 log = logging.getLogger(__name__)
 Strategy = Literal["CSP", "CC"]
@@ -29,6 +37,9 @@ class Filters(BaseModel):
     max_otm: Percent | None = Field(None, title="Maximum strike distance OTM (%)")
     min_delta: Percent | None = Field(None, title="Minimum absolute delta (0–100)")
     max_delta: Percent | None = Field(None, title="Maximum absolute delta (0–100)")
+    min_premium: Nonnegative | None = Field(None, title="Minimum bid per share ($)")
+    min_strike: Nonnegative | None = Field(None, title="Minimum strike ($)")
+    max_strike: Nonnegative | None = Field(None, title="Maximum strike ($)")
     min_monthly_yield: Nonnegative | None = Field(None, title="Minimum 30-day premium yield (%)")
     min_iv_rank: Percent | None = Field(None, title="Minimum 52-week underlying IV rank (0–100)")
     min_price: Nonnegative | None = Field(None, title="Minimum stock price ($)")
@@ -42,7 +53,7 @@ class Filters(BaseModel):
 
     @model_validator(mode="after")
     def check_ranges(self):
-        for low, high in (("min_dte", "max_dte"), ("min_delta", "max_delta"), ("min_otm", "max_otm")):
+        for low, high in (("min_dte", "max_dte"), ("min_delta", "max_delta"), ("min_otm", "max_otm"), ("min_strike", "max_strike")):
             lo, hi = getattr(self, low), getattr(self, high)
             if lo is not None and hi is not None and lo > hi:
                 raise ValueError(f"{low} cannot exceed {high}")
@@ -60,6 +71,19 @@ class ScanRequest(BaseModel):
     intrinsic_value: Positive | None = None
     iv_rank: Percent | None = None
     watchlist_id: int | None = Field(None, gt=0)
+
+
+class WatchlistScanRequest(ScanRequest):
+    watchlist_id: int = Field(gt=0)
+    portfolio_id: int | None = Field(None, gt=0)
+    min_contracts: Annotated[int, Field(ge=1, le=100)] = 1
+    above_cost: bool = False
+
+    @model_validator(mode="after")
+    def valid_expiry(self):
+        if self.expiry:
+            datetime.strptime(self.expiry, "%Y%m%d")
+        return self
 
 
 # Options Master Document, Level 1 CC/CSP rule summaries and advanced CC Q&A
@@ -146,7 +170,8 @@ def _rank(symbol: str) -> float | None:
 
 
 def scan(symbol: str, req: ScanRequest, filters: Filters, *, buy_levels: list[float],
-         watchlist_iv: float | None) -> dict:
+         watchlist_iv: float | None, all_expiries: bool = False, bid_only: bool = False,
+         capacity: dict | None = None) -> dict:
     from vmi.data import market
     from vmi.data.estimates import from_yahoo
 
@@ -173,12 +198,16 @@ def scan(symbol: str, req: ScanRequest, filters: Filters, *, buy_levels: list[fl
         if dte >= max(1, filters.min_dte or 1) and (filters.max_dte is None or dte <= filters.max_dte):
             allowed.append((dte, exp))
     if not allowed:
+        out["incomplete"] = not listed
         return reject("No listed expiration meets the DTE filters.")
-    dte, expiry = min(allowed, key=lambda pair: (abs(pair[0] - 37), pair[0]))
-    out.update(expiry=expiry, dte=dte, eligible_expirations=[exp for _, exp in sorted(allowed)])
+    allowed = sorted(set(allowed), key=lambda pair: (abs(pair[0] - 37), pair[0]))
+    dte, expiry = allowed[0]
+    out.update(expiry=None if all_expiries else expiry, dte=None if all_expiries else dte,
+               eligible_expirations=[exp for _, exp in sorted(allowed)], checked_expirations=0, incomplete=False)
 
     spot = _positive(market.last_price(symbol))
     if spot is None:
+        out["incomplete"] = True
         return reject("Underlying price unavailable.")
     out["spot"] = spot
     if filters.min_price is not None and spot < filters.min_price:
@@ -233,37 +262,164 @@ def scan(symbol: str, req: ScanRequest, filters: Filters, *, buy_levels: list[fl
             high = min(high, target)
     else:
         low, high = spot * (1 + near), spot * (1 + far) if far is not None else math.inf
+    if filters.min_strike is not None:
+        low = max(low, filters.min_strike)
+    if filters.max_strike is not None:
+        high = min(high, filters.max_strike)
+    if capacity is not None:
+        if put:
+            high = min(high, capacity["free_cash"] / (100 * capacity["min_contracts"]))
+        elif capacity["contracts"] < capacity["min_contracts"]:
+            return reject("Not enough unreserved shares for the requested contracts.")
+        elif capacity["above_cost"]:
+            if not capacity["cost"]:
+                return reject("Covered share cost basis unavailable.")
+            low = max(low, capacity["cost"])
     if low > high + 1e-9:
-        return reject("No strikes can satisfy both the strike-distance and buy-target filters.")
-    snapshot = chain.chain(symbol, expiry, scope=(low - 1e-9, high + 1e-9, "P" if put else "C"))
-    out["source"] = snapshot["source"]
-    for row in snapshot["rows"]:
-        if row.get("right") != ("P" if put else "C"):
+        return reject("No strikes fit the strike, buy-target, or collateral limits.")
+    expiries = allowed[:MAX_EXPIRIES] if all_expiries else allowed[:1]
+    if all_expiries and len(allowed) > MAX_EXPIRIES:
+        out["notes"].append(f"Checked up to {MAX_EXPIRIES} expiries nearest 37 DTE; narrow the DTE range to cover more precisely.")
+        out["incomplete"] = True
+    sources = set()
+    for dte, expiry in expiries:
+        try:
+            snapshot = chain.chain(symbol, expiry, scope=(low - 1e-9, high + 1e-9, "P" if put else "C"))
+        except Exception:
+            if not all_expiries:
+                raise
+            log.debug("Option chain unavailable for %s %s", symbol, expiry, exc_info=True)
+            out["notes"].append(f"Quotes unavailable for expiry {expiry}.")
+            out["incomplete"] = True
             continue
-        out["checked"] += 1
-        strike, premium = _positive(row.get("strike")), _positive(row.get("mid"))
-        if strike is None or premium is None or (row.get("stale") and not filters.allow_stale):
-            continue
-        otm = 100 * (spot - strike if put else strike - spot) / spot
-        if otm <= 0 or (filters.limit_strike_to_target and target is not None and strike > target):
-            continue
-        monthly = 100 * premium / (strike if put else spot) * 30 / dte
-        delta, spread = _number(row.get("delta")), _number(row.get("spread_pct"))
-        checks = (
-            (otm, filters.min_otm, filters.max_otm),
-            (abs(delta) * 100 if delta is not None else None, filters.min_delta, filters.max_delta),
-            (monthly, filters.min_monthly_yield, None),
-            (spread * 100 if spread is not None and spread >= 0 else None, None, filters.max_spread),
-            (_number(row.get("open_interest")), filters.min_open_interest, None),
-        )
-        if all(_in_range(*check) for check in checks):
-            out["picks"].append({**row, "monthly_yield": monthly / 100})
+        out["checked_expirations"] += 1
+        sources.add(snapshot["source"])
+        if snapshot["source"] == "cache" or not snapshot["rows"]:
+            out["incomplete"] = True
+        for row in snapshot["rows"]:
+            if row.get("right") != ("P" if put else "C"):
+                continue
+            out["checked"] += 1
+            strike, bid, ask = (_positive(row.get(k)) for k in ("strike", "bid", "ask"))
+            premium = bid if bid_only else _positive(row.get("mid"))
+            if not strike or not premium or not _in_range(strike, low, high) or (row.get("stale") and not filters.allow_stale):
+                continue
+            if bid_only and (ask is None or ask < bid or (row.get("book_fresh") is False and not filters.allow_stale)):
+                continue
+            otm = 100 * (spot - strike if put else strike - spot) / spot
+            if otm <= 0 or (filters.limit_strike_to_target and target is not None and strike > target):
+                continue
+            monthly = 100 * premium / (strike if put else spot) * 30 / dte
+            delta, spread = _number(row.get("delta")), _number(row.get("spread_pct"))
+            if bid_only:
+                spread = (ask - bid) / ((ask + bid) / 2)
+            checks = (
+                (otm, filters.min_otm, filters.max_otm),
+                (abs(delta) * 100 if delta is not None else None, filters.min_delta, filters.max_delta),
+                (monthly, filters.min_monthly_yield, None),
+                (bid, filters.min_premium, None),
+                (spread * 100 if spread is not None and spread >= 0 else None, None, filters.max_spread),
+                (_number(row.get("open_interest")), filters.min_open_interest, None),
+            )
+            if all(_in_range(*check) for check in checks):
+                count = (int(capacity["free_cash"] // (100 * strike)) if put else capacity["contracts"]) if capacity else None
+                if count is not None and count < capacity["min_contracts"]:
+                    continue
+                out["picks"].append({**row, "symbol": symbol, "expiry": expiry, "dte": dte, "spot": spot, "otm_pct": otm / 100,
+                                     "monthly_yield": monthly / 100, "max_contracts": count, "strategy": req.strategy,
+                                     "source": snapshot["source"], "spread_pct": spread})
+    out["source"] = ", ".join(sorted(sources))
     out["picks"].sort(key=lambda r: r["monthly_yield"], reverse=True)
+    if "ib" in sources:
+        if all_expiries:
+            out["incomplete"] = True
+        out["notes"].append("IB checks up to 80 strikes per expiry; add OTM or strike bounds to narrow the search.")
     if not out["picks"]:
-        return reject("No quoted contracts matched the strike, premium, liquidity, and delta filters.")
-    if snapshot["source"] == "ib":
-        out["notes"].append("IB checks up to 80 strikes across the selected range; add OTM bounds to narrow the search.")
+        return reject("No quoted contracts matched the strike, premium, liquidity, and delta filters." if out["checked"] else "No contract quotes returned for the checked range.")
     return out
+
+
+def watchlist_status(job_id: str) -> dict | None:
+    with _BATCH_LOCK:
+        job = _BATCH.get(workspace.get())
+        return dict(job) if job and job["id"] == job_id else None
+
+
+def start_watchlist(req: WatchlistScanRequest) -> dict:
+    from vmi import store
+    from vmi.paper import engine
+
+    filters = effective_filters(req)
+    if req.buy_target is not None or req.intrinsic_value is not None or req.iv_rank is not None:
+        raise ValueError("Use individual watchlist values; ticker overrides do not apply to a whole list.")
+    if req.above_cost and (req.strategy != "CC" or req.portfolio_id is None):
+        raise ValueError("Above-cost strikes require a paper portfolio and covered calls.")
+    if req.strategy == "CC" and (filters.max_target_distance is not None or filters.limit_strike_to_target):
+        raise ValueError("Buy-target filters only apply to cash-secured puts.")
+    with store.session() as db:
+        watchlist = db.get(store.Watchlist, req.watchlist_id)
+        if not watchlist:
+            raise LookupError("Watchlist not found in this workspace.")
+        if req.portfolio_id and not db.get(store.Portfolio, req.portfolio_id):
+            raise LookupError("Paper portfolio not found in this workspace.")
+        name = watchlist.name
+        items = [(item.symbol, item.supports or [], item.intrinsic_value) for item in watchlist.items]
+    portfolio = engine.summary(req.portfolio_id, quotes=False, settle=False) if req.portfolio_id else None
+    owner = workspace.get()
+    with _BATCH_LOCK:
+        if _BATCH.get(owner, {}).get("state") == "running":
+            raise RuntimeError("A custom scan is already running in this workspace.")
+        if sum(job["state"] == "running" for job in _BATCH.values()) >= 6:
+            raise RuntimeError("The options scanner is busy. Try again shortly.")
+        if len(_BATCH) >= 64 and owner not in _BATCH:
+            oldest = next(key for key, job in _BATCH.items() if job["state"] != "running")
+            del _BATCH[oldest]
+        job = {"id": uuid4().hex, "state": "running", "watchlist": name, "strategy": req.strategy,
+               "total": len(items), "scanned": 0, "checked": 0, "current": None}
+        _BATCH[owner] = job
+
+    def work():
+        results = []
+        for symbol, levels, iv in sorted(items):
+            with _BATCH_LOCK:
+                job["current"] = symbol
+            try:
+                capacity = None
+                if portfolio:
+                    positions = [p for p in portfolio["positions"] if p["symbol"] == symbol]
+                    stock = next((p for p in positions if p["sec_type"] == "STK"), {})
+                    reserved = sum(-p["qty"] for p in positions if p.get("right") == "C" and p["qty"] < 0)
+                    capacity = {"free_cash": portfolio["free_cash"], "contracts": max(0, int(stock.get("qty", 0) // 100 - reserved)),
+                                "cost": stock.get("avg_cost"), "min_contracts": req.min_contracts, "above_cost": req.above_cost}
+                if capacity and req.strategy == "CC" and capacity["contracts"] < req.min_contracts:
+                    result = {"checked": 0, "picks": [], "notes": ["Not enough unreserved shares for the requested contracts."]}
+                else:
+                    result = scan(symbol, req, filters, buy_levels=levels, watchlist_iv=iv,
+                                  all_expiries=True, bid_only=True, capacity=capacity)
+            except Exception:
+                log.exception("Custom watchlist option scan failed for %s", symbol)
+                result = {"checked": 0, "picks": [], "notes": ["Market data could not be checked."], "incomplete": True}
+            results.append({"symbol": symbol, "matches": len(result["picks"]), "checked": result["checked"],
+                            "expiries": result.get("checked_expirations", 0), "notes": result["notes"],
+                            "incomplete": result.get("incomplete", False), "top": result["picks"][:100]})
+            with _BATCH_LOCK:
+                job["scanned"] += 1
+                job["checked"] += result["checked"]
+        picks = sorted((row for r in results for row in r.pop("top")), key=lambda r: -r["monthly_yield"])[:500]
+        with _BATCH_LOCK:
+            job.update(state="done", current=None, picks=picks, coverage=results, matches=sum(r["matches"] for r in results))
+
+    def run_job():
+        try:
+            work()
+        except Exception:
+            log.exception("Custom watchlist job failed")
+            with _BATCH_LOCK:
+                job.update(state="error", current=None, error="Could not finish the custom watchlist scan.")
+
+    _BATCH_POOL.submit(run_job)
+    with _BATCH_LOCK:
+        return dict(job)
 
 
 def _in_range(value, low, high) -> bool:

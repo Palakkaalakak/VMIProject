@@ -47,9 +47,9 @@ tools.setData(series, times, 'test');
 assert.deepEqual(renderedLines(), [[0, 55], [200, 55], [70, 100], [80, 80]], 'legacy drawings load');
 clickTool('trend');
 click(-1, 30); click(76, 195); // Ignore both scales.
-assert.match(status.textContent, /first point/);
+assert.match(status.textContent, /start of the trend line/);
 click(76, 25); pointer('move', 79, 45);
-assert.match(status.textContent, /end point/);
+assert.match(status.textContent, /end to finish/);
 assert.deepEqual(renderedLines().slice(-2), [[76, 25], [79, 45]], 'live preview follows exact pointer');
 click(79, 45);
 assert.equal(saved()[2].a.time, saved()[2].b.time, 'same-bar endpoints');
@@ -71,10 +71,21 @@ for (const kind of ['ray', 'vertical', 'box', 'fib', 'measure']) {
   if (kind !== 'vertical') click(114, 100);
 }
 assert.deepEqual(JSON.parse(store.get('another chart')).map(({ kind }) => kind), ['ray', 'vertical', 'box', 'fib', 'measure']);
-assert.equal(renderedLines().length, 34, 'ray, marker, two boxes, and seven Fibonacci levels render');
-clickTool('undo'); assert.equal(renderedLines().length, 26);
-clickTool('redo'); assert.equal(renderedLines().length, 34);
+assert.equal(renderedLines().length, 36, 'ray, marker, two boxes, and seven Fibonacci levels render');
+clickTool('undo'); assert.equal(renderedLines().length, 28);
+clickTool('redo'); assert.equal(renderedLines().length, 36);
 tools.setData(series, times, 'other');
 tools.setData(series, times, 'another chart');
-assert.equal(renderedLines().length, 34, 'new shapes survive storage round-trip');
+assert.equal(renderedLines().length, 36, 'new shapes survive storage round-trip');
+tools.setData(series, times, 'rectangle');
+clickTool('box'); click(60, 30); assert.match(status.textContent, /opposite corner/);
+click(100, 90); assert.match(status.textContent, /any corner to resize/);
+pointer('down', 100, 30); pointer('move', 120, 20); pointer('up', 120, 20);
+let rect = JSON.parse(store.get('rectangle'))[0];
+assert.equal(rect.a.price, 180, 'top edge follows the diagonal corner');
+assert.equal(rect.b.price, 110, 'opposite edge does not move');
+assert.equal(renderedLines().at(-1)[0], 120, 'right edge follows the diagonal corner');
+clickTool('box'); pointer('down', 75, 42); pointer('move', 145, 130); pointer('up', 145, 130);
+assert.equal(JSON.parse(store.get('rectangle')).length, 2, 'drag creates a rectangle');
+clickTool('undo'); assert.equal(JSON.parse(store.get('rectangle')).length, 1);
 tools.destroy(); assert.equal(primitive, null);

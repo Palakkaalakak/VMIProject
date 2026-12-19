@@ -110,7 +110,7 @@ table.compact tr.fail td { background: rgba(220, 38, 38, .10); }
 .techkey { font-family: monospace; font-size: .7rem; color: var(--muted); }
 
 /* Shared market and portfolio chart workspace. */
-.chart-workspace { background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; min-width: 0; }
+.chart-workspace { --drawing-rail-width: 104px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; min-width: 0; }
 .chart-bar, .chart-foot, .chart-ind { flex-wrap: wrap; gap: .4rem .65rem; }
 .chart-bar, .chart-foot { padding: .6rem .75rem; background: var(--panel); }
 .chart-bar { border-bottom: 1px solid var(--line); }
@@ -131,10 +131,10 @@ body.chart-full-open { overflow: hidden; }
 .chart-study-values:not([hidden]) { display: flex; flex-wrap: wrap; gap: .15rem .65rem; padding: 0 .75rem .25rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .chart-study-values i { display: inline-block; width: .65em; height: .65em; border-radius: 2px; margin-right: .35em; }
 .chart-tag { background: var(--panel-2); border-radius: 4px; padding: 0 .35rem; }
-.drawing-layout { display: grid; grid-template-columns: 38px minmax(0, 1fr); }
-.drawing-rail { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 2px 3px 2px 0; border-right: 1px solid var(--line); }
-.drawing-rail button { display: grid; place-items: center; padding: 0; width: 32px; height: 32px; }
-.drawing-rail > div { display: grid; gap: 4px; }
+.drawing-layout { display: grid; grid-template-columns: var(--drawing-rail-width) minmax(0, 1fr); }
+.drawing-rail { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; padding: 3px; border-right: 1px solid var(--line); }
+.drawing-rail button { display: flex; align-items: center; gap: .25rem; padding: .2rem .3rem; min-height: 29px; text-align: left; white-space: nowrap; font-size: .7rem; }
+.drawing-rail > div { display: grid; gap: 3px; }
 .drawing-rail > div + div { border-top: 1px solid var(--line); padding-top: 5px; }
 .chart-workspace :is(.chart-bar, .chart-foot) [aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
 .chart-ind:not([hidden]) { padding: .7rem; border-bottom: 1px solid var(--line); }
@@ -148,8 +148,8 @@ body.chart-full-open { overflow: hidden; }
   .drawing-rail > div + div { border-top: 0; padding-top: 0; }
 }
 .drawing-rail button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: white; }
-.drawing-rail svg { width: 19px; height: 19px; }
-.drawing-help { margin: .15rem .75rem .35rem; min-height: 1.4em; }
+.drawing-rail svg { width: 17px; height: 17px; flex: 0 0 17px; }
+.drawing-help { color: var(--text); margin: .15rem .75rem .35rem; min-height: 1.4em; }
 .drawing-canvas { position: relative; min-width: 0; }
 .drawing-canvas[data-drawing-cursor="crosshair"] canvas { cursor: crosshair !important; }
 .drawing-canvas[data-drawing-cursor="grab"] canvas { cursor: grab !important; }
@@ -159,7 +159,7 @@ body.chart-full-open { overflow: hidden; }
 @media (max-width: 620px) { #ch-canvas { height: clamp(285px, 48vh, 440px); } }
 .chart-full #ch-canvas { height: auto; }
 #ch-stoch-box { height: 130px; position: relative; }
-#ch-stoch-box, #ch-stoch-read { margin-left: 38px; }
+#ch-stoch-box, #ch-stoch-read { margin-left: var(--drawing-rail-width); }
 .chart-study-label { padding: .3rem .55rem; color: var(--muted); border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 @media (max-width: 620px) { #ch-stoch-box, #ch-stoch-read { margin-left: 0; } }
 .chart-workspace :is(button, select, .drawing-canvas):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -302,3 +302,37 @@ ul.pie-legend { min-width: 200px; } .pie-legend li { display: flex; align-items:
   box-shadow: 0 1rem 4rem #0008;
 }
 .opportunity-alert::backdrop { background: rgba(0, 0, 0, 0.78); }
+
+/* Options: separate discovery, chain review, and monitoring. */
+.options-eyebrow { margin: 0 0 .25rem; color: var(--muted); font-size: .72rem; letter-spacing: .13em; font-weight: 700; }
+.options-nav { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .6rem; }
+.options-nav button { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); }
+.options-nav button[aria-pressed="true"] { background: #1d3a61; color: #dcecff; border-color: #528bea; }
+.options-header h2 { margin-bottom: .2rem; }
+.options-chain-form { flex-wrap: wrap; }
+.option-builder { max-width: 1100px; }
+.option-builder fieldset { border: 1px solid var(--line); border-radius: var(--radius); padding: .8rem 1rem 1rem; margin: 0 0 .8rem; min-width: 0; }
+.option-builder legend { font-weight: 700; padding: 0 .4rem; }
+.option-builder p { margin: .55rem 0 0; }
+.option-builder details { border-top: 1px solid var(--line); margin-top: .8rem; padding-top: .6rem; }
+.option-builder details .option-field-grid { margin-top: .6rem; }
+.option-builder [hidden], [data-option-panel][hidden] { display: none !important; }
+.option-field-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10.5rem, 100%), 1fr)); gap: .65rem .9rem; }
+.option-field-grid label { display: flex; flex-direction: column; gap: .3rem; font-size: .83rem; align-self: end; }
+.option-field-grid :is(input, select) { min-width: 0; width: 100%; }
+.option-field-grid :is(.option-check, [data-above-cost]) { flex-direction: row; align-items: flex-start; align-self: center; }
+.option-field-grid input[type="checkbox"] { width: auto; }
+.option-submit { flex-wrap: wrap; }
+.option-results, .option-coverage { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: .8rem; }
+
+.option-scroll-hint { display: none; }
+.option-field-grid:is([data-contract], [data-income]) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+@media (max-width: 1000px) {
+  .option-field-grid:is([data-contract], [data-income]) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 620px) {
+  .option-field-grid:is([data-contract], [data-income]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .option-scroll-hint { display: block; }
+  .option-results .table-wrap { border: 1px solid var(--line); border-radius: var(--radius); }
+  .option-results .table-wrap td { white-space: nowrap; }
+}

@@ -200,14 +200,16 @@ export const api = {
   recompute: (sid, body) => request("POST", `/api/optionbook/snapshots/${sid}/recompute`, body),
   deleteSnapshot: (sid) => request("DELETE", `/api/optionbook/snapshots/${sid}`),
   // options
-  expirations: (s) => request("GET", `/api/options/${s}/expirations`),
+  expirations: (s) => request("GET", `/api/options/${encodeURIComponent(s)}/expirations`),
   watchlistOptionScan: (id, watchlist_id) => request("POST", `/api/options/watchlist-scan/${id}`, { watchlist_id }),
   watchlistOptionStatus: (id) => request("GET", `/api/options/watchlist-scan/${id}`),
   watchlistOptionPresets: (id, presets) => request("PUT", `/api/options/watchlist-scan/${id}/presets`, { presets }),
   watchlistOptionAlerts: (id, enabled, watchlist_id) => request("PUT", `/api/options/watchlist-scan/${id}/alerts`, { enabled, watchlist_id }),
   optionReview: (s, portfolio_id, contract = {}) => request("GET", `/api/options/${encodeURIComponent(s)}/review${qs({ portfolio_id, ...contract })}`),
-  chain: (s, expiry, width) => request("GET", `/api/options/${s}/chain${qs({ expiry, width })}`),
+  chain: (s, expiry, width) => request("GET", `/api/options/${encodeURIComponent(s)}/chain${qs({ expiry, width })}`),
   suggest: (s, strategy, expiry, watchlist_id) => request("GET", `/api/options/${s}/suggest${qs({ strategy, expiry, watchlist_id })}`),
+  customWatchlistScan: (body) => request("POST", "/api/options/custom-watchlist", body),
+  customWatchlistStatus: (id) => request("GET", `/api/options/custom-watchlist/${encodeURIComponent(id)}`),
   optionScanPresets: () => request("GET", "/api/options/presets"),
   scanOptions: (s, body) => request("POST", `/api/options/${encodeURIComponent(s)}/scan`, body),
 };

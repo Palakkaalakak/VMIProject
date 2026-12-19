@@ -1665,6 +1665,26 @@ def opt_presets():
     return option_scanner.catalog()
 
 
+@orr.post("/custom-watchlist", status_code=202)
+def opt_custom_watchlist(req: option_scanner.WatchlistScanRequest):
+    try:
+        return option_scanner.start_watchlist(req)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@orr.get("/custom-watchlist/{job_id}")
+def opt_custom_watchlist_status(job_id: str):
+    job = option_scanner.watchlist_status(job_id)
+    if job is None:
+        raise HTTPException(404, "Scan not found in this workspace.")
+    return job
+
+
 @orr.post("/{symbol}/scan")
 def opt_scan(symbol: str, req: option_scanner.ScanRequest):
     from vmi.watchlist import service

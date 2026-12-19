@@ -73,7 +73,7 @@ actual market data. Intraday chart times are in UTC.
 Portfolio History, Holdings & Benchmark, Trade Review equity and the margin replay use the same chart tools. Select a primary
 series style without changing the values or comparison lines. Baseline shading is relative to the primary series' first loaded
 value. Focus a chart and use the arrow keys (or Home/End) to inspect points; where snapshots are available, press Enter or click
-on a date to open one. Drawings are browser-local. **Reset zoom** fits the loaded range, and Escape exits fullscreen.
+on a date to open one. Drawings are browser-local. **Rectangle** shades a price/time zone: click two opposite corners or drag across the chart, then drag any corner to resize. **Reset zoom** fits the loaded range, and Escape exits fullscreen.
 
 ## Temporary Streamlit portfolio viewer
 
@@ -138,7 +138,7 @@ Admins can choose **Undo trim** or **Undo order** in **Portfolios → Trades** o
 
 ## Options scanner
 
-In **Options → Options opportunities · paper portfolio**, pick a portfolio and one watchlist or **All watchlists**.
+In **Options → Portfolio monitor**, pick a portfolio and one watchlist or **All watchlists**.
 The scan checks saved put entry levels near spot against free cash and assignment allocation, and screens covered calls
 on slower-growth holdings with uncommitted shares. It uses 30–45 DTE, bid-based premium, spread and delta checks, plus
 rule-based approximations for price action. Review the chart, earnings and assignment risk yourself. To receive alerts,
@@ -156,13 +156,17 @@ python -c 'import os, sys; from pathlib import Path; from cryptography.fernet im
 Keep the decrypted file outside version control. Its SHA-256 is
 `a529ff9cfcdf6151929fcef234e993fbfbebf68e071af56003b0a05e74608d00` (1,706,357 bytes).
 
-In **Options → Options scanner · editable presets**, enter a ticker and choose **Cash-secured puts** or **Covered calls**. Select a preset, then edit its values before running the scan. Blank numeric filters are off; **Reset filters to preset** restores the selected defaults. For example, change the maximum spot distance above the buy target from `10` to `20` to screen up to 20% above that price. That setting is separate from how far the option's strike is out of the money. Buy targets and intrinsic values can come from a watchlist or be entered directly.
+In **Options → Find contracts**, choose a watchlist and **Cash-secured puts** or **Covered calls**. Start with a preset or
+choose **Custom**. Set expiration, strike, delta, premium at the bid, spread, open interest, and any valuation requirements.
+Blank numeric filters are off. To verify cash or share coverage, select a paper portfolio and enter the minimum contract count.
+Covered calls can also require the strike to be at or above your share cost. Results show matching contracts and coverage for
+individual tickers. **Open chain** takes you to the contract's ticker and expiry. The custom scan never changes alerts or orders.
 
 - **Extremely Constrained:** 3% minimum 30-day premium yield, 5% put buy-target window, and mandatory 52-week IV rank (40 for puts, 50 for calls). It also borrows the updated course stock scanner's $50 price, $30bn market cap, and one million average daily share volume minimums.
 - **Balanced:** 2% minimum 30-day premium yield, 30–45 DTE, and a 10% put buy-target window; no minimum IV rank.
 - **Flexible:** 1% minimum 30-day premium yield, 14–60 DTE, wider deltas, and no required buy target, valuation or IV rank.
 
-The first two presets use strategy-specific entry thresholds from the [Options Master Document](https://github.com/Palakkaalakak/paper-desk/blob/main/OPTIONS_MASTER_DOCUMENT.md). The strict preset deliberately makes the course's preferred, normally optional IV condition a gate. Scan results cover one ticker and one expiration at a time. If IB 52-week implied-volatility history is unavailable, enter the underlying's IV rank or clear that filter; contract IV is not a substitute. Verify chart setup, underlying quality, earnings, and cash/ownership independently.
+The first two presets use strategy-specific entry thresholds from the [Options Master Document](https://github.com/Palakkaalakak/paper-desk/blob/main/OPTIONS_MASTER_DOCUMENT.md). The strict preset deliberately makes the course's preferred, normally optional IV condition a gate. The custom scan checks up to eight eligible expirations per ticker (nearest 37 days first); narrow the days-to-expiry range or choose an exact date if needed. IB also limits strikes per expiry. IV rank needs underlying IV history; contract IV is not a substitute. Verify earnings, ownership, assignment risk and quote availability independently.
 
 ## Data sources (fundamentals)
 
