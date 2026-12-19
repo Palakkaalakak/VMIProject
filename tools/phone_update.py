@@ -259,7 +259,25 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
             iv = float(r[2]) if r[2] and float(r[2]) > 0 else None
             if iv:
                 watch_iv.setdefault(r[1], iv)
-            watch.append(dict(list=r[0].strip(), sym=r[1], iv=iv))
+            watch.append(dict(list=r[0].strip(), sym=r[1], iv=iv, wid=None))
+        for w, r in zip(watch, db.execute("select i.watchlist_id from watch_items i join watchlists w "
+                                          "on w.id = i.watchlist_id order by w.id, i.symbol")):
+            w["wid"] = r[0]
+    wl_ids = {r[1].strip().lower(): r[0] for r in db.execute("select id, name from watchlists")} if "watchlists" in tables else {}
+
+    def port_watchlist(p):
+        """The watchlist a portfolio is sized from (settings), else the one its name points to (Growth / Defensive)."""
+        try:
+            wid = json.loads(p["settings"] or "{}").get("watchlist_id") if "settings" in p.keys() else None
+        except (ValueError, AttributeError):
+            wid = None
+        if wid:
+            return wid
+        n = p["name"].strip().lower()
+        for name, i in wl_ids.items():
+            if name and (name in n or (name.startswith("def") and "def" in n)):
+                return i
+        return None
     for p in db.execute("select * from portfolios order by id"):
         if p["name"].strip().lower() in skip:
             continue
@@ -325,7 +343,7 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
             ytd, ytd_how = None, None
         if ytd_how == "since start":
             ytd = (eq / paid - 1) * 100 if paid else None
-        ports.append(dict(name=p["name"], eq=eq, cash=cash, dday=value - prev, day_pct=(value - prev) / b * 100 if b else None,
+        ports.append(dict(name=p["name"], wid=port_watchlist(p), eq=eq, cash=cash, dday=value - prev, day_pct=(value - prev) / b * 100 if b else None,
                           paid=paid, total_pct=(eq / paid - 1) * 100 if paid else None, start=start,
                           cagr=cagr(eq, paid, start, now), rows=rows, history=history, divs=dv, ytd=ytd, ytd_how=ytd_how,
                           tr_pct=(tr / paid - 1) * 100 if tr is not None and paid else None,
@@ -369,6 +387,13 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
     for w in watch:  # price vs intrinsic value for every watchlist stock with one
         last = px(w["sym"])[0] if w["iv"] else None
         w.update(price=last, val=(last / w["iv"] - 1) * 100 if last and w["iv"] else None)
+    for x in ports:  # each portfolio's valuations: its holdings (position) plus its watchlist stocks it doesn't hold
+        held = {r["sym"] for r in x["rows"] if r["stk"]}
+        x["vals"] = sorted([dict(sym=r["sym"], price=r["price"], iv=r["iv"], val=r["val"], src="position")
+                            for r in x["rows"] if r["stk"] and r.get("val") is not None] +
+                           [dict(sym=w["sym"], price=w["price"], iv=w["iv"], val=w["val"], src="watchlist")
+                            for w in watch if w["wid"] == x["wid"] and w["sym"] not in held and w["val"] is not None],
+                           key=lambda v: v["val"])
     return dict(now=now, mode=mode, bench_ytd=bench_ytd, bench_day=bench_day, watch=watch, label={"live": "market open", "pre": "pre-market", "close": "after close"}[mode],
                 since=since, ports=ports, hits=hits, trades=trades, movers=movers, unpriced=unpriced,
                 any_opt=any(not r["stk"] for x in ports for r in x["rows"]),
@@ -439,21 +464,23 @@ def val_word(v) -> str:
 
 
 def valuation_text(d: dict) -> str:
-    """Price vs intrinsic value for each watchlist stock and each holding, for az3."""
+    """Price vs intrinsic value per portfolio: its holdings (position) and its watchlist's other stocks (watchlist)."""
     out = ["", "**Valuation (price vs intrinsic value)**"]
+    linked = set()
     for x in d["ports"]:
-        rows = [r for r in x["rows"] if r["stk"] and r.get("val") is not None]
-        if rows:
-            out.append(f"_{x['name'].strip()} holdings_")
-            out += [f"- {r['sym']}: ${r['price']:,.2f} vs IV {r['iv']:g}, {val_word(r['val'])}" for r in sorted(rows, key=lambda r: r["val"])]
+        linked.add(x.get("wid"))
+        if x.get("vals"):
+            out.append(f"_{x['name'].strip()}_")
+            out += [f"- {v['sym']} ({v['src']}): ${v['price']:,.2f} vs IV {v['iv']:g}, {val_word(v['val'])}" for v in x["vals"]]
     lists: dict[str, list] = {}
     for w in d.get("watch", []):
-        lists.setdefault(w["list"], []).append(w)
+        if w["wid"] not in linked:
+            lists.setdefault(w["list"], []).append(w)
     for name, items in lists.items():
-        out.append(f"_{name} watchlist_")
+        out.append(f"_{name} watchlist (no portfolio)_")
         for w in sorted(items, key=lambda w: (w["val"] is None, w["val"] or 0)):
-            out.append(f"- {w['sym']}: " + (f"${w['price']:,.2f} vs IV {w['iv']:g}, {val_word(w['val'])}" if w["val"] is not None
-                                            else f"IV {w['iv']:g}, no price" if w["iv"] else "no IV"))
+            out.append(f"- {w['sym']} (watchlist): " + (f"${w['price']:,.2f} vs IV {w['iv']:g}, {val_word(w['val'])}"
+                                                        if w["val"] is not None else "no IV or price"))
     return "\n".join(out)
 
 

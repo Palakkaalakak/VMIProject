@@ -354,12 +354,13 @@ def _val_cell(v):
 
 
 def valuation_line(p):
-    """One sentence: each valued stock and how far its price is above or below intrinsic value."""
-    rows = sorted((r for r in p["rows"] if r["stk"] and r.get("val") is not None), key=lambda r: r["val"])
-    if not rows:
+    """One sentence: each valued stock, (position) or (watchlist), and how far its price is above or below intrinsic value."""
+    vals = p.get("vals") or []
+    if not vals:
         return None
-    under = [f"{r['sym']} {-r['val']:.0f}%" for r in rows if r["val"] < 0]
-    over = [f"{r['sym']} {r['val']:.0f}%" for r in rows if r["val"] >= 0]
+    tag = lambda v: f"{v['sym']} ({v['src']}) {abs(v['val']):.0f}%"
+    under = [tag(v) for v in vals if v["val"] < 0]
+    over = [tag(v) for v in vals if v["val"] >= 0]
     parts = ([f"Undervalued (price below intrinsic value): {', '.join(under)}."] if under else []) + \
             ([f"Overvalued (price above intrinsic value): {', '.join(over)}."] if over else [])
     missing = sum(1 for r in p["rows"] if r["stk"] and r.get("val") is None)
@@ -1239,14 +1240,16 @@ def render_brief(d: dict) -> bytes:
     # 3. Valuation of every holding, most undervalued first, one compact paragraph per portfolio
     story.append(Paragraph("Price vs intrinsic value", head))
     for p in ports:
-        vals = sorted((r for r in p["rows"] if r["stk"] and r.get("val") is not None), key=lambda r: r["val"])
+        vals = p.get("vals") or []
         if not vals:
             continue
-        under = ", ".join(f'<font color="{GREEN}">{r["sym"]} {-r["val"]:.0f}%</font>' for r in vals if r["val"] < 0)
-        over = ", ".join(f'<font color="{RED}">{r["sym"]} {r["val"]:.0f}%</font>' for r in vals if r["val"] >= 0)
+        mark = lambda v: f" ({v['src']})"
+        under = ", ".join(f'<font color="{GREEN}">{v["sym"]}{mark(v)} {-v["val"]:.0f}%</font>' for v in vals if v["val"] < 0)
+        over = ", ".join(f'<font color="{RED}">{v["sym"]}{mark(v)} {v["val"]:.0f}%</font>' for v in vals if v["val"] >= 0)
         txt = f"<b>{p['name'].strip()}</b>. " + (f"Under: {under}. " if under else "") + (f"Over: {over}." if over else "")
-        story += [Paragraph(txt, BODY), Spacer(1, 1.5 * mm)]
+        story += [Paragraph(txt, ParagraphStyle("vb", parent=BODY, fontSize=8, leading=10.5)), Spacer(1, 1.5 * mm)]
     story.append(Paragraph("Under (green) means the price is below the stock's intrinsic value in the app, by that much; over (red) means above. "
+                           "(position) means the portfolio holds it; (watchlist) means it's on the portfolio's watchlist but not held. "
                            "For information only, not investment advice.", SMALL))
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=16 * mm, rightMargin=16 * mm, topMargin=14 * mm, bottomMargin=12 * mm,
                             title=f"VMI Today in brief {when:%Y-%m-%d %H:%M}", author="VMI automated reporting")
