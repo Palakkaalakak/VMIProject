@@ -72,6 +72,31 @@ def yahoo(symbol: str, mode: str):
         return None, None
 
 
+def yahoo_ext(symbol: str):
+    """(extended-hours price, "pre-market" | "after-hours", regular-session price) from the latest pre/post bar, else None.
+    Shown beside the official figures; it never replaces them."""
+    try:
+        res = _get(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}"
+                   "?range=1d&interval=5m&includePrePost=true")
+        meta, ts = res["meta"], res.get("timestamp") or []
+        closes = res["indicators"]["quote"][0]["close"]
+        bars = [(t, c) for t, c in zip(ts, closes) if c is not None]
+        reg = meta.get("regularMarketPrice")
+        tp = meta.get("currentTradingPeriod") or {}
+        start, end = (tp.get("regular") or {}).get("start"), (tp.get("regular") or {}).get("end")
+        if not bars or not reg or not start or not end:
+            return None
+        t, px = bars[-1]
+        pre_start = (tp.get("pre") or {}).get("start") or start
+        if start <= t < end:
+            return None  # regular session: no extended-hours price
+        if pre_start <= t < start:
+            return px, "pre-market", reg
+        return px, "after-hours", reg  # after today's close, or the last session's after-hours before today's pre-market
+    except Exception:
+        return None
+
+
 def yahoo_divs(symbol: str):
     """Cash dividends per share as [(ex-date, amount)] over the past five years, or None when the fetch fails."""
     url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}"
@@ -235,7 +260,7 @@ def ytd_return(db, pid: int, rows: list, start, eq: float, cash: float, history:
 
 
 def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, quote=yahoo, since: datetime | None = None,
-            divs=yahoo_divs, close_on=yahoo_close_on) -> dict:
+            divs=yahoo_divs, close_on=yahoo_close_on, ext_quote=yahoo_ext) -> dict:
     """All numbers the chat text, az4 and the PDF report need. No formatting here."""
     cache: dict[str, tuple] = {}
 
@@ -243,6 +268,19 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
         if sym not in cache:
             cache[sym] = quote(sym, mode)
         return cache[sym]
+
+    ext_cache: dict[str, tuple | None] = {}
+
+    def ext(sym):
+        """Pre-market / after-hours quote, outside the regular session only."""
+        if mode == "live" or not ext_quote:
+            return None
+        if sym not in ext_cache:
+            try:
+                ext_cache[sym] = ext_quote(sym)
+            except Exception:
+                ext_cache[sym] = None
+        return ext_cache[sym]
 
     since = since or now - timedelta(hours=24)
     tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
@@ -316,6 +354,10 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
                              dday=mv - (ref or last) * qty * mult))
             iv = (plan_iv.get((pid, r["symbol"])) or watch_iv.get(r["symbol"])) if stk else None
             rows[-1].update(iv=iv, val=(last / iv - 1) * 100 if iv and last else None)
+            e = ext(r["symbol"]) if stk and how == "live" else None
+            if e:
+                rows[-1].update(ext=e[0], ext_kind=e[1], ext_reg=e[2], ext_pct=(e[0] / e[2] - 1) * 100,
+                                ext_dd=(e[0] - last) * qty * mult)
             if stk and day is not None and how == "live":
                 movers[r["symbol"]] = (day, last)
         deposits = sum(float(x[0] or 0) for x in db.execute(
@@ -343,7 +385,11 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
             ytd, ytd_how = None, None
         if ytd_how == "since start":
             ytd = (eq / paid - 1) * 100 if paid else None
-        ports.append(dict(name=p["name"], wid=port_watchlist(p), eq=eq, cash=cash, dday=value - prev, day_pct=(value - prev) / b * 100 if b else None,
+        ext_rows = [r for r in rows if r.get("ext") is not None]
+        ext_dd = sum(r["ext_dd"] for r in ext_rows)
+        ext_info = dict(ext_kind=ext_rows[0]["ext_kind"], ext_dd=ext_dd, ext_pct=ext_dd / eq * 100 if eq else None,
+                        ext_n=len(ext_rows)) if ext_rows else {}
+        ports.append(dict(name=p["name"], wid=port_watchlist(p), **ext_info, eq=eq, cash=cash, dday=value - prev, day_pct=(value - prev) / b * 100 if b else None,
                           paid=paid, total_pct=(eq / paid - 1) * 100 if paid else None, start=start,
                           cagr=cagr(eq, paid, start, now), rows=rows, history=history, divs=dv, ytd=ytd, ytd_how=ytd_how,
                           tr_pct=(tr / paid - 1) * 100 if tr is not None and paid else None,
@@ -372,8 +418,10 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
     tday = sum(x["dday"] for x in ports)
     tpaid = sum(x["paid"] for x in ports)
     starts = [x["start"] for x in ports if x["start"]]
-    bench_ytd, bench_day = {}, {}
+    bench_ytd, bench_day, bench_ext = {}, {}, {}
     for b in ("SPY", "QQQ"):
+        e = ext(b)
+        bench_ext[b] = (e[1], (e[0] / e[2] - 1) * 100, e[0]) if e else None
         try:
             last, ref = px(b)
             bench_day[b] = (last / ref - 1) * 100 if last and ref else None
@@ -394,7 +442,7 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
                            [dict(sym=w["sym"], price=w["price"], iv=w["iv"], val=w["val"], src="watchlist")
                             for w in watch if w["wid"] == x["wid"] and w["sym"] not in held and w["val"] is not None],
                            key=lambda v: v["val"])
-    return dict(now=now, mode=mode, bench_ytd=bench_ytd, bench_day=bench_day, watch=watch, label={"live": "market open", "pre": "pre-market", "close": "after close"}[mode],
+    return dict(now=now, mode=mode, bench_ytd=bench_ytd, bench_day=bench_day, bench_ext=bench_ext, watch=watch, label={"live": "market open", "pre": "pre-market", "close": "after close"}[mode],
                 since=since, ports=ports, hits=hits, trades=trades, movers=movers, unpriced=unpriced,
                 any_opt=any(not r["stk"] for x in ports for r in x["rows"]),
                 total=dict(eq=tot, dday=tday, day_pct=tday / (tot - tday) * 100 if tot - tday else None, paid=tpaid,
@@ -416,14 +464,16 @@ def chat_text(d: dict) -> str:
     out = [f"**VMI update · {now.astimezone(BKK):%a %-d %b, %-I:%M %p} Bangkok · {d['label']}**", ""]
     for x in d["ports"]:
         out.append(f"**{x['name']}** {money(x['eq'])} · cash {money(x['cash'])} · today {pct(x['day_pct'])} "
-                   f"({signed(x['dday'])}) · {since_start(x)}")
+                   f"({signed(x['dday'])}) · {since_start(x)}"
+                   + (f" · {x['ext_kind']} {pct(x['ext_pct'])} ({signed(x['ext_dd'])})" if x.get("ext_kind") else ""))
         if not x["rows"]:
             out.append("- No positions")
         for r in x["rows"]:
             if r["stk"]:
                 tail = f"day {pct(r['day'])}" if r["how"] == "live" else r["how"]
                 out.append(f"- {r['key']} {r['qty']:g} sh @ ${r['price']:,.2f} · {tail} · {money(r['mv'])} · "
-                           f"P/L {pct(r['gain'])} · {r['weight']:.1f}%")
+                           f"P/L {pct(r['gain'])} · {r['weight']:.1f}%"
+                           + (f" · {r['ext_kind']} ${r['ext']:,.2f} ({pct(r['ext_pct'])})" if r.get("ext") is not None else ""))
             else:
                 out.append(f"- {r['key']} ×{r['qty']:g} · {money(r['mv'])} ({r['how']}) · P/L {pct(r['gain'])} · {r['weight']:.1f}%")
         out.append("")
@@ -441,6 +491,10 @@ def chat_text(d: dict) -> str:
         notes.append("no quote for " + ", ".join(sorted(d["unpriced"])) + ", shown at app price or cost")
     if d["mode"] == "pre":
         notes.append("stocks at the latest extended-hours price vs last close")
+    be = [f"{b} {v[0]} {pct(v[1])}" for b, v in (d.get("bench_ext") or {}).items() if v]
+    if any(x.get("ext_kind") for x in d["ports"]) or be:
+        notes.append("pre-market / after-hours figures are the latest extended-hours price vs the regular-session price, "
+                     "shown beside the official values, which they don't change" + (f" ({', '.join(be)})" if be else ""))
     if notes:
         out += ["", "_Notes: " + "; ".join(notes) + "._"]
     if d["trades"]:  # orders that went through, last, only when there are any

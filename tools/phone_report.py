@@ -369,12 +369,35 @@ def valuation_line(p):
     return " ".join(parts)
 
 
+def _ext_cell(r):
+    if r.get("ext") is None:
+        return "-"
+    return Paragraph(f'${r["ext"]:,.2f} <font color="{GREEN if r["ext_pct"] >= 0 else RED}">{pct(r["ext_pct"])}</font>',
+                     ParagraphStyle("e", fontSize=7, leading=8, alignment=2))
+
+
+def ext_line(p, bench_ext=None):
+    """One sentence on pre-market / after-hours moves, beside the official values."""
+    if not p.get("ext_kind"):
+        return None
+    b = [f"{k} {pct(v[1])}" for k, v in (bench_ext or {}).items() if v]
+    return (f"{p['ext_kind'].capitalize()}: {pct(p['ext_pct'])} ({signed(p['ext_dd'])}) at the latest extended-hours prices "
+            f"for {p['ext_n']} holding{'s' if p['ext_n'] != 1 else ''}" + (f"; {', '.join(b)}" if b else "")
+            + ". The official values above use regular-session prices.")
+
+
 def positions_table(p):
-    data = [["Position", "Qty", "Price", "Day", "Value", "P/L $", "P/L %", "Weight", "vs IV"]]
+    ext = any(r.get("ext") is not None for r in p["rows"])
+    kind = next((r["ext_kind"] for r in p["rows"] if r.get("ext_kind")), "")
+    data = [["Position", "Qty", "Price", "Day", "Value", "P/L $", "P/L %", "Weight", "vs IV"]
+            + ([Paragraph(f"<b>{kind.capitalize()}</b>", ParagraphStyle("eh", fontSize=7, leading=8, alignment=2))] if ext else [])]
     for r in p["rows"]:
         price = f"${r['price']:,.2f}" + ("" if r["how"] == "live" else f" ({r['how']})")
         data.append([r["key"], f"{r['qty']:g}", price, _color_pct(r["day"]) if r["how"] == "live" else "-",
-                     money(r["mv"]), signed(r["pnl"]), _color_pct(r["gain"]), f"{r['weight']:.1f}%", _val_cell(r.get("val"))])
+                     money(r["mv"]), signed(r["pnl"]), _color_pct(r["gain"]), f"{r['weight']:.1f}%", _val_cell(r.get("val"))]
+                    + ([_ext_cell(r)] if ext else []))
+    if ext:
+        return _table(data, [27, 12, 22, 13, 19, 17, 15, 13, 15, 29], num_cols=range(1, 10))
     return _table(data, [32, 14, 25, 14, 21, 19, 16, 14, 17], num_cols=range(1, 9))
 
 
@@ -699,7 +722,10 @@ def compare_table(ports, pcol, bench=None):
     tb = _table(rows, [22, 13, 21, 17, 15, 17, 18, 18, 19, 16], num_cols=range(2, 10))
     tb.setStyle(TableStyle([("TEXTCOLOR", (0, i + 1), (0, i + 1), colors.HexColor(pcol[p["name"]])) for i, p in enumerate(ports)]
                            + [("FONT", (0, 1), (0, -1), "Helvetica-Bold", 7.5)]))
-    return [tb, Paragraph("The portfolios are separate and are never added together. Each is measured from its own start date; "
+    ext = [p for p in ports if p.get("ext_kind")]
+    ext_par = [Paragraph(f"<b>{ext[0]['ext_kind'].capitalize()}</b> (latest extended-hours prices, beside the official values): "
+                         + "; ".join(f"{p['name'].strip()} {pct(p['ext_pct'])} ({signed(p['ext_dd'])})" for p in ext) + ".", BODY)] if ext else []
+    return [tb] + ext_par + [Paragraph("The portfolios are separate and are never added together. Each is measured from its own start date; "
                           "CAGR is shown once a portfolio is at least three months old. \"With dividends\" adds the cash dividends "
                           "each portfolio's stocks paid while it held them; the VMI app's values leave them out. \"This year\" is the change since "
                           "the last close of last year (since the start for a portfolio that began this year), before dividends."
@@ -1118,6 +1144,9 @@ def render(d: dict, extras: dict | None = None, fetch=None) -> bytes:
             story.append(Table([[a_ or "", b_ or ""]], colWidths=[91 * mm, 91 * mm]))
         if p["rows"]:
             story += H("Positions", 2) + [positions_table(p)]
+            el = ext_line(p, d.get("bench_ext"))
+            if el:
+                story += [Spacer(1, 1.5 * mm), Paragraph(el, BODY)]
             vl = valuation_line(p)
             if vl:
                 story += [Spacer(1, 1.5 * mm), Paragraph(vl, BODY)]
@@ -1219,12 +1248,18 @@ def render_brief(d: dict) -> bytes:
     story = [Paragraph("VMI · Today in brief", title),
              Paragraph(f"{when:%a %-d %B %Y, %-I:%M %p} Bangkok · {d['label']}", SMALL), Spacer(1, 3 * mm)]
     # 1. Today's moves
-    rows = [["", "Today, %", "Today, $"]]
+    be = d.get("bench_ext") or {}
+    kinds = [p.get("ext_kind") for p in ports if p.get("ext_kind")] + [v[0] for v in be.values() if v]
+    rows = [["", "Today, %", "Today, $"] + ([f"{kinds[0].capitalize()}, %", f"{kinds[0].capitalize()}, $"] if kinds else [])]
     for p in ports:
-        rows.append([p["name"].strip(), _color_pct(p["day_pct"]), signed(p["dday"])])
+        rows.append([p["name"].strip(), _color_pct(p["day_pct"]), signed(p["dday"])]
+                    + ([_color_pct(p.get("ext_pct")) if p.get("ext_kind") else "-", signed(p["ext_dd"]) if p.get("ext_kind") else ""] if kinds else []))
     for b in ("SPY", "QQQ"):
-        rows.append([b, _color_pct((d.get("bench_day") or {}).get(b)), ""])
-    story += [Paragraph("Today's moves", head), _left(_table(rows, [50, 30, 30], num_cols=(1, 2)))]
+        rows.append([b, _color_pct((d.get("bench_day") or {}).get(b)), ""]
+                    + ([_color_pct(be[b][1]) if be.get(b) else "-", ""] if kinds else []))
+    story += [Paragraph("Today's moves", head), _left(_table(rows, [40, 24, 26, 30, 30][:len(rows[0])], num_cols=range(1, len(rows[0]))))]
+    if kinds:
+        story.append(Paragraph(f"{kinds[0].capitalize()} columns use the latest extended-hours prices; the official values use regular-session prices.", SMALL))
     # 2. Biggest movers among the holdings
     mv = sorted(d["movers"].items(), key=lambda kv: -abs(kv[1][0]))[:8]
     if mv:
@@ -1233,10 +1268,13 @@ def render_brief(d: dict) -> bytes:
             for r in p["rows"]:
                 if r["stk"]:
                     held.setdefault(r["sym"], []).append(p["name"].strip())
-        rows = [["Stock", "Today, %", "Price", "Held in"]]
+        exts = {r["sym"]: r for p in ports for r in p["rows"] if r.get("ext") is not None}
+        rows = [["Stock", "Today, %", "Price"] + (["Pre/after-hours"] if exts else []) + ["Held in"]]
         for sym, (day, last) in mv:
-            rows.append([sym, _color_pct(day), f"${last:,.2f}", ", ".join(held.get(sym, []))])
-        story += [Paragraph("Biggest movers", head), _left(_table(rows, [22, 22, 26, 70], num_cols=(1, 2)))]
+            rows.append([sym, _color_pct(day), f"${last:,.2f}"] + ([_ext_cell(exts[sym]) if sym in exts else "-"] if exts else [])
+                        + [", ".join(held.get(sym, []))])
+        w = [22, 20, 24] + ([30] if exts else []) + [64 if exts else 70]
+        story += [Paragraph("Biggest movers", head), _left(_table(rows, w, num_cols=range(1, 4 if exts else 3)))]
     # 3. Valuation of every holding, most undervalued first, one compact paragraph per portfolio
     story.append(Paragraph("Price vs intrinsic value", head))
     for p in ports:
