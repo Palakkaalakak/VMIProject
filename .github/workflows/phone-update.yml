@@ -5,7 +5,9 @@ on:
     - cron: "45 0 * * *"    # 07:45 Bangkok, after the US close
     - cron: "45 8 * * *"    # 15:45 Bangkok, pre-market
     - cron: "45 14 * * *"   # 21:45 Bangkok, after the US open
-    - cron: "5 21 * * 1"    # Monday 21:05 UTC, just after the US close (Monday's only update, read at 22:20 Rome)
+    - cron: "7 21 * * 1"    # Monday after the US close (Monday's only update, read at 22:20 Rome). GitHub often starts
+    - cron: "29 21 * * 1"   # scheduled runs late or skips them, so three tries; each just rebuilds from the latest data
+    - cron: "51 21 * * 1"
   workflow_dispatch:
 
 permissions:
