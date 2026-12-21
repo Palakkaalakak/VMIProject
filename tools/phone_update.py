@@ -357,7 +357,7 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
             e = ext(r["symbol"]) if stk and how == "live" else None
             if e:
                 rows[-1].update(ext=e[0], ext_kind=e[1], ext_reg=e[2], ext_pct=(e[0] / e[2] - 1) * 100,
-                                ext_dd=(e[0] - last) * qty * mult)
+                                ext_dd=(e[0] - e[2]) * qty * mult, ext_shift=(last - e[2]) * qty * mult)
             if stk and day is not None and how == "live":
                 movers[r["symbol"]] = (day, last)
         deposits = sum(float(x[0] or 0) for x in db.execute(
@@ -387,7 +387,8 @@ def analyse(db: sqlite3.Connection, skip: set[str], mode: str, now: datetime, qu
             ytd = (eq / paid - 1) * 100 if paid else None
         ext_rows = [r for r in rows if r.get("ext") is not None]
         ext_dd = sum(r["ext_dd"] for r in ext_rows)
-        ext_info = dict(ext_kind=ext_rows[0]["ext_kind"], ext_dd=ext_dd, ext_pct=ext_dd / eq * 100 if eq else None,
+        eq_reg = eq - sum(r["ext_shift"] for r in ext_rows)  # equity at regular-session prices
+        ext_info = dict(ext_kind=ext_rows[0]["ext_kind"], ext_dd=ext_dd, ext_pct=ext_dd / eq_reg * 100 if eq_reg else None,
                         ext_n=len(ext_rows)) if ext_rows else {}
         ports.append(dict(name=p["name"], wid=port_watchlist(p), **ext_info, eq=eq, cash=cash, dday=value - prev, day_pct=(value - prev) / b * 100 if b else None,
                           paid=paid, total_pct=(eq / paid - 1) * 100 if paid else None, start=start,
