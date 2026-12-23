@@ -1,0 +1,42 @@
+name: Phone update scheduler
+
+# GitHub runs cron schedules late or skips them. This keeps one run waiting until each build time (tools/next_build.py),
+# starts phone-update.yml, then starts itself again. The crons below only revive the chain if it ever stops.
+# To stop it: delete this file (or disable the workflow in the Actions tab).
+on:
+  workflow_dispatch:
+    inputs:
+      after:
+        description: "epoch of the last build done (internal)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "17 3 * * *"
+    - cron: "17 11 * * *"
+    - cron: "17 18 * * *"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: phone-scheduler
+  cancel-in-progress: false
+
+jobs:
+  wait-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - id: n
+        run: python3 tools/next_build.py "${{ inputs.after }}" >> "$GITHUB_OUTPUT"
+      - run: echo "Waiting ${{ steps.n.outputs.wait }}s, build=${{ steps.n.outputs.build }}" && sleep ${{ steps.n.outputs.wait }}
+      - if: steps.n.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST repos/${{ github.repository }}/actions/workflows/phone-update.yml/dispatches -f ref=main
+      - if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST repos/${{ github.repository }}/actions/workflows/phone-scheduler.yml/dispatches -f ref=main -f "inputs[after]=${{ steps.n.outputs.target }}"
