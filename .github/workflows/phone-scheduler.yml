@@ -10,6 +10,10 @@ on:
         description: "epoch of the last build done (internal)"
         required: false
         default: ""
+      test:
+        description: "true = start one build in a minute, without touching the waiting run"
+        required: false
+        default: "false"
   schedule:
     - cron: "17 3 * * *"
     - cron: "17 11 * * *"
@@ -20,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: phone-scheduler
+  group: phone-scheduler-${{ inputs.test == 'true' && 'test' || 'main' }}
   cancel-in-progress: false
 
 jobs:
@@ -30,13 +34,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: n
-        run: python3 tools/next_build.py "${{ inputs.after }}" >> "$GITHUB_OUTPUT"
+        run: |
+          if [ "${{ inputs.test }}" = "true" ]; then printf 'wait=60\nbuild=true\ntarget=0\n' >> "$GITHUB_OUTPUT"
+          else python3 tools/next_build.py "${{ inputs.after }}" >> "$GITHUB_OUTPUT"; fi
       - run: echo "Waiting ${{ steps.n.outputs.wait }}s, build=${{ steps.n.outputs.build }}" && sleep ${{ steps.n.outputs.wait }}
       - if: steps.n.outputs.build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api -X POST repos/${{ github.repository }}/actions/workflows/phone-update.yml/dispatches -f ref=main
-      - if: always()
+      - if: always() && inputs.test != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api -X POST repos/${{ github.repository }}/actions/workflows/phone-scheduler.yml/dispatches -f ref=main -f "inputs[after]=${{ steps.n.outputs.target }}"
